@@ -12,11 +12,31 @@ from aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch import command_from, p
 from aoe2_pilot.adapters.aoe2.xs.bridge.xs_bridge import END, MAGIC, ROW, decode
 from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
 from aoe2_pilot.adapters.aoe2.xs.observation.game_observation import build_observation, visible_resource_stats
+from aoe2_pilot.adapters.aoe2.xs.observation.production import town_center_production
 from xs_fixtures import entity, sample
 from aoe2_pilot.adapters.aoe2.xs.observation.workforce import workforce_context
 
 
 class FeudalTests(unittest.TestCase):
+    def test_production_feedback_counts_accepted_orders_without_a_later_birth(self):
+        center = entity(99, "town_center")
+        start = replace(sample(5, center), population=6, cap=10, created=5)
+        orders = [dict(action="train", target=99, game_s=8, code=2),
+                  dict(action="train", target=99, game_s=11, code=2),
+                  dict(action="train", target=99, game_s=12, code=3),
+                  dict(action="train", target=99, game_s=18, code=2)]
+        later = replace(start, game_s=15)
+        filled = town_center_production(later, [start], orders)
+        self.assertEqual(filled["population_room"], 4)
+        self.assertEqual(filled["centers"], [{"id": 99, "accepted_pending_birth_at_least": 2,
+                                               "last_training_game_s": 11}])
+        after = replace(later, game_s=16, created=6, population=7)
+        self.assertEqual(town_center_production(after, [start], orders)["centers"][0]["accepted_pending_birth_at_least"], 1)
+        self.assertIsNone(town_center_production(after, [], orders)["centers"][0]["accepted_pending_birth_at_least"])
+        prompt = feudal_prompt(later, orders, {}, [], None, production=filled)
+        self.assertIn('"accepted_pending_birth_at_least": 2', prompt)
+        self.assertNotIn("can_train_now", prompt)
+
     def test_queue_feedback_distinguishes_population_block_from_research(self):
         center = entity(99, "town_center")
         baseline = replace(sample(4, center), created=4)

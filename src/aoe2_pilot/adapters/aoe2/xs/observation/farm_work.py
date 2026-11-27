@@ -42,3 +42,5 @@ def validate_farm_gather(target, actors, snapshot, previous):
     if row["state"] == "occupied":
         workers = '、'.join(map(str, row["workers"]))
         raise ValueError(f"农田 {target} 已有村民 {workers} 以它为工作目标，请另选采食位置")
+    if row["state"] == "uncertain":
+        raise ValueError(f"农田 {target} 可能仍有村民在交粮或返回，本轮无法确认空置")

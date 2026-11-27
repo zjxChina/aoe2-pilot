@@ -33,10 +33,22 @@ def require_decision_action(answer):
     return action
 
 
-def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_sites=(), camera_steps=None):
+def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_sites=(), camera_steps=None,
+                   farm_targets=()):
     action = require_decision_action(answer)
     if action == "observe":
         return dict(action=action)
+    if feudal and action == "assign_farm":
+        target = entity_reference(answer.get("target"), targets)
+        if not farm_targets:
+            raise ValueError("本轮没有可接手的空田")
+        if f"P{target}" not in farm_targets or targets.get(target, {}).get("kind") != "farm":
+            raise ValueError("请从本轮 farm_targets 选一块可接手的空田")
+        actor = answer.get("actor")
+        if "actors" in answer or type(actor) is not int or targets.get(actor, {}).get("kind") != "worker":
+            raise ValueError("耕田请用 actor 指定一名当前列出的村民")
+        return dict(action="gather", target=target, resource="farm", actors=[actor],
+                    reassign=answer.get("reassign") is True)
     if map_actions and action == "camera" and "direction" in answer:
         direction = answer["direction"]
         if any(answer.get(key) is not None for key in ("point", "target", "site")):
@@ -129,10 +141,10 @@ def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_s
         return dict(action=action, target=target, actors=[])
     if feudal and action == "research_feudal" and kind == "town_center":
         return dict(action=action, target=target, actors=[])
+    if feudal and action == "gather" and kind == "farm":
+        raise ValueError("耕田需从本轮空田候选选择一块，并指定一名村民")
     actors = answer.get("actors")
     gatherable = set(MAP_RESOURCES) if map_actions else {"wood", "berries", "livestock"}
-    if feudal:
-        gatherable.add("farm")
     if action == "gather" and kind in gatherable and isinstance(actors, list):
         if feudal and "resource" in answer and answer["resource"] != STOCK_BY_SOURCE[kind]:
             raise ValueError(f"目标 {LABELS[kind]}{target} 属于 {STOCK_BY_SOURCE[kind]}，与所声明的采集资源不符。"
@@ -141,8 +153,6 @@ def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_s
             raise ValueError("Provide one to six numeric worker IDs")
         if len(set(actors)) != len(actors):
             raise ValueError("Do not repeat an actor ID")
-        if kind == "farm" and len(actors) > 1:
-            raise ValueError(f"农田 {target} 一次只能安排一名村民，请自行选择一人和其他人的工作")
         decision = dict(action=action, target=target, actors=actors, resource=kind)
         if map_actions and answer.get("reassign") is True:
             decision["reassign"] = True

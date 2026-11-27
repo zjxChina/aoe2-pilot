@@ -5,7 +5,9 @@ import json
 
 from .build_evidence import complete
 from ..bridge.xs_bridge import FEUDAL_BUILDINGS, MAP_RESOURCES, STANDARD_FEUDAL_FOOD, STANDARD_FEUDAL_SECONDS
+from ..observation.economy_knowledge import ECONOMY_CARDS
 from ..observation.game_observation import scout_feedback
+from ..observation.production import pending_villager_births, town_center_production
 
 
 QUALIFYING_BUILDINGS = ("mill", "lumber_camp", "mining_camp", "barracks")
@@ -21,20 +23,20 @@ GOAL = """你是游戏 Agent，操作《帝国时代 II：决定版》蓝方。�
 ECONOMY_GOAL = "你是游戏 Agent，操作《帝国时代 II：决定版》蓝方。继续发展基地，让村民持续工作、资源持续入库，为下一阶段发展做准备。"
 RESEARCH_TOOL = '\n{"action":"research_feudal","target":城镇中心ID,"reason":"依据"}。research_available 为 true 时才可尝试，游戏正常扣费和计时。'
 TOOLS = """\n每轮只返回一个JSON对象，reason用一句话。工具：
-{"action":"gather","actors":[村民ID],"resource":"food","target":"B10352","reassign":true,"reason":"依据"}。resource 用 food、wood、gold 或 stone。target 从该资源本轮的 current_targets 原样选一个标签，例如列表有 B10352 就填 "B10352"。每次最多发6人。整组改派可列出按优先顺序排列的完整名单。dispatch 记录请求人选、已发送与未发送的人选，以及游戏是否接受了已发部分。未发送的人由你在新画面重新决定。reassign 表示明确改派当前工作。
+{"action":"gather","actors":[村民ID],"resource":"food","target":"B10352","reassign":true,"reason":"依据"}。用于野生食物、木材、黄金和石料。resource 用 food、wood、gold 或 stone。target 从该资源本轮的 current_targets 原样选标签。每次最多发6人。整组改派可列出按优先顺序排列的完整名单。dispatch 记录请求人选、已发送与未发送的人选，以及游戏是否接受了已发部分。未发送的人由你在新画面重新决定。reassign 表示明确改派当前工作。
 {"action":"build","building":"mill","actors":[一名村民ID],"resource_id":资源ID,"point":[地图X,地图Y],"reason":"依据"}。建筑可选mill、lumber_camp、mining_camp（配相应资源ID），或 house、barracks、farm（省略resource_id）。木材费用见 costs.building_wood。磨坊用于解锁农田或服务已有田区时，可省略 resource_id 并说明用途。用原图选空地，用标注图白色十字确认中心坐标，允许半格。build改变所选村民的工作。房屋与资源营地占2×2格，兵营和农田3×3格。
 如果你决定在某片资源旁建磨坊、伐木场或采矿场，可以省略 point，让工具在你选中的区域找空地。给 resource_id 指定本轮可用的资源，尚未派工的资源区也能这样选。状态列出了工作区时，可用 site:"F1" 给采食区建磨坊、site:"W1" 给伐木区建伐木场、site:"gold" 或 site:"stone" 给对应矿区建采矿场。resource_id 与 site 二选一。工具只在当前画面内估计占地和交付距离，实际施工看游戏反馈。
 委托选址可用 search_radius 指定 6 到 17 格的搜索范围，或用 allow_farther_resource_site:true 取消近资源边缘的优先排序。仍可直接给 point 手选。搜索反馈包含范围、占地筛掉的候选数及近期未见地基的记录。
 农田也可以省略 point，用 {"action":"build","building":"farm","actors":[村民ID],"site":已完工的城镇中心或磨坊ID}，工具在该交粮点旁找空地。自选坐标时省略 site。建造和镜头可用当前实体的数字 ID 或图上同一实体的标签，例如 10352 或 "T10352"。
 住房和兵营可以省略 point，用 site:"view" 在当前视野找空地，或用 site:[地图X,地图Y] 指定你想建的大致区域。工具先保留可能的田区和已观察到的采食空间，比较周边空隙，再比较施工者的直线距离。要精确堵口时可自己指定 point。
-{"action":"train","target":城镇中心ID,"reason":"依据"}。训练费用见 costs.villager_food。
+{"action":"train","target":城镇中心ID,"reason":"依据"}。town_center_production 记录人口空位、村民费用和各城镇中心的训练反馈。accepted_pending_birth_at_least 由已接受回执和本方出生总数估算；null 表示证据不足。是否增员由你结合队列和新人可接的工作决定。
 {"action":"camera","target":本轮实体ID,"reason":"依据"}。己方城镇中心 T 和斥候 E 可从远处直接回看。也可用 point 选地图白十字，或从 camera_steps 选 direction。回查可用 {"action":"camera","site":"S1","reason":"回看浆果"}，site 也接受本轮实体 ID。W1 是当前伐木区，F1 是当前采食区。远处工作区会先接近一段，last_camera 记录原目的地。换过去后用新画面判断能做什么。
 {"action":"auto_scout","target":己方开局斥候ID,"reason":"依据"}。开局有斥候时优先开启一次游戏自带的自动侦察，之后可同时经营经济。已开启时继续等它探图，无需重复发送。斥候离开当前画面后，可用 camera 查看它附近新打开的区域。
 {"action":"scout","target":己方斥候ID,"point":[地图X,地图Y],"reason":"想探的方向"}。E 是斥候。在当前白色网格选一处可行走地面，可以朝相邻未探明区域前进。camera 的 target 也可指定 E，镜头会移到斥候当前位置。
 {"action":"observe","reason":"等待什么或重新核对什么"}
 任一动作可附 "food_plan":{"purpose":"待解决的食物问题","next_step":"你打算接下来做什么","review_when":"什么变化后回来核对"}。只在需要跨轮续做时填写或更新；省略保留原计划，null 表示你决定结束。临时动作可与计划并存。
 W树、B浆果、F家畜、D猎物、G金矿、S石矿、V村民、T城镇中心、L伐木场、M磨坊、C采矿场、H住房、A兵营、P农田、E斥候。可对 D 使用 gather，predator 为 true 时按会反击的猎物考虑。资源只能使用当前列表里的编号。根据新画面和状态区分已发送、已施工、已完成。
-workforce 的 stalled_ids 是连续约20游戏秒无目标、无携带、位置未明显改变的村民，即使游戏 idle 为 false 也值得核对，改派时用 reassign。一块完工空田一次安排一人；已有耕作者的田不能增加采食人手，uncertain 表示可能有人在交粮或返回。研发期间仍可继续经营。
+workforce 的 stalled_ids 是连续约20游戏秒无目标、无携带、位置未明显改变的村民，即使游戏 idle 为 false 也值得核对，改派时用 reassign。农田的 uncertain 表示可能有人在交粮或返回。研发期间仍可继续经营。
 按用途选址。农田靠交粮点，资源建筑靠准备持续采集的区域，住房和兵营可找避开采食区与通路的空地。资源附近的可采数量与 nearest_dropoff 是已有线索，距离为直线格数。"""
 
 
@@ -107,13 +109,8 @@ def feudal_queue_feedback(snapshot, samples, commands):
                 and order["target"] == upgrade["target"] and order["sequence"] < upgrade["sequence"]]
     if not training:
         return result
-    first = min(order["game_s"] for order in training)
-    baseline = next((sample for sample in reversed(samples) if sample.game_s < first), None)
-    if baseline is None or not 0 <= baseline.created <= snapshot.created:
-        return result
-    # Counting every observed birth, including births elsewhere, makes this a lower bound.
-    pending = len(training) - (snapshot.created - baseline.created)
-    if pending > 0:
+    pending = pending_villager_births(snapshot, samples, training)
+    if pending:
         result.update(queue_head="earlier_villager_likely", earlier_villagers_pending_at_least=pending)
         if room == 0:
             result["likely_blocker"] = "population_full"
@@ -121,15 +118,17 @@ def feudal_queue_feedback(snapshot, samples, commands):
 
 
 def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food_transition=None,
-                  economy=None, budget=None, recovery=None, placements=(), references=(), action_failures=(), workforce=None,
+                  economy=None, budget=None, placements=(), references=(), action_failures=(), workforce=None,
                   auto_scout_result=None, look_options=None, last_camera=None, resource_search=None, research_queue=None,
-                  view_activity=None, site_review=None, food_dispatch=None, food_plan=None, wood_area=None, food_area=None,
-                  post_feudal=False, mining_areas=None, allocation=None, resource_stats=None):
+                  view_activity=None, site_review=None, food_status=None, food_plan=None, wood_area=None, food_area=None,
+                  post_feudal=False, mining_areas=None, allocation=None, resource_stats=None,
+                  production=None, farm_targets=()):
     structures = {}
     for building in FEUDAL_BUILDINGS:
         rows = snapshot.records(building).values()
         structures[building] = sum(complete(row) for row in rows)
-    available = Counter(row["kind"] for row in targets if row["kind"] in MAP_RESOURCES)
+    available = Counter(row["kind"] for row in targets
+                        if row["kind"] in MAP_RESOURCES and row.get("dispatch_status") != "recently_rejected")
     visible_resources = {kind: available[kind] for kind in sorted(MAP_RESOURCES)}
     qualifying = [kind for kind in QUALIFYING_BUILDINGS if structures[kind]]
     context = dict(game_s=snapshot.game_s, civ_id=snapshot.civ, age=snapshot.age,
@@ -140,12 +139,13 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
                    completed_qualifying_building_types=qualifying, standard_building_prerequisite_met=len(qualifying) >= 2,
                    farm_available=snapshot.farm_available,
                    costs=snapshot.cost_context(),
-                   can_train_now=snapshot.food >= snapshot.training_food and snapshot.population < snapshot.cap,
+                   town_center_production=production if production is not None
+                   else town_center_production(snapshot, (), commands),
                    visible_resource_choices=visible_resources,
                    visible_wild_food_choices=available["berries"] + available["livestock"] + available["hunt"],
                    camera=snapshot.camera[:2], previous_orders=commands[-4:],
                    camera_steps=look_options or {}, last_camera=last_camera,
-                   recent_build_sites=placements, food_recovery=recovery, last_error=previous_error)
+                   recent_build_sites=placements, last_error=previous_error)
     if workforce is not None:
         context["workforce"] = {key: value for key, value in workforce.items() if key != "gatherer_ids_by_resource"}
     if auto_scout_result is not None:
@@ -180,8 +180,10 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
         context["latest_scout"] = scout_feedback(snapshot, commands)
     else:
         context["food_transition"] = food_transition
-    if food_dispatch is not None and food_dispatch["shortfall"] and snapshot.feudal_state not in (2, 4):
-        context["food_dispatch"] = food_dispatch
+    if food_status is not None:
+        context["food_status"] = food_status
+    if farm_targets:
+        context["farm_targets"] = farm_targets
     if food_plan is not None:
         context["food_plan"] = food_plan
     knowledge = "\n本轮参考知识（请结合实际局势选择）:\n" + "\n\n".join(references) if references else ""
@@ -194,24 +196,18 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
     elif research_queue and research_queue["state"] == "researching":
         feedback += "\n游戏已确认封建开始研发，计时正在推进。"
     if snapshot.farm_available is False:
-        feedback += "\n游戏报告农田尚未解锁。法兰克磨坊完工后可建农田，也可以先利用其他食物来源。"
+        feedback += "\n游戏报告农田尚未解锁。可以核对磨坊是否完工，或先利用其他食物来源。"
     if placements:
         feedback += ("\n放置反馈：sent_pending 表示已发出待核对，no_foundation_seen 表示等过一段时间仍未见地基。"
                      "foundation_seen 表示看到地基，completed 表示完工；资源建筑有 delivery 才确认有村民实际交付。"
                      "红叉标出画面内这类旧落点。nearby_visible_resources 是下令时锚点周围的可采目标数。"
                      "还想建时可回看占地、换空地或换一片资源。")
-    if recovery:
-        feedback += ("\nfood_recovery 记录封建备粮进度。stock_not_accumulating 表示近期食物库存未净增长，"
-                     "stock_growing 表示库存已有增长，stock_ready 表示已备足。choices 是可考虑的工具用法。")
-        if recovery.get("food_income_state") == "observed_income_offset":
-            feedback += " 已观察到食物入库，近期支出足以抵消这些已观察收入。"
     if workforce is not None and "gathering_by_resource" in workforce:
         feedback += ("\ngathering_by_resource 按村民当前采集目标或携带资源计人数。"
                      "food_budget 的入库和支出是确认到的部分，net_change 是实际库存变化。")
-    if "food_dispatch" in context:
-        feedback += ("\nfood_dispatch 汇总当前缺口、可用人手、可采目标与田块状态。"
-                     "active_food_work_seen 为 false 表示当前未确认有人采食或携粮，历史入库不能证明仍在生产。"
-                     "pending_farm_sites 只有施工指令待核对，等游戏出现完工空田再视为可派工。")
+    if food_status is not None:
+        feedback += ("\nfood_status 汇总食物库存、收支、当前人手与派工表中的食物候选。"
+                     "active_food_work_seen 为 false 表示当前未确认有人采食或携粮。")
     if resource_search is not None:
         feedback += ("\nresource_search 记录最近各镜头实际列出的资源；某类缺省只表示该次视野没有可操作候选。"
                      "largest_wood_group 是可见树锚点周围最大的可采树组。"
@@ -262,14 +258,29 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
         feedback += ("\n近期失败是当时的回执。not_sent 表示命令未发送，game_rejected 表示游戏已收到但拒绝执行。"
                      "重新尝试前，请根据当前观察核对失败条件是否已经改变。")
     instructions = ECONOMY_GOAL + TOOLS if post_feudal else GOAL + TOOLS + RESEARCH_TOOL
+    if farm_targets:
+        instructions += ('\n{"action":"assign_farm","actor":村民ID,"target":"P10352","reassign":true,"reason":"依据"}。'
+                         '从 farm_targets 选一块空田，actor 填一名村民。reassign 表示改派现有工作。')
+    instructions += ('\n如需要更多参考，可在任一动作附 "knowledge_card"，下一轮提供对应卡片。可用：'
+                     + "、".join(ECONOMY_CARDS) + "。")
+    training_feedback = ""
+    if economy is not None:
+        food_account = economy["resources"]["food"]
+        training_spending = food_account["spending_by_action"].get("train", 0)
+        if training_spending:
+            training_feedback = (f"\n食物收支：过去 {economy['window_game_s']} 游戏秒，"
+                                 f"确认入库 {food_account['observed_income']}，确认训练支出 {training_spending}，"
+                                 f"实际库存净变动 {food_account['net_change']:+d}。")
     allocation_text = ""
     if allocation is not None:
         allocation_text = ("\n资源调配：按下一项实际支出核对四种资源的库存、收支和在岗人数。"
                            "若一项资源已有余量且近期用不上，其他资源却需要补，优先评估能否改派已有采集者。"
                            "即使库存仍在增长，也可为下一项需求提前调人。为同一区域增派或建交付点前，先判断是否还需要这项产出。"
                            "改派从原岗位的 worker_ids 选人，从新岗位的 current_targets 选目标。"
-                           "recently_rejected_targets 刚被游戏拒过，现场条件未变化时先选其他目标。"
+                           "recently_rejected_targets 是近期被游戏拒绝、原因尚待确认的目标。"
+                           "no_worker_observed 表示画面未见耕作者；当前可直接派工的田以 current_targets 为准。"
                            "缺少合适目标时可换视野、建田或保留待办。income_seen 和 spending_seen 是已确认部分。"
                            + "\n当前调配表：" + json.dumps(allocation, ensure_ascii=False))
-    return (instructions + allocation_text + knowledge + feedback + "\n当前状态：" + json.dumps(context, ensure_ascii=False)
+    return (instructions + training_feedback + allocation_text + knowledge + feedback
+            + "\n当前状态：" + json.dumps(context, ensure_ascii=False)
             + "\n当前对象：" + json.dumps(targets, ensure_ascii=False))

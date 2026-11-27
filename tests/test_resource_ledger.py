@@ -11,6 +11,23 @@ from xs_fixtures import entity, sample
 
 
 class ResourceLedgerTests(unittest.TestCase):
+    def test_economy_prompts_surface_observed_training_spending_in_both_phases(self):
+        center = entity(61, "town_center")
+        before = sample(100, center, food=420)
+        receipt = {"sequence": 3, "code": 2, "target": 61, "food_before": 420}
+        after = replace(sample(101, center, food=380, receipt=receipt),
+                        villager_food_cost=40)
+        orders = [dict(action="train", sequence=3, game_s=101, target=61)]
+        ledger = resource_ledger(after, [before], orders)
+
+        self.assertEqual(command_from(dict(action="train", target=61), after, after), 2)
+        for post_feudal in (False, True):
+            with self.subTest(post_feudal=post_feudal):
+                prompt = feudal_prompt(after, orders, {}, [], None, economy=ledger, post_feudal=post_feudal)
+                self.assertIn("确认入库 0，确认训练支出 40，实际库存净变动 -40", prompt)
+                self.assertIn("新人可接的工作", prompt)
+                self.assertNotIn("再排一名村民", prompt)
+
     def test_matches_farmer_delivery_and_accounts_for_training_once(self):
         worker = entity(21, target=45, food=10)
         farm = dict(entity(45, "farm"), build_points=15, required_points=15, hit_points=480, max_hit_points=480)

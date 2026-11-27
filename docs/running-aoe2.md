@@ -68,3 +68,9 @@ aoe2-pilot audit runs/arena-first --feudal
 ```
 
 回放可以使用本地日志离线复算，无需启动游戏或配置模型。XS 通信的设计参考 [XSLiveCommands](https://github.com/prelusion/XSLiveCommands)。
+
+### 策略参考资料
+
+运行时知识卡收录可直接用于决策的游戏知识，参考资料链接集中放在这里。
+
+- 村民训练与分工。[官方教学：城镇中心与持续生产](https://www.ageofempires.com/learn-to-play/match-goals-advanced-controls-xbox/) · [Capoch 开局攻略：村民分工与生产节奏](https://ageofnotes.com/wp-content/uploads/2017/11/Capochs_Build_Orders_Guide_-_English_-_June_2024.pdf)

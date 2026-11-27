@@ -84,3 +84,16 @@ def resource_allocation(workforce, economy, descriptions, *, rejected_targets=()
         if rejected[resource]:
             rows[resource]["recently_rejected_targets"] = rejected[resource]
     return dict(window_game_s=economy["window_game_s"], resources=rows)
+
+
+def dispatch_descriptions(descriptions, allocation):
+    rejected = {tag for resource in allocation["resources"].values()
+                for tag in resource.get("recently_rejected_targets", ())}
+    rows = []
+    for row in descriptions:
+        if row["tag"] in rejected:
+            row = dict(row, dispatch_status="recently_rejected")
+            if row.get("work_state") == "open":
+                row["work_state"] = "no_worker_observed"
+        rows.append(row)
+    return rows

@@ -35,7 +35,7 @@ def starting_workers(snapshot, *, feudal, expected_civ=None):
 
 
 def play(args, collector, model, initial_snapshot, deadline, *,
-         initial, sequence=0, first_turn=1, commands=None, food_recovery=None, auto_scout_result=None,
+         initial, sequence=0, first_turn=1, commands=None, last_model_choice=None, auto_scout_result=None,
          resource_views=(), search_intent=None, food_plan=None, previous_work_areas=None, economy_start=None):
     from aoe2_pilot.adapters.aoe2.live_capture import capture_window
     from aoe2_pilot.core.clock import SystemClock
@@ -114,9 +114,8 @@ def play(args, collector, model, initial_snapshot, deadline, *,
             view = observe_turn(observed, image, samples, initial, commands,
                                 feudal_trial=feudal_trial, map_actions=map_actions)
             if feudal_trial:
-                economy_observation = describe_feudal_turn(view, samples, commands, action_failures, food_recovery,
+                economy_observation = describe_feudal_turn(view, samples, commands, action_failures,
                                                            previous_work_areas, pending_site_review, post_feudal=post_feudal)
-                food_recovery = economy_observation.food_recovery
             raw_image, id_image = prepare_model_images(view, evidence, output, feudal_trial=feudal_trial,
                                                        building_trial=building_trial, map_actions=map_actions,
                                                        post_feudal=post_feudal, turn=turn, first_turn=first_turn)
@@ -132,7 +131,8 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                     view, economy_observation, evidence, commands, economy_knowledge, previous_error,
                     action_failures=action_failures, auto_scout_result=auto_scout_result, resource_views=resource_views,
                     search_intent=search_intent, pending_site_review=pending_site_review, food_plan=food_plan,
-                    post_feudal=post_feudal, log=log, turn=turn)
+                    last_model_choice=last_model_choice, post_feudal=post_feudal, log=log, turn=turn)
+                last_model_choice = None
             elif building_trial:
                 prompt = build_prompt(observed, commands, evidence, view.descriptions, previous_error,
                                       look_options=view.look_options, last_camera=view.last_camera)
@@ -153,6 +153,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                     break
                 if feudal_trial:
                     require_decision_action(answer)
+                    last_model_choice = answer
                     updated_plan = update_food_plan(answer, food_plan)
                     if updated_plan != food_plan:
                         food_plan = updated_plan
@@ -163,6 +164,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                 if decision is None:
                     decision = parse_decision(answer, view.targets, map_actions=map_actions, feudal=feudal_trial,
                                               survey_sites=economy_observation.survey_sites if feudal_trial else (),
+                                              farm_targets=economy_observation.farm_targets if feudal_trial else (),
                                               camera_steps=view.look_options)
                 if decision.get("remaining_actors"):
                     decision["dispatch"] = partial_gather_dispatch(decision)
@@ -340,14 +342,14 @@ def run(args, *, model_factory=None):
     model = model_factory()
 
     if args.resume:
-        (token, confirmed, history, first_turn, commands, food_recovery,
+        (token, confirmed, history, first_turn, commands, last_model_choice,
          auto_scout_result, resource_views, search_intent, food_plan, previous_work_areas) = resume_history(args)
         if continue_economy and history[-1].age < 1:
             raise ValueError("The recorded match has not reached Feudal Age yet")
     else:
         args.output.mkdir(parents=True, exist_ok=False)
         token = prepared_token(args.profile)
-        confirmed, history, first_turn, commands, food_recovery = None, [], 1, [], None
+        confirmed, history, first_turn, commands, last_model_choice = None, [], 1, [], None
         auto_scout_result = None
         resource_views = ()
         search_intent = None
@@ -374,12 +376,12 @@ def run(args, *, model_factory=None):
                 last_game_s = collector.samples()[-1].game_s
                 economy_start = collector.wait(lambda sample: sample.game_s > last_game_s,
                                                timeout=args.listen_wait).game_s
-                food_recovery = food_plan = None
+                last_model_choice = food_plan = None
                 append(args.output / "actions.jsonl", dict(event="post_feudal_start", game_s=economy_start,
                                                           duration_game_s=args.post_feudal_game_seconds))
             result = play(args, collector, model, first, time.monotonic() + args.seconds, initial=initial,
                           sequence=confirmed["sequence"] if confirmed else 0, first_turn=first_turn,
-                          commands=commands, food_recovery=food_recovery, auto_scout_result=auto_scout_result,
+                          commands=commands, last_model_choice=last_model_choice, auto_scout_result=auto_scout_result,
                           resource_views=resource_views, search_intent=search_intent, food_plan=food_plan,
                           previous_work_areas=previous_work_areas, economy_start=economy_start)
     except Exception as error:

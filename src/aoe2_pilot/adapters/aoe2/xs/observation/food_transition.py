@@ -1,4 +1,4 @@
-"""Summarize observed food and scouting evidence for the XS Feudal objective."""
+"""Summarize observed food and scouting evidence."""
 
 from math import dist
 
@@ -9,7 +9,6 @@ from .game_observation import scout_feedback
 
 FOOD_KINDS = ("livestock", "berries", "hunt")
 RECENT_GAME_SECONDS = 30
-FOOD_TREND_MIN_GAME_S = 60
 SCOUT_NEARBY_TILES = 6
 SITE_REVIEW_TILES = 4
 CAMERA_REACH_TILES = 17
@@ -137,82 +136,17 @@ def food_context(snapshot, samples, commands, actionable):
                 last_scout=scout_food_observation(snapshot, commands, full_views))
 
 
-def update_food_recovery(snapshot, food, previous, *, budget):
-    """Keep an active recovery visible until the upgrade's food is available."""
-    if snapshot.age != 0 or snapshot.feudal_state in (2, 4):
-        return None
-
-    recent = food["recent_stock"]
-    active = previous and previous["state"] != "stock_ready"
-    since = previous["since_game_s"] if active else snapshot.game_s
-    if not budget["shortfall"]:
-        return dict(task="restore_food_income", since_game_s=since, state="stock_ready", choices=[]) if active else None
-
-    has_workers = food["workers_carrying_food"] or food["workers_targeting_known_food"]
-    no_source = recent["window_game_s"] >= 15 and not has_workers
-    has_trend = budget["window_game_s"] >= FOOD_TREND_MIN_GAME_S
-    not_accumulating = has_trend and budget["net_change"] <= 0
-    if not active and not no_source and not not_accumulating:
-        return None
-
-    if no_source:
-        state = "needs_food_source"
-    elif not_accumulating:
-        state = "stock_not_accumulating"
-    elif has_trend:
-        state = "stock_growing"
-    else:
-        state = "awaiting_food_delivery"
-
-    choices = []
-    if any(bucket["targets"] for bucket in food["actionable_wild_food"].values()):
-        choices.append("gather_visible_food")
-    if food["berry_sites"] and not any(site["currently_actionable"] for site in food["berry_sites"]):
-        choices.append("camera_recheck_known_berries")
-    if food.get("scout_berry_sites"):
-        choices.append("camera_check_scout_berry_site")
-    review = food.get("scout_berry_review")
-    if review and review["state"] == "no_current_target" and snapshot.records("scout"):
-        choices.append("scout_reveal_berry_site")
-    if snapshot.records("scout"):
-        scout = food.get("last_scout")
-        if scout and scout["state"] == "auto_scouting":
-            choices.append("camera_check_auto_scout_area")
-        else:
-            choices.extend(("auto_scout", "scout_another_area"))
-    if snapshot.farm_available is False and snapshot.wood >= snapshot.building_cost("mill"):
-        choices.append("build_mill_to_unlock_farms")
-    if snapshot.farm_available is not False and snapshot.wood >= snapshot.building_cost("farm"):
-        choices.append("build_farm")
-    income = budget.get("observed_income", 0)
-    spending = budget.get("observed_spending", 0)
-    if income:
-        income_state = "observed_income_offset" if spending >= income and budget["net_change"] <= 0 else "income_observed"
-    else:
-        income_state = "work_seen_delivery_unconfirmed" if has_workers else "no_food_work_seen"
-    return dict(task="restore_food_income", since_game_s=since, state=state, choices=choices,
-                food_income_state=income_state)
-
-
-def food_dispatch_summary(snapshot, food, workforce, budget, farms, placements):
-    """Put current options next to the food shortfall and recent cash flow."""
-    counts = workforce["gathering_by_resource"]
-    farm_states = {state: [] for state in ("open", "occupied", "uncertain", "under_construction")}
-    for ident, farm in farms.items():
-        farm_states[farm["state"]].append(ident)
-    pending_farms = [site["point"] for site in placements
-                     if site["building"] == "farm" and site["state"] == "sent_pending"]
-    berry_sites = food["berry_sites"] + food["scout_berry_sites"]
-    remembered = next((site["tile"] for site in berry_sites if not site.get("currently_actionable")), None)
-    return dict(shortfall=budget["shortfall"], food_workers=counts["food"], wood_workers=counts["wood"],
-                idle_ids=workforce["idle_ids"], stalled_ids=workforce["stalled_ids"],
-                active_food_work_seen=bool(counts["food"] or food["workers_targeting_known_food"]
+def food_status(food, allocation):
+    """Report observed activity and cash flow using the shared dispatch candidates."""
+    balance = allocation["resources"]["food"]
+    return dict(window_game_s=allocation["window_game_s"],
+                stock=balance["stock"], net_change=balance["net"],
+                observed_income=balance["income_seen"], observed_spending=balance["spending_seen"],
+                food_workers=balance["workers"],
+                active_food_work_seen=bool(balance["workers"] or food["workers_targeting_known_food"]
                                            or food["workers_carrying_food"]),
-                observed_food_income=budget["observed_income"], observed_food_spending=budget["observed_spending"],
-                food_window_game_s=budget["window_game_s"], wood=snapshot.wood,
-                new_farm_wood=snapshot.building_cost("farm"), farm_unlocked=snapshot.farm_available,
-                wild_food_targets={kind: group["targets"] for kind, group in food["actionable_wild_food"].items()},
-                berry_recheck_tile=remembered, farm_ids=farm_states, pending_farm_sites=pending_farms)
+                current_targets=balance["current_targets"],
+                recently_rejected_targets=balance.get("recently_rejected_targets", []))
 
 
 def update_food_plan(answer, previous):

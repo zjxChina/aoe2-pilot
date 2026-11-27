@@ -52,7 +52,9 @@ def resume_history(args):
     previous_work_areas = {resource: next((event[f"{resource}_area"] for event in reversed(events)
                                           if event.get(f"{resource}_area")), None)
                            for resource in WORK_AREAS}
-    return (token, confirmed, history, next_turn, commands, last_observation.get("food_recovery"),
+    last_model_choice = next((event["answer"] for event in reversed(events)
+                              if isinstance(event.get("answer"), dict) and "action" in event["answer"]), None)
+    return (token, confirmed, history, next_turn, commands, last_model_choice,
             auto_scout_result, resource_views, search_intent, food_plan, previous_work_areas)
 
 
