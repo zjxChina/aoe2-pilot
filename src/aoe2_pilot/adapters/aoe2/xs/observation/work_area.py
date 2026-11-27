@@ -1,0 +1,138 @@
+"""Relate workers to their current resource area and observed drop-off."""
+
+from collections import Counter
+from itertools import pairwise
+from math import dist
+
+from ..trials.build_evidence import DROP_OFFS, STOCKS, complete, deposit
+from ..bridge.xs_bridge import available_worker
+
+
+WORK_AREA_TILES = 6
+WORK_TARGET_MEMORY_GAME_S = 35
+DELIVERY_HISTORY_GAME_S = 100
+CAMERA_REACH_TILES = 17
+WORK_AREAS = {"wood": ("W1", "lumber_camp"), "food": ("F1", "mill"),
+              "gold": ("gold", "mining_camp"), "stone": ("stone", "mining_camp")}
+
+
+def unseen_sources(snapshot, recent, known, resource):
+    """Approximate unseen work sites from our own workers loading a resource in place."""
+    actors = {worker["id"]: worker["target"] for worker in snapshot.records("worker").values()
+              if worker["target"] >= 0 and worker["target"] not in known and worker["target"] not in snapshot.entities
+              and available_worker(worker, reassign=True)}
+    estimates = {}
+    if not actors:
+        return estimates
+    for before, after in reversed(list(pairwise(recent))):
+        if not 0 < after.game_s - before.game_s <= 2:
+            continue
+        for actor, target in actors.items():
+            if target in estimates:
+                continue
+            old, new = before.entities.get(actor), after.entities.get(actor)
+            if (old is not None and new is not None and old["target"] == new["target"] == target
+                    and old.get(resource, 0) < new.get(resource, 0)
+                    and dist(old["position"][:2], new["position"][:2]) <= 0.5):
+                estimates[target] = (after.game_s, dict(kind=resource, position=new["position"]))
+        if len(estimates) == len(set(actors.values())):
+            break
+    return estimates
+
+
+def resource_work_area(snapshot, samples, actionable, previous=None, *, resource, camera_steps=None):
+    history = [sample for sample in samples if sample.game_s < snapshot.game_s] + [snapshot]
+    recent = [sample for sample in history if snapshot.game_s - sample.game_s <= DELIVERY_HISTORY_GAME_S]
+    source_kinds = {kind for kind, stock in STOCKS.items() if stock == resource}
+    if resource == "food":
+        source_kinds.add("farm")
+    sources = {ident: (sample.game_s, row) for sample in history for ident, row in sample.entities.items()
+               if row["kind"] in source_kinds and (row["kind"] != "farm" or complete(row))}
+    estimates = unseen_sources(snapshot, recent, sources, resource) if resource != "food" else {}
+    sources.update(estimates)
+    assignments = {}
+    for worker in snapshot.records("worker").values():
+        if not available_worker(worker, reassign=True):
+            continue
+        current_kind = snapshot.entities.get(worker["target"], {}).get("kind")
+        if (current_kind in STOCKS or current_kind == "farm") and current_kind not in source_kinds:
+            continue
+        source = next((target for target in (worker["target"], worker.get("secondary_target")) if target in sources), None)
+        if source is None and worker.get(resource, 0) > 0:
+            for sample in reversed(recent):
+                if snapshot.game_s - sample.game_s > WORK_TARGET_MEMORY_GAME_S:
+                    break
+                target = sample.entities.get(worker["id"], {}).get("target")
+                if target in sources:
+                    source = target
+                    break
+        if source is not None:
+            assignments[worker["id"]] = source
+    if not assignments:
+        return None
+
+    points = {ident: sources[ident][1]["position"][:2] for ident in sorted(set(assignments.values()))}
+    groups = {ident: {other for other, position in points.items() if dist(anchor, position) <= WORK_AREA_TILES}
+              for ident, anchor in points.items()}
+    counts = Counter(assignments.values())
+    anchor = max(groups, key=lambda ident: (sum(counts[target] for target in groups[ident]),
+                                           len(groups[ident]), sources[ident][0]))
+    dropoffs = [row for row in snapshot.entities.values() if row["kind"] in DROP_OFFS[resource]
+                and (row["kind"] == "town_center" or complete(row))]
+    site, building = WORK_AREAS[resource]
+    cost = snapshot.building_cost(building)
+
+    def describe_area(site_id, area_anchor, group):
+        point = list(points[area_anchor])
+        workers = {worker: sources[ident][1]["kind"] for worker, ident in assignments.items() if ident in group}
+        local_sources = {ident for ident, (_, row) in sources.items()
+                         if dist(point, row["position"][:2]) <= WORK_AREA_TILES}
+        closest = min(dropoffs, key=lambda row: dist(point, row["position"][:2]), default=None)
+        deliveries = [evidence for building in dropoffs
+                      if (evidence := deposit(recent, building, resource, recent[0].game_s, worker_ids=workers,
+                                              source_ids=local_sources, newest_first=True)) is not None]
+        delivery = max(deliveries, key=lambda row: row["game_s"], default=None)
+        area = dict(site=site_id, resource=resource, tile=point, worker_ids=sorted(workers),
+                    work_sources=dict(sorted(Counter(workers.values()).items())),
+                    last_seen_game_s=max(sources[ident][0] for ident in group),
+                    current_resource_ids=sorted(ident for ident in local_sources & actionable if ident in snapshot.entities),
+                    dropoff_building=building, dropoff_wood_cost=cost, can_afford_dropoff=snapshot.wood >= cost,
+                    camera_reachable=all(abs(a - b) <= CAMERA_REACH_TILES for a, b in zip(point, snapshot.camera)))
+        if resource in ("gold", "stone"):
+            carrying = [snapshot.entities[ident] for ident in workers if snapshot.entities[ident].get(resource, 0) > 0]
+            dropoff_ids = {row["id"] for row in dropoffs}
+            area.update(carried_units=sum(row[resource] for row in carrying),
+                        returning_worker_ids=sorted(row["id"] for row in carrying if
+                                                    {row["target"], row.get("secondary_target")} & dropoff_ids))
+        if area_anchor in estimates:
+            area["estimated_tile"] = True
+        if closest is not None:
+            area["nearest_dropoff"] = dict(id=closest["id"], kind=closest["kind"],
+                                          straight_tiles=round(dist(point, closest["position"][:2]), 1))
+        if delivery is not None:
+            area["confirmed_delivery"] = dict(id=delivery["building_id"], worker_id=delivery["worker_id"],
+                                              game_s=delivery["game_s"],
+                                              straight_tiles=round(dist(point, delivery["building_position"][:2]), 1))
+        if not area["camera_reachable"] and camera_steps:
+            area["toward"] = min(camera_steps, key=lambda direction: dist(point, camera_steps[direction]))
+        return area
+
+    group = groups[anchor]
+    area = describe_area(site, anchor, group)
+    worker_tiles = {str(worker): list(points[target]) for worker, target in assignments.items()}
+    previous_tiles = (previous or {}).get("worker_tiles", {})
+    area.update(assigned_count=len(assignments), outside_main_worker_ids=sorted(assignments.keys() - set(area["worker_ids"])),
+                worker_tiles=worker_tiles,
+                moved_workers=[dict(id=int(worker), from_tile=previous_tiles[worker], to_tile=point)
+                               for worker, point in sorted(worker_tiles.items())
+                               if worker in previous_tiles and dist(point, previous_tiles[worker]) > WORK_AREA_TILES])
+    other_targets = points.keys() - group
+    if other_targets:
+        secondary = max(sorted(other_targets),
+                        key=lambda ident: (sum(counts[target] for target in groups[ident] & other_targets),
+                                           sources[ident][0]))
+        secondary_site = site[:-1] + "2" if site.endswith("1") else site + "2"
+        area["other_area"] = describe_area(secondary_site, secondary, groups[secondary] & other_targets)
+    if previous is not None and dist(area["tile"], previous["tile"]) > WORK_AREA_TILES:
+        area["previous_tile"] = previous["tile"]
+    return area

@@ -1,0 +1,157 @@
+"""Parse model decisions against the current AoE2 observation."""
+
+from ..bridge.xs_bridge import BUILDINGS, FEUDAL_BUILDINGS, LABELS, MAP_RESOURCES, MAX_GATHER_ACTORS
+from ..bridge.xs_bridge import RESOURCES, STOCK_BY_SOURCE, available_worker, idle
+
+
+def entity_reference(value, targets):
+    if type(value) is int:
+        return value
+    if not isinstance(value, str) or not 1 <= len(value) <= 12:
+        return None
+    if value.isascii() and value.isdecimal():
+        ident = int(value)
+        return ident if ident in targets else None
+    suffix = value[1:]
+    if not suffix.isascii() or not suffix.isdecimal():
+        return None
+    ident = int(suffix)
+    row = targets.get(ident)
+    if row and value == f"{LABELS.get(row['kind'])}{ident}":
+        return ident
+    return None
+
+
+def require_decision_action(answer):
+    if not isinstance(answer, dict):
+        raise ValueError("Expected one JSON object")
+    if "action" not in answer:
+        raise ValueError('missing_action: 决策 JSON 顶层缺少必填字段 "action"，请填写本轮选定的动作名和对应参数。')
+    action = answer["action"]
+    if not isinstance(action, str) or not action.strip():
+        raise ValueError('invalid_action: "action" 必须是本轮可用动作的名称。')
+    return action
+
+
+def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_sites=(), camera_steps=None):
+    action = require_decision_action(answer)
+    if action == "observe":
+        return dict(action=action)
+    if map_actions and action == "camera" and "direction" in answer:
+        direction = answer["direction"]
+        if any(answer.get(key) is not None for key in ("point", "target", "site")):
+            raise ValueError("换视野请只指定 direction、point、target 或 site 其中一种")
+        if not isinstance(direction, str) or direction not in (camera_steps or {}):
+            raise ValueError("请使用本轮 camera_steps 中列出的方向")
+        return dict(action=action, target=-1, point=list(camera_steps[direction]), direction=direction, actors=[])
+    if feudal and map_actions and action == "auto_scout":
+        target = answer.get("target")
+        if type(target) is not int or targets.get(target, {}).get("kind") != "scout":
+            raise ValueError("请指定当前列出的己方开局斥候 ID")
+        return dict(action=action, target=target, actors=[])
+    if feudal and map_actions and action == "camera" and ("site" in answer or isinstance(answer.get("target"), str)):
+        if answer.get("point") is not None or ("site" in answer and answer.get("target") is not None):
+            raise ValueError("换视野请只指定 direction、point、target 或 site 其中一种")
+        reference = answer.get("site", answer.get("target"))
+        site = next((item for item in survey_sites if item["site"] == reference), None)
+        if site is None:
+            ident = entity_reference(reference, targets)
+            if ident in targets:
+                return dict(action=action, point=list(targets[ident]["position"][:2]), target=ident, actors=[])
+            raise ValueError("请使用本轮给出的侦察点或工作区域编号")
+        if site.get("camera_reachable") is False:
+            direction = site.get("toward")
+            step = (camera_steps or {}).get(direction)
+            if step is None:
+                raise ValueError("该地点离当前镜头太远，本轮没有可用的接近方向")
+            return dict(action=action, target=-1, point=list(step), direction=direction,
+                        site_destination=dict(site=reference, tile=list(site["tile"])), actors=[])
+        return dict(action=action, target=-1, point=list(site["tile"]), site=site["site"], actors=[])
+    if map_actions and not feudal and action == "finish":
+        assessments = {kind: answer.get(kind) for kind in ("mill", "mining_camp")}
+        if any(not isinstance(value, str) or not value.strip() for value in assessments.values()):
+            raise ValueError("Describe the outcome or rationale for both optional resource buildings")
+        return dict(action=action, assessments=assessments)
+    if map_actions and action == "camera" and "target" in answer:
+        target = answer["target"]
+        if type(target) is not int or target not in targets:
+            raise ValueError("镜头目标请用当前列出的资源或建筑 ID")
+        return dict(action=action, point=list(targets[target]["position"][:2]), target=target, actors=[])
+    if map_actions and action in ("build", "camera", "scout"):
+        point = answer.get("point")
+        if not isinstance(point, list) or len(point) != 2 or any(
+            type(value) not in (int, float) or not 1 <= value <= 1000 or (value * 2) % 1 for value in point
+        ):
+            raise ValueError("point 请使用画面的地图坐标，精确到半格，例如 [120, 84.5]")
+        if action == "camera":
+            return dict(action=action, point=point, target=-1, actors=[])
+        if action == "scout":
+            target = answer.get("target")
+            if type(target) is not int or targets.get(target, {}).get("kind") != "scout":
+                raise ValueError("请指定当前列出的己方斥候 ID")
+            return dict(action=action, point=point, target=target, actors=[])
+        building = answer.get("building")
+        actors = answer.get("actors")
+        raw_anchor = answer.get("resource_id")
+        anchor = entity_reference(raw_anchor, targets) if feudal else raw_anchor
+        kinds = FEUDAL_BUILDINGS if feudal else BUILDINGS
+        if not isinstance(building, str) or building not in kinds:
+            raise ValueError("Unknown building")
+        if not isinstance(actors, list) or len(actors) != 1 or type(actors[0]) is not int:
+            raise ValueError("Construction requires exactly one worker ID")
+        resource = targets.get(anchor, {}).get("kind") if type(anchor) is int else None
+        mill_without_anchor = feudal and building == "mill" and raw_anchor is None
+        if building in RESOURCES and not mill_without_anchor and resource not in RESOURCES[building]:
+            if feudal:
+                matching_ids = [ident for ident, row in targets.items() if row["kind"] in RESOURCES[building]]
+                if not matching_ids:
+                    raise ValueError(f"本帧没有 {building} 对应的可用资源 ID。可换视野找资源，或改做其他操作。")
+                raise ValueError(f"{building} 的 resource_id 应使用当前同类目标之一：{matching_ids}")
+            raise ValueError("Choose a currently listed resource of the appropriate kind")
+        actor = targets.get(actors[0])
+        if not actor or actor["kind"] != "worker":
+            raise ValueError("请指定当前列出的己方村民 ID")
+        return dict(action=action, target=kinds[building], building=building,
+                    point=point, actors=actors, resource_id=anchor if resource else None, resource=resource,
+                    reassign=answer.get("reassign", not idle(actor)) is True)
+    target = answer.get("target")
+    if feudal and action == "gather":
+        target = entity_reference(target, targets)
+    if type(target) is not int or target not in targets:
+        if feudal and action == "gather":
+            reference = repr(answer.get("target"))[:30]
+            raise ValueError(f"采集目标 {reference} 未匹配本帧资源编号。"
+                             "请从所需资源的 current_targets 原样选一个标签；为空时可换视野重新找。"
+                             "旧侦察记录只用于回查。")
+        raise ValueError("Target must be a currently listed integer ID")
+    kind = targets[target]["kind"]
+    if action == "train" and kind == "town_center":
+        return dict(action=action, target=target, actors=[])
+    if feudal and action == "research_feudal" and kind == "town_center":
+        return dict(action=action, target=target, actors=[])
+    actors = answer.get("actors")
+    gatherable = set(MAP_RESOURCES) if map_actions else {"wood", "berries", "livestock"}
+    if feudal:
+        gatherable.add("farm")
+    if action == "gather" and kind in gatherable and isinstance(actors, list):
+        if feudal and "resource" in answer and answer["resource"] != STOCK_BY_SOURCE[kind]:
+            raise ValueError(f"目标 {LABELS[kind]}{target} 属于 {STOCK_BY_SOURCE[kind]}，与所声明的采集资源不符。"
+                             "请在本轮调配表中重新选择对应资源的目标。")
+        if not actors or any(type(actor) is not int for actor in actors):
+            raise ValueError("Provide one to six numeric worker IDs")
+        if len(set(actors)) != len(actors):
+            raise ValueError("Do not repeat an actor ID")
+        if kind == "farm" and len(actors) > 1:
+            raise ValueError(f"农田 {target} 一次只能安排一名村民，请自行选择一人和其他人的工作")
+        decision = dict(action=action, target=target, actors=actors, resource=kind)
+        if map_actions and answer.get("reassign") is True:
+            decision["reassign"] = True
+        if len(actors) > MAX_GATHER_ACTORS:
+            if not feudal or not decision.get("reassign"):
+                raise ValueError("Provide one to six numeric worker IDs")
+            if any(actor not in targets or not available_worker(targets[actor], reassign=True) for actor in actors):
+                raise ValueError("整组改派须使用本轮仍可调动的己方村民 ID")
+            decision["actors"] = actors[:MAX_GATHER_ACTORS]
+            decision["remaining_actors"] = actors[MAX_GATHER_ACTORS:]
+        return decision
+    raise ValueError("Unsupported action or target type")

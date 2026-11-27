@@ -1,0 +1,113 @@
+from dataclasses import replace
+import unittest
+
+from aoe2_pilot.adapters.aoe2.xs.actions.map_action_checks import map_command
+from aoe2_pilot.adapters.aoe2.xs.actions.build_site import resolve_build_site
+from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
+from aoe2_pilot.adapters.aoe2.xs.observation.work_area import resource_work_area
+from xs_fixtures import entity, sample
+
+
+class WorkAreaTests(unittest.TestCase):
+    def test_mine_area_keeps_stone_delivery_separate_from_gold(self):
+        center = entity(10, "town_center", position=(20, 20, 0))
+        stone = entity(41, "stone", food=350, position=(28.5, 21.5, 0))
+        gold = entity(42, "gold", wood=800, position=(28.5, 22.5, 0))
+        miner = dict(entity(12, target=41, action=609, position=(21, 20, 0)), stone=10, secondary_target=10)
+        worker = entity(13, position=(25, 20, 0))
+        before = replace(sample(10, center, stone, gold, miner, worker), camera=(27, 21, 0),
+                         minerals={"stone": 200, "gold": 100})
+        after = replace(sample(11, center, stone, gold, dict(miner, stone=0), worker), camera=before.camera,
+                        minerals={"stone": 210, "gold": 100})
+        returning = resource_work_area(before, [], {41, 42}, resource="stone")
+        self.assertEqual(returning["carried_units"], 10)
+        self.assertEqual(returning["returning_worker_ids"], [12])
+        self.assertNotIn("confirmed_delivery", returning)
+        self.assertIsNone(resource_work_area(before, [], {41, 42}, resource="gold"))
+        area = resource_work_area(after, [before], {41, 42}, resource="stone")
+        self.assertEqual(area["confirmed_delivery"]["id"], 10)
+        order = resolve_build_site(dict(action="build", building="mining_camp", actors=[13], site="stone"),
+                                   after.entities, after, (1621, 909), {"stone": area})
+        self.assertEqual(order["site_grounding"]["source_ids"], [41])
+        self.assertEqual(order["site_grounding"]["stock"], "stone")
+
+    def test_offscreen_wood_workers_remain_visible_as_a_revisit_option(self):
+        center = entity(10, "town_center", position=(31, 30, 0))
+        visible_tree = entity(50, "wood", wood=100, position=(42.5, 29.5, 0))
+        visible_worker = entity(11, target=50, action=613)
+        carrying = [entity(ident, target=70, wood=3, action=613, position=(17, y, 0))
+                    for ident, y in ((12, 31), (13, 32))]
+        before = sample(10, center, visible_tree, visible_worker, *carrying)
+        loading = sample(11, center, visible_tree, visible_worker, *(dict(row, wood=4) for row in carrying))
+        returning = replace(sample(12, center, visible_tree, visible_worker,
+                                   *(dict(row, wood=9, position=(21, 31, 0), secondary_target=10) for row in carrying)),
+                            camera=(41, 30, 0))
+        steps = {"left": [35, 30], "right": [46, 30]}
+        area = resource_work_area(returning, [before, loading], {50}, resource="wood", camera_steps=steps)
+        self.assertTrue(area["estimated_tile"])
+        self.assertEqual(area["tile"], [17, 31])
+        self.assertEqual(area["worker_ids"], [12, 13])
+        self.assertEqual(area["current_resource_ids"], [])
+        self.assertEqual(area["toward"], "left")
+        self.assertEqual(area["nearest_dropoff"]["kind"], "town_center")
+        self.assertEqual(resource_work_area(returning, [before], {50}, resource="wood")["tile"], [42.5, 29.5])
+        decision = parse_decision({"action": "camera", "site": "W1"}, returning.entities, map_actions=True,
+                                  feudal=True, survey_sites=[area], camera_steps=steps)
+        self.assertEqual(decision["point"], [35, 30])
+        self.assertEqual(decision["site_destination"], {"site": "W1", "tile": [17, 31]})
+        self.assertEqual(map_command(decision, returning, returning, (1621, 909)), 4)
+
+    def test_new_work_targets_are_a_revisit_option_and_not_current_gather_targets(self):
+        center = entity(10, "town_center", position=(10, 10, 0))
+        nearby = entity(41, "wood", wood=50, position=(13.5, 10.5, 0))
+        remote = entity(42, "wood", wood=50, position=(22.5, 10.5, 0))
+        worker = entity(11, target=41, action=613, wood=10)
+        before = sample(5, center, nearby, remote, worker)
+        old = resource_work_area(before, [], {41, 42}, resource="wood")
+        returning = dict(worker, target=10, secondary_target=42, position=(11, 10, 0))
+        full = sample(10, center, returning)
+        after = replace(sample(11, center, dict(returning, wood=0), wood=160), camera=(10, 10, 0))
+        area = resource_work_area(after, [before, full], set(), old, resource="wood")
+        self.assertEqual(area["previous_tile"], [13.5, 10.5])
+        self.assertEqual(area["tile"], [22.5, 10.5])
+        self.assertEqual(area["moved_workers"], [{"id": 11, "from_tile": [13.5, 10.5], "to_tile": [22.5, 10.5]}])
+        self.assertEqual(area["current_resource_ids"], [])
+        self.assertEqual(area["confirmed_delivery"]["id"], 10)
+        targets = after.entities
+        decision = parse_decision({"action": "camera", "site": "W1"}, targets, map_actions=True,
+                                  feudal=True, survey_sites=[area])
+        self.assertEqual(map_command(decision, after, after, (1621, 909)), 4)
+        with self.assertRaises(ValueError):
+            parse_decision({"action": "gather", "target": 42, "actors": [11]}, targets,
+                           map_actions=True, feudal=True, survey_sites=[area])
+
+    def test_food_area_combines_farmers_and_berry_gatherers_with_their_actual_dropoff(self):
+        center = entity(10, "town_center", position=(10, 10, 0))
+        fruit = entity(41, "berries", food=50, position=(22.5, 10.5, 0))
+        farm = dict(entity(42, "farm", position=(24.5, 10.5, 0)), build_points=15, required_points=15)
+        farmer = entity(11, target=42, action=613)
+        returning = dict(entity(12, target=10, action=613, food=10, position=(11, 10, 0)), secondary_target=41)
+        before = sample(10, center, fruit, farm, farmer, returning)
+        after = replace(sample(11, center, farm, farmer, dict(returning, food=0), food=60, wood=126), camera=(10, 10, 0))
+        area = resource_work_area(after, [before], {42}, resource="food")
+        self.assertEqual(area["site"], "F1")
+        self.assertEqual(area["work_sources"], {"berries": 1, "farm": 1})
+        self.assertEqual(area["confirmed_delivery"]["id"], 10)
+        self.assertEqual(area["dropoff_building"], "mill")
+        self.assertTrue(area["can_afford_dropoff"])
+
+    def test_secondary_site_can_be_selected_without_changing_the_main_group(self):
+        near = entity(51, "wood", wood=100, position=(30.5, 30.5, 0))
+        far = entity(52, "wood", wood=100, position=(40.5, 30.5, 0))
+        workers = [entity(11, target=51), entity(12, target=51), entity(13, target=52)]
+        view = replace(sample(15, near, far, *workers), camera=(35, 30, 0))
+        area = resource_work_area(view, [], {51, 52}, resource="wood")
+        self.assertEqual(area["assigned_count"], 3)
+        self.assertEqual(area["worker_ids"], [11, 12])
+        self.assertEqual(area["outside_main_worker_ids"], [13])
+        other = area["other_area"]
+        self.assertEqual(other["site"], "W2")
+        self.assertEqual(other["worker_ids"], [13])
+        order = resolve_build_site(dict(action="build", building="lumber_camp", actors=[13], site="W2"),
+                                   view.entities, view, (1621, 909), {"wood": area})
+        self.assertEqual(order["resource_id"], 52)

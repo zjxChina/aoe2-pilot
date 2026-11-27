@@ -1,0 +1,264 @@
+import unittest
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from PIL import Image
+
+from aoe2_pilot.adapters.aoe2.xs.actions.map_action_checks import map_command
+from aoe2_pilot.adapters.aoe2.xs.trials.feudal_goal import feudal_prompt
+from aoe2_pilot.adapters.aoe2.xs.observation.food_transition import food_context
+from aoe2_pilot.adapters.aoe2.xs.bridge.xs_bridge import END, MAGIC, PACKET, ROW, SCOUT_MOVE, decode, encode
+from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
+from aoe2_pilot.adapters.aoe2.xs.observation.game_observation import build_observation, camera_result, camera_steps
+from aoe2_pilot.adapters.aoe2.xs.observation.game_observation import resource_search_context, scout_feedback, view_point
+from aoe2_pilot.adapters.aoe2.xs.observation.game_observation import retain_view_reason, update_resource_search_intent
+from xs_fixtures import entity, sample
+from aoe2_pilot.adapters.aoe2.xs.actions.auto_scout import enable_auto_scout
+
+
+class ScoutTests(unittest.TestCase):
+    def test_view_reason_survives_without_an_inferred_search_type(self):
+        first = replace(sample(1013), camera=(109.153, 164.501, -1), view_scope="full")
+        options = camera_steps(first, (1304, 728))
+        reason = "寻找食物来源，当前视野内没有可采集的野味或浆果"
+        answer = {"action": "camera", "direction": "right", "reason": reason}
+        decision = parse_decision(answer, {}, map_actions=True, feudal=True, camera_steps=options)
+        command = dict(retain_view_reason(decision, answer), sequence=47, game_s=1023)
+        self.assertIsNone(update_resource_search_intent(answer, None, first.game_s))
+        after = replace(first, game_s=1024, camera=(115, 170, -1))
+        search = resource_search_context(after, [{"kind": "wood", "nearby_trees": 14}], {}, [], commands=[command])
+        self.assertEqual(search["last_view_intent"], dict(reason=reason, action="camera", sequence=47, game_s=1023))
+        self.assertEqual(search["current"]["resource_choices"], {"wood": 1})
+        self.assertNotIn("intent", search)
+        self.assertIn(reason, feudal_prompt(after, [], {}, [], None, resource_search=search))
+        expired = resource_search_context(replace(after, game_s=1324), [], {}, [], commands=[command])
+        self.assertNotIn("last_view_intent", expired)
+
+    def test_model_can_continue_change_or_end_resource_search_across_frames(self):
+        first = replace(sample(25), camera=(99, 175, 0), view_scope="full")
+        command = {"action": "camera", "direction": "up", "search_for": "berries"}
+        intent = update_resource_search_intent(command, None, first.game_s)
+        options = camera_steps(first, (1304, 728))
+        decision = parse_decision(command, {}, map_actions=True, feudal=True, camera_steps=options)
+        next_view = replace(first, game_s=35, camera=(*decision["point"], 0))
+        empty = resource_search_context(next_view, [{"kind": "hunt"}], {}, [], intent=intent)
+        self.assertEqual(empty["intent"]["resource"], "berries")
+        self.assertEqual(empty["intent"]["current_candidates"], 0)
+        self.assertEqual(update_resource_search_intent({"action": "train"}, intent, 40), intent)
+        self.assertEqual(update_resource_search_intent({"search_for": ["berries"]}, intent, 41), intent)
+        self.assertEqual(update_resource_search_intent({"search_for": "berries"}, intent, 42), intent)
+        berry_view = replace(first, game_s=45)
+        found = resource_search_context(berry_view, [{"kind": "berries"}], {}, [empty["current"]], intent=intent)
+        self.assertEqual(found["intent"]["current_candidates"], 1)
+        prompt = feudal_prompt(berry_view, [], {}, [], None, resource_search=found)
+        self.assertIn('"intent": {"resource": "berries", "since_game_s": 25, "current_candidates": 1', prompt)
+        broader = update_resource_search_intent({"search_for": "food"}, intent, 50)
+        overview = resource_search_context(replace(berry_view, game_s=51), [{"kind": "berries"}], {},
+                                           [empty["current"]], intent=broader)
+        self.assertEqual(overview["intent"]["recent_centers_with_candidates"], [empty["current"]["center"]])
+        self.assertIsNone(update_resource_search_intent({"search_for": None}, broader, 52))
+
+    def test_resource_search_preserves_other_views_and_marks_recent_return_directions(self):
+        size = (1304, 728)
+        start = replace(sample(25), camera=(99, 175, 0), view_scope="full")
+        start_options = camera_steps(start, size)
+        seen = resource_search_context(start, [{"kind": "wood", "nearby_trees": 1}], start_options, [])
+        looked_up = replace(start, game_s=43, camera=(*start_options["up"], 0))
+        options = camera_steps(looked_up, size)
+        stale = dict(seen["current"], center=options["left"], game_s=-400)
+        search = resource_search_context(looked_up, [], options, [stale, seen["current"]])
+        self.assertEqual(search["current"]["resource_choices"], {})
+        self.assertEqual(search["current"]["largest_wood_group"], 0)
+        self.assertEqual(search["other_recent_views"], [seen["current"]])
+        self.assertEqual(search["directions_recently_centered"], ["down"])
+        self.assertEqual(search["other_recent_views"][0]["largest_wood_group"], 1)
+
+        returned = replace(start, game_s=50, camera=(99.1, 174.8, 0))
+        scan = resource_search_context(returned, [{"kind": "berries", "id": 38}], start_options,
+                                       [seen["current"], search["current"]])
+        self.assertEqual(scan["current"]["resource_choices"], {"berries": 1})
+        self.assertEqual(scan["other_recent_views"], [search["current"]])
+        self.assertEqual(scan["directions_recently_centered"], ["up"])
+        prompt = feudal_prompt(returned, [], {}, [], None, look_options=start_options, resource_search=scan)
+        self.assertIn('"directions_recently_centered": ["up"]', prompt)
+        self.assertNotIn('"id": 38', prompt)
+
+    def test_directed_camera_can_find_a_new_target_without_an_initial_resource_id(self):
+        size = (1304, 728)
+        worker = entity(21, position=(99, 175, 0))
+        before = replace(sample(20, worker), camera=(99, 175, 0), view_scope="full")
+        options = camera_steps(before, size)
+        pixels = {name: view_point((*point, 0), before.camera, before.zoom, size) for name, point in options.items()}
+        self.assertLess(pixels["left"][0], size[0] // 2)
+        self.assertGreater(pixels["right"][0], size[0] // 2)
+        self.assertLess(pixels["up"][1], size[1] // 2)
+        self.assertGreater(pixels["down"][1], size[1] // 2)
+        decision = parse_decision({"action": "camera", "direction": "left"}, {}, map_actions=True,
+                                  feudal=True, camera_steps=options)
+        self.assertEqual(map_command(decision, before, before, size), 4)
+        with self.assertRaisesRegex(ValueError, "视野已变化"):
+            map_command(decision, before, replace(before, camera=(100, 175, 0)), size)
+        order = dict(decision, sequence=1, game_s=20, camera_before=[99, 175])
+        self.assertIsNone(camera_result(before, [order]))
+        self.assertEqual(camera_result(replace(before, game_s=21), [order])["state"], "unchanged")
+        berry = entity(38, "berries", food=125, position=(*decision["point"], 0))
+        after = replace(before, game_s=21, camera=berry["position"], entities={21: worker, 38: berry})
+        self.assertIsNone(camera_result(replace(after, view_scope="compact"), [order]))
+        feedback = camera_result(after, [order])
+        self.assertEqual((feedback["state"], feedback["direction"]), ("moved", "left"))
+        _, targets, descriptions = build_observation(after, Image.new("RGB", size), {21}, map_actions=True)
+        prompt = feudal_prompt(after, [order], {}, descriptions, None, look_options=camera_steps(after, size),
+                               last_camera=feedback)
+        self.assertIn('"camera_steps": {"left":', prompt)
+        self.assertIn('"state": "moved"', prompt)
+        self.assertIn('"berries": 1', prompt)
+        gather = parse_decision({"action": "gather", "actors": [21], "target": 38}, targets,
+                                map_actions=True, feudal=True)
+        self.assertEqual(gather["resource"], "berries")
+
+    def test_direction_must_be_offered_by_this_view_and_cannot_be_mixed_with_a_target(self):
+        for answer, error in (({"direction": "up"}, "本轮 camera_steps"),
+                              ({"direction": ["left"]}, "本轮 camera_steps"),
+                              ({"direction": "left", "target": 77}, "其中一种")):
+            with self.subTest(answer=answer), self.assertRaisesRegex(ValueError, error):
+                parse_decision(dict(action="camera", **answer), {}, map_actions=True, camera_steps={"left": [4, 4]})
+
+    def test_plugin_scout_sighting_is_a_camera_site_until_a_fresh_view_checks_it(self):
+        head = ROW.pack(MAGIC, 42, 18, 1, 2, 1000, 4, 1, 200, 200, 99000, 175000, -1000, 3, END)
+        berry = ROW.pack(MAGIC, 42, 18, 21, 77, 59, 0, -1, 0, 125, 89500, 164500, 0, 0, END)
+        tail = ROW.pack(MAGIC, 42, 18, 8, 2, 0, 1, *([0] * 7), END)
+        sighting = decode(head + berry + tail, 42)
+        self.assertNotIn(77, sighting.entities)
+        self.assertEqual(sighting.scout_berries[77]["food"], 125)
+        current = replace(sighting, game_s=21, view_scope="full", scout_berries={})
+        food = food_context(current, [sighting, current], [], current.entities)
+        sites = food["scout_berry_sites"]
+        self.assertEqual(sites, [dict(site="S1", tile=(89.5, 164.5), last_seen_game_s=18, bushes_seen=1)])
+        self.assertEqual(food["actionable_wild_food"]["berries"]["targets"], 0)
+        swapped = parse_decision({"action": "camera", "site": "S1"}, {}, map_actions=True,
+                                 feudal=True, survey_sites=sites)
+        self.assertEqual(parse_decision({"action": "camera", "target": "S1"}, {}, map_actions=True,
+                                        feudal=True, survey_sites=sites), swapped)
+        self.assertEqual(map_command(swapped, current, current, (1628, 909)), 4)
+        with self.assertRaisesRegex(ValueError, "离当前镜头太远"):
+            map_command(swapped, current, replace(current, camera=(120, 175, 0)), (1628, 909))
+        with self.assertRaisesRegex(ValueError, "本轮给出的侦察点"):
+            parse_decision({"action": "camera", "site": "S9"}, {}, map_actions=True,
+                           feudal=True, survey_sites=sites)
+        reviewed = replace(current, game_s=26, camera=(89.5, 164.5, 0))
+        self.assertEqual(food_context(reviewed, [sighting, current, reviewed], [], {})["scout_berry_sites"], [])
+
+    def test_auto_scout_exposes_active_order_without_a_manual_destination(self):
+        scout = entity(51, "scout", position=(7, 5, 0))
+        before = sample(5, scout)
+        decision = parse_decision({"action": "auto_scout", "target": 51}, before.entities,
+                                  map_actions=True, feudal=True)
+        self.assertEqual(decision, {"action": "auto_scout", "target": 51, "actors": []})
+        after = sample(6, dict(scout, action=601, order=801))
+        self.assertEqual(scout_feedback(after, [])["state"], "auto_scouting")
+        _, _, descriptions = build_observation(after, Image.new("RGB", (1628, 909)), set(), map_actions=True)
+        self.assertTrue(descriptions[0]["auto_scouting"])
+
+    def test_auto_scout_clicks_only_a_confirmed_button_and_verifies_native_order(self):
+        scout = entity(51, "scout", position=(7, 5, 0))
+        before, after = sample(5, scout), sample(6, dict(scout, order=801))
+        image = Image.new("RGB", (1628, 909))
+        sent = []
+
+        def guarded(**kwargs):
+            point = kwargs["resolve_point"](None, image)
+            sent.append(point)
+            return SimpleNamespace(status="sent"), object()
+
+        def wait(predicate, timeout):
+            self.assertFalse(predicate(before))
+            self.assertTrue(predicate(after))
+            return after
+
+        arguments = dict(clock=SimpleNamespace(monotonic=lambda: 0), deadline=5, recapture=None, clicker=None)
+        collector = SimpleNamespace(samples=lambda: [before], wait=wait)
+        with patch("aoe2_pilot.adapters.aoe2.xs.actions.auto_scout.guarded_input", side_effect=guarded), patch("aoe2_pilot.adapters.aoe2.xs.actions.auto_scout.time.sleep"):
+            rejected = enable_auto_scout(collector, 51, object(), **arguments)
+            self.assertEqual((rejected["reason"], len(sent)), ("auto_scout_button_unconfirmed", 1))
+            sent.clear()
+            with patch("aoe2_pilot.adapters.aoe2.xs.actions.auto_scout.auto_scout_button_point", return_value=(194, 830)):
+                result = enable_auto_scout(collector, 51, object(), **arguments)
+            self.assertEqual((result["status"], result["order_code"]), ("confirmed", 801))
+            self.assertEqual(sent[-1], (194, 830))
+
+    def test_native_scout_row_and_map_command(self):
+        head = ROW.pack(MAGIC, 42, 2, 1, 6, 1000, 7, 15, 150, 0, 5000, 5000, 0, 6, END)
+        row = ROW.pack(MAGIC, 42, 2, 20, 51, 448, -1, -1, 0, 0, 4000, 4000, 0, -1, END)
+        tail = ROW.pack(MAGIC, 42, 2, 8, 2, 0, 1, *([0] * 7), END)
+        snapshot = decode(head + row + tail, 42)
+        answer = {"action": "scout", "target": 51, "point": [7, 5.5]}
+        decision = parse_decision(answer, snapshot.entities, map_actions=True)
+        self.assertEqual(map_command(decision, snapshot, snapshot, (1280, 720)), SCOUT_MOVE)
+        self.assertEqual(
+            PACKET.unpack(encode(42, 1, SCOUT_MOVE, 51, (), decision["point"])),
+            (MAGIC, 42, 1, SCOUT_MOVE, 51, 0, -1, 7000, 5500, -1, -1, -1, END),
+        )
+        with self.assertRaisesRegex(ValueError, "斥候已不可用"):
+            map_command(decision, snapshot, sample(4), (1280, 720))
+        with self.assertRaisesRegex(ValueError, "落点超出"):
+            map_command(dict(decision, point=[200, 200]), snapshot, snapshot, (1280, 720))
+        with self.assertRaisesRegex(ValueError, "己方斥候"):
+            parse_decision(answer, {51: entity(51)}, map_actions=True)
+
+    def test_can_center_camera_on_current_owned_scout_outside_the_view(self):
+        scout = entity(51, "scout", position=(60, 65, 0))
+        snapshot = sample(2, scout)
+        decision = parse_decision({"action": "camera", "target": 51}, snapshot.entities, map_actions=True)
+        self.assertEqual(map_command(decision, snapshot, snapshot, (1280, 720)), 4)
+        with self.assertRaisesRegex(ValueError, "目标离当前镜头"):
+            map_command(decision, snapshot, sample(4), (1280, 720))
+
+    def test_can_return_to_own_town_center_from_distant_scout_view(self):
+        center = entity(10, "town_center", position=(97, 174, 0))
+        tree = entity(11, "wood", position=(98, 173, 0), wood=100)
+        snapshot = replace(sample(20, center, tree), camera=(74, 108, 0))
+        decision = parse_decision({"action": "camera", "target": 10}, snapshot.entities, map_actions=True, feudal=True)
+        self.assertEqual(map_command(decision, snapshot, snapshot, (1304, 728)), 4)
+        with self.assertRaisesRegex(ValueError, "目标离当前镜头"):
+            map_command(decision, snapshot, replace(snapshot, entities={11: tree}), (1304, 728))
+        other = parse_decision({"action": "camera", "target": 11}, snapshot.entities, map_actions=True, feudal=True)
+        with self.assertRaisesRegex(ValueError, "目标离当前镜头"):
+            map_command(other, snapshot, snapshot, (1304, 728))
+
+    def test_reviewing_fogged_sighting_exposes_no_target_and_then_visible_target(self):
+        sight = entity(77, "berries", food=125, position=(89.5, 164.5, 0))
+        scout = entity(51, "scout", position=(93, 166, 0))
+        before = replace(sample(18, scout), scout_berries={77: sight})
+        looked = replace(sample(26, scout), camera=(89, 164, 0), view_scope="full")
+        order = dict(action="camera", site="S1", point=[89.5, 164.5], game_s=25)
+        missing = food_context(looked, [before], [order], set())
+        self.assertEqual(missing["scout_berry_review"]["state"], "no_current_target")
+        self.assertEqual(missing["scout_berry_review"]["target_ids"], [])
+        self.assertIn("没有可派工的浆果 ID", feudal_prompt(looked, [order], {}, [], None, food_transition=missing))
+        with self.assertRaisesRegex(ValueError, "旧侦察记录"):
+            parse_decision({"action": "gather", "target": 77, "actors": [21]}, looked.entities,
+                           map_actions=True, feudal=True)
+
+        far_berry = dict(sight, id=78, position=(98, 164, 0))
+        revealed = replace(looked, game_s=27, entities={51: scout, 77: sight, 78: far_berry})
+        visible = food_context(revealed, [before, looked], [order], {77, 78})
+        self.assertEqual(visible["scout_berry_review"]["state"], "targets_visible")
+        self.assertEqual(visible["scout_berry_review"]["target_ids"], [77])
+        compact = replace(revealed, view_scope="compact")
+        self.assertIsNone(food_context(compact, [before, looked], [order], set())["scout_berry_review"])
+
+    def test_feedback_waits_for_real_positions_and_counts_only_available_food_targets(self):
+        scout = entity(51, "scout", position=(4, 4, 0))
+        order = dict(action="scout", target=51, start=[4, 4], point=[7, 5.5], game_s=5)
+        before = sample(5, scout, entity(31, "berries", food=0), food=25)
+        _, targets, descriptions = build_observation(before, Image.new("RGB", (1280, 720)), {}, map_actions=True)
+        self.assertNotIn(31, targets)
+        prompt = feudal_prompt(before, [order], {}, descriptions, None)
+        self.assertIn('"visible_wild_food_choices": 0', prompt)
+        self.assertIn('"can_train_now": false', prompt)
+        self.assertEqual(scout_feedback(before, [order])["state"], "waiting_for_movement")
+        self.assertEqual(scout_feedback(sample(14, scout), [order])["state"], "progress_unconfirmed")
+        moving = dict(scout, position=(5.5, 4, 0))
+        self.assertEqual(scout_feedback(sample(9, moving), [order])["state"], "moved_toward_point")
+        self.assertEqual(scout_feedback(sample(12, dict(scout, position=(7, 5.5, 0))), [order])["state"], "arrived")

@@ -1,0 +1,38 @@
+# AoE2 Pilot
+
+*An experimental autonomous AI player for Age of Empires II: Definitive Edition.*
+
+一个自主游玩《帝国时代 II：决定版》的实验性 AI 玩家。模型根据真实游戏画面和当前局势决定如何探索、派工和建造。定制离线单机地图里的 XS 脚本执行命令，并回传游戏反馈。
+
+`v0.1.0` 发布候选支持 Windows 上的定制竞技场和阿拉伯半岛。开发版已实机验证自主升封建、资源建筑放置、资源入库与村民改派。完整对局仍待验证。
+
+## 快速开始
+
+实机运行需要 Windows、Python 3.11 或更高版本和本机安装的游戏。默认通过 DeepSeek API 的 `deepseek-flash` 处理游戏截图，使用 `DEEPSEEK_API_KEY`。也可配置支持图片输入和 JSON 输出的 OpenAI 兼容 API。
+
+```powershell
+python -m pip install -e .
+aoe2-pilot --help
+```
+
+按[实机运行指南](docs/running-aoe2.md)从本机游戏生成定制地图，再启动离线开局。仓库附带项目自己的 XS 监听脚本。原版地图由本机游戏安装提供。
+
+## 离线开发
+
+安装项目后，可直接运行单元测试。测试使用模拟窗口、合成数据和临时文件。
+
+```powershell
+python -m unittest discover -s tests
+```
+
+| 路径 | 职责 |
+| --- | --- |
+| [`src/aoe2_pilot/adapters/aoe2/xs/`](src/aoe2_pilot/adapters/aoe2/xs/) | 命令行、实机运行、XS 通信和日志回放 |
+| [`src/aoe2_pilot/adapters/aoe2/knowledge/`](src/aoe2_pilot/adapters/aoe2/knowledge/) | 按当前局势提供给模型的经济知识卡 |
+| [`src/aoe2_pilot/adapters/windows/`](src/aoe2_pilot/adapters/windows/) | 窗口截图和受控输入 |
+| [`src/aoe2_pilot/providers/`](src/aoe2_pilot/providers/) | DeepSeek 和 OpenAI 兼容模型 API |
+| [`tests/`](tests/) | 离线回归 |
+
+## 许可证
+
+AoE2 Pilot 的项目代码和文档采用 [MIT 许可证](LICENSE)。

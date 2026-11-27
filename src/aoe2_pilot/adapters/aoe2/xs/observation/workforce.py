@@ -1,0 +1,86 @@
+"""Distinguish workers without progress from the game's idle flag."""
+
+from itertools import chain
+from math import dist
+
+from ..bridge.xs_bridge import LABELS, SOURCES, STOCK_BY_SOURCE, available_worker, idle
+
+
+STALL_SECONDS = 20
+
+
+def gathering_workers(snapshot, samples, workers):
+    """Group workers by current orders or loads, using sightings only to resolve target types."""
+    targets = {ident for row in workers.values() for ident in (row["target"], row.get("secondary_target", -1))
+               if ident >= 0}
+    known = {}
+    for view in chain((snapshot,), reversed(samples)):
+        if view.game_s > snapshot.game_s:
+            continue
+        found = targets & view.entities.keys()
+        known.update((ident, view.entities[ident]["kind"]) for ident in found)
+        targets -= found
+        if not targets:
+            break
+
+    groups = {resource: [] for resource in SOURCES}
+    other = 0
+    for row in workers.values():
+        if idle(row) or not available_worker(row, reassign=True):
+            continue
+        resource = STOCK_BY_SOURCE.get(known.get(row["target"]))
+        if resource is None:
+            loads = [resource for resource in SOURCES if row.get(resource, 0) > 0]
+            resource = loads[0] if len(loads) == 1 else STOCK_BY_SOURCE.get(known.get(row.get("secondary_target")))
+        if resource is None:
+            other += 1
+        else:
+            groups[resource].append(row["id"])
+    return {resource: sorted(ids) for resource, ids in groups.items()}, other
+
+
+def workforce_context(snapshot, samples):
+    workers = snapshot.records("worker")
+    recent = [sample for sample in samples
+              if snapshot.game_s - STALL_SECONDS <= sample.game_s < snapshot.game_s] + [snapshot]
+    enough_history = (snapshot.game_s - recent[0].game_s >= STALL_SECONDS - 2
+                      and all(after.game_s - before.game_s <= 5 for before, after in zip(recent, recent[1:])))
+    stalled = []
+    if enough_history:
+        for ident, worker in workers.items():
+            if idle(worker):
+                continue
+            history = (sample.entities.get(ident) for sample in recent)
+            if all(row is not None and available_worker(row, reassign=True) and row["target"] == -1
+                   and not any(row.get(resource, 0) for resource in ("food", "wood", "gold", "stone"))
+                   and dist(row["position"][:2], worker["position"][:2]) < 0.5 for row in history):
+                stalled.append(ident)
+    groups, other = gathering_workers(snapshot, samples, workers)
+    return dict(total=len(workers), gathering_by_resource={resource: len(ids) for resource, ids in groups.items()},
+                gatherer_ids_by_resource=groups, other_or_unknown=other,
+                idle_ids=sorted(ident for ident, worker in workers.items() if idle(worker)),
+                stalled_ids=sorted(stalled), stall_window_game_s=snapshot.game_s - recent[0].game_s)
+
+
+def resource_allocation(workforce, economy, descriptions, *, rejected_targets=()):
+    """Show the current workforce and available destinations for each resource together."""
+    counts = workforce["gathering_by_resource"]
+    worker_ids = workforce.get("gatherer_ids_by_resource", {})
+    candidates = {resource: [] for resource in SOURCES}
+    rejected = {resource: [] for resource in SOURCES}
+    for row in descriptions:
+        kind = row["kind"]
+        resource = STOCK_BY_SOURCE.get(kind)
+        if resource is None or (kind == "farm" and row.get("work_state") != "open"):
+            continue
+        destinations = rejected if row["id"] in rejected_targets else candidates
+        destinations[resource].append(f"{LABELS[kind]}{row['id']}")
+    rows = {}
+    for resource, balance in economy["resources"].items():
+        rows[resource] = dict(stock=balance["current_stock"], net=balance["net_change"],
+                              income_seen=balance["observed_income"], spending_seen=balance["observed_spending"],
+                              workers=counts.get(resource, 0), worker_ids=worker_ids.get(resource, []),
+                              current_targets=candidates[resource])
+        if rejected[resource]:
+            rows[resource]["recently_rejected_targets"] = rejected[resource]
+    return dict(window_game_s=economy["window_game_s"], resources=rows)

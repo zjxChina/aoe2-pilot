@@ -1,0 +1,279 @@
+"""Encode XS commands, decode game snapshots and collect telemetry for offline play."""
+
+from dataclasses import dataclass, field
+import json
+from pathlib import Path
+import secrets
+import struct
+from threading import Event, Lock, Thread
+import time
+
+from .transport import publish
+
+
+SCENE = "GVA_XS_Arena"
+SCRIPT = "gva_xs_opening.xs"
+INBOX = "gva_xs_opening_command.xsdat"
+VIEW_INBOX = "gva_xs_opening_view.xsdat"
+OUTBOX = f"{SCENE}.xsdat"
+MAGIC, END = 196837121, 196837122
+PACKET = struct.Struct("<13i")
+VIEW_PACKET = struct.Struct("<5i")
+ROW = struct.Struct("<15i")
+BUILDINGS = {"lumber_camp": 562, "mill": 68, "mining_camp": 584}
+FEUDAL_BUILDINGS = {**BUILDINGS, "house": 70, "barracks": 12, "farm": 50}
+WOOD_COSTS = {**dict.fromkeys(BUILDINGS, 100), "house": 25, "barracks": 175, "farm": 60}
+STANDARD_VILLAGER_FOOD = 50
+STANDARD_FEUDAL_FOOD = 500
+STANDARD_FEUDAL_SECONDS = 130
+RESOURCES = {"lumber_camp": {"wood"}, "mill": {"berries", "livestock", "hunt"}, "mining_camp": {"gold", "stone"}}
+MAP_RESOURCES = frozenset().union(*RESOURCES.values())
+SOURCES = {"food": RESOURCES["mill"] | {"farm"}, "wood": {"wood"}, "gold": {"gold"}, "stone": {"stone"}}
+STOCK_BY_SOURCE = {kind: resource for resource, kinds in SOURCES.items() for kind in kinds}
+LABELS = {"wood": "W", "berries": "B", "livestock": "F", "hunt": "D", "worker": "V", "town_center": "T",
+          "gold": "G", "stone": "S", "lumber_camp": "L", "mill": "M", "mining_camp": "C",
+          "house": "H", "barracks": "A", "farm": "P", "scout": "E"}
+VIEW_SCOPES = {0: "legacy", 1: "compact", 2: "full", 3: "focused"}
+SCOUT_MOVE = 9
+AUTO_SCOUT_ACTION, AUTO_SCOUT_ORDER = 701, 801
+KINDS = {2: "worker", 3: "wood", 4: "berries", 5: "livestock", 6: "town_center",
+         9: "lumber_camp", 10: "mill", 11: "mining_camp", 12: "gold", 13: "stone",
+         17: "house", 18: "barracks", 19: "farm", 20: "scout", 22: "hunt"}
+PREDATOR_CLASS = 910
+ACCEPTED_CODES = {1, 2, 4, 7, 9, 13}
+MAX_GATHER_ACTORS = 6
+
+
+def encode(token, sequence=0, verb=0, target=-1, actors=(), point=None):
+    ids = tuple(actors)
+    if len(ids) > MAX_GATHER_ACTORS:
+        raise ValueError("Up to six actor IDs are accepted in one command")
+    payload = list(ids) + [-1] * (MAX_GATHER_ACTORS - len(ids))
+    if point is not None:
+        if verb not in (3, 4, 6, SCOUT_MOVE) or len(ids) > 1:
+            raise ValueError("Map points are reserved for build, camera and scout commands")
+        payload[1:3] = [round(value * 1000) for value in point]
+    return PACKET.pack(MAGIC, token, sequence, verb, target, len(ids), *payload, END)
+
+
+def prepare(profile):
+    token = secrets.randbelow(2_000_000_000) + 1
+    publish(profile / INBOX, encode(token))
+    return token
+
+
+def prepared_token(profile):
+    _, token, *_ = PACKET.unpack((profile / INBOX).read_bytes())
+    if token <= 0 or (profile / INBOX).read_bytes() != encode(token):
+        raise ValueError("Prepare a fresh token before launching the China match")
+    return token
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    game_s: int
+    civ: int
+    wood: int
+    food: int
+    population: int
+    cap: int
+    camera: tuple
+    zoom: float
+    created: int
+    entities: dict
+    receipt: dict | None
+    minerals: dict = field(default_factory=dict)
+    age: int | None = None
+    feudal_state: int | None = None
+    view_request: int = 0
+    view_scope: str = "legacy"
+    scout_berries: dict = field(default_factory=dict)
+    farm_available: bool | None = None
+    building_wood_costs: dict = field(default_factory=dict)
+    villager_food_cost: float | None = None
+    feudal_food_cost: int | None = None
+    feudal_research_seconds: int | None = None
+
+    def records(self, kind):
+        return {unit: value for unit, value in self.entities.items() if value["kind"] == kind}
+
+    def building_cost(self, kind):
+        return self.building_wood_costs.get(kind, WOOD_COSTS[kind])
+
+    @property
+    def training_food(self):
+        return self.villager_food_cost if self.villager_food_cost is not None else STANDARD_VILLAGER_FOOD
+
+    @property
+    def upgrade_food(self):
+        return self.feudal_food_cost if self.feudal_food_cost is not None else STANDARD_FEUDAL_FOOD
+
+    def cost_context(self):
+        return dict(building_wood={kind: self.building_cost(kind) for kind in FEUDAL_BUILDINGS},
+                    villager_food=self.training_food, feudal_food=self.upgrade_food,
+                    feudal_research_seconds=self.feudal_research_seconds,
+                    live_buildings=sorted(self.building_wood_costs),
+                    live_villager=self.villager_food_cost is not None,
+                    live_feudal=self.feudal_food_cost is not None)
+
+
+def decode(data, token):
+    if len(data) < 2 * ROW.size or len(data) % ROW.size:
+        return None
+    records = list(ROW.iter_unpack(data))
+    head, tail = records[0], records[-1]
+    if head[3] != 1 or tail[3] != 8 or tail[4] != len(records) - 1:
+        return None
+    view_request, scope = tail[5:7]
+    if scope not in VIEW_SCOPES or view_request < 0 or (view_request > 0) != (scope in (2, 3)):
+        return None
+    game_s = head[2]
+    if any(row[:3] != (MAGIC, token, game_s) or row[-1] != END for row in records):
+        return None
+    entities, receipt, minerals = {}, None, {}
+    scout_berries = {}
+    age, feudal_state = None, None
+    farm_available = None
+    building_wood_costs = {}
+    villager_food_cost, feudal_food_cost, feudal_research_seconds = None, None, None
+    for row in records[1:-1]:
+        _, _, _, kind, unit, master, action, target, wood, food, x, y, z, extra, _ = row
+        if kind == 7:
+            receipt = dict(sequence=unit, verb=master, code=action, target=target, game_s=wood, food_before=food)
+            if master in (3, 6):
+                receipt["wood_before"] = x // 1000
+        elif kind == 14:
+            minerals = {"gold": wood, "stone": food}
+        elif kind == 15 and unit in entities:
+            entities[unit].update(gold=wood, stone=food, secondary_target=target)
+        elif kind == 16:
+            age, feudal_state = unit, action
+        elif kind == 21:
+            scout_berries[unit] = dict(id=unit, kind="berries", food=food,
+                                      position=(x / 1000, y / 1000, z / 1000))
+        elif kind == 23:
+            if master in (0, 1) and action in (0, 1):
+                farm_available = master == 1 and action == 0
+        elif kind == 24:
+            if KINDS.get(unit) not in FEUDAL_BUILDINGS or FEUDAL_BUILDINGS[KINDS[unit]] != master:
+                return None
+            if wood >= 0:
+                building_wood_costs[KINDS[unit]] = wood / 1000
+        elif kind == 25:
+            villager_food_cost = food / 1000 if food >= 0 else None
+            feudal_food_cost = wood if wood >= 0 else None
+            feudal_research_seconds = action if action > 0 else None
+        elif kind in KINDS:
+            label = KINDS[kind]
+            row_entity = dict(id=unit, kind=label, master=master, action=action, target=target,
+                              wood=wood, food=food, position=(x / 1000, y / 1000, z / 1000), order=extra)
+            if label in FEUDAL_BUILDINGS:
+                row_entity.update(build_points=action / 1000, required_points=target / 1000,
+                                  hit_points=wood / 1000, max_hit_points=food / 1000)
+            if label == "hunt":
+                row_entity["predator"] = extra == PREDATOR_CLASS
+            entities[unit] = row_entity
+        else:
+            return None
+    # The XS population-cap attribute reports remaining room.
+    return Snapshot(game_s, head[4], head[8], head[9], head[6], head[6] + head[7],
+                    tuple(component / 1000 for component in head[10:13]), head[5] / 1000,
+                    head[13], entities, receipt, minerals, age, feudal_state, view_request, VIEW_SCOPES[scope],
+                    scout_berries, farm_available, building_wood_costs, villager_food_cost, feudal_food_cost,
+                    feudal_research_seconds)
+
+
+def idle(unit):
+    return unit["kind"] == "worker" and unit["target"] == -1 and unit["action"] == -1
+
+
+def available_worker(unit, reassign):
+    return idle(unit) or (reassign and unit["kind"] == "worker"
+                          and unit["action"] != 602 and unit["order"] != 702)
+
+
+def auto_scouting(unit):
+    return unit["action"] == AUTO_SCOUT_ACTION or unit["order"] == AUTO_SCOUT_ORDER
+
+
+class Collector:
+    """Journal complete game snapshots, including during slow model inference."""
+
+    def __init__(self, profile, token, journal, history=(), *, scene=SCENE):
+        self.path = Path(profile) / f"{scene}.xsdat"
+        self.view_path = self.path.with_name(VIEW_INBOX)
+        self.token = token
+        self.journal = Path(journal)
+        self._lock = Lock()
+        self._stop = Event()
+        self._samples = list(history)
+        self._view_request = max((sample.view_request for sample in self._samples), default=0)
+        try:
+            magic, session, request, _, end = VIEW_PACKET.unpack(self.view_path.read_bytes())
+        except (FileNotFoundError, PermissionError, struct.error):
+            pass
+        else:
+            if (magic, session, end) == (MAGIC, token, END):
+                self._view_request = max(self._view_request, request)
+        self._error = None
+        self._thread = Thread(target=self._collect, name="arena-xs-telemetry")
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_):
+        self._stop.set()
+        self._thread.join()
+
+    def samples(self):
+        with self._lock:
+            if self._error is not None:
+                raise RuntimeError("Could not record game snapshots") from self._error
+            return list(self._samples)
+
+    def wait(self, predicate, timeout):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            samples = self.samples()
+            if samples and predicate(samples[-1]):
+                return samples[-1]
+            time.sleep(0.08)
+        raise TimeoutError("No matching live response from the XS listener")
+
+    def request_view(self, *, timeout, target=None):
+        samples = self.samples()
+        if samples and samples[-1].view_scope == "legacy":
+            raise RuntimeError("Reinstall the updated XS listener and start a new match to request observations")
+        self._view_request += 1
+        request = self._view_request
+        scope = "full" if target is None else "focused"
+        start = len(samples)
+        deadline = time.monotonic() + timeout
+        publish(self.view_path, VIEW_PACKET.pack(MAGIC, self.token, request, -1 if target is None else target, END))
+        while time.monotonic() < deadline:
+            for sample in self.samples()[start:]:
+                if sample.view_request == request and sample.view_scope == scope:
+                    return sample
+            self._stop.wait(0.08)
+        raise TimeoutError(f"No {scope} observation from the XS listener")
+
+    def _collect(self):
+        last_game_s = self._samples[-1].game_s if self._samples else -1
+        try:
+            with self.journal.open("a" if self._samples else "x", encoding="utf-8") as log:
+                while not self._stop.is_set():
+                    try:
+                        snapshot = decode(self.path.read_bytes(), self.token)
+                    except (FileNotFoundError, PermissionError):
+                        snapshot = None
+                    if snapshot is not None and snapshot.game_s > last_game_s:
+                        last_game_s = snapshot.game_s
+                        log.write(json.dumps(snapshot.__dict__, ensure_ascii=False) + "\n")
+                        log.flush()
+                        with self._lock:
+                            self._samples.append(snapshot)
+                    self._stop.wait(0.10)
+        except OSError as error:
+            with self._lock:
+                self._error = error

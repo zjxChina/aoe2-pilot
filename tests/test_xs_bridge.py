@@ -1,0 +1,147 @@
+"""Check XS file communication, model actions and dispatch without AoE2."""
+
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch import command_from, resource_to_recheck
+from aoe2_pilot.adapters.aoe2.xs.runtime.runner import starting_workers
+from aoe2_pilot.adapters.aoe2.xs.bridge.xs_bridge import Collector, END, INBOX, MAGIC, ROW, VIEW_PACKET, decode, encode
+from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
+from xs_fixtures import entity, sample
+
+
+class XSBridgeTests(unittest.TestCase):
+    def test_incomplete_and_foreign_snapshots_are_ignored(self):
+        header = [MAGIC, 42, 2, 1, 6, 1000, 7, 15, 150, 0, 1000, 2000, 0, 6, END]
+        trailer = [MAGIC, 42, 2, 8, 1, *([0] * 9), END]
+        payload = ROW.pack(*header) + ROW.pack(*trailer)
+        self.assertIsNone(decode(payload[:-1], 42))
+        self.assertIsNone(decode(payload, 43))
+        decoded = decode(payload, 42)
+        self.assertEqual((decoded.civ, decoded.camera, decoded.population, decoded.cap),
+                         (6, (1, 2, 0), 7, 22))
+        self.assertEqual(decoded.view_scope, "legacy")
+
+    def test_observation_scope_comes_from_complete_snapshot_trailer(self):
+        head = ROW.pack(MAGIC, 42, 2, 1, 6, 1000, 7, 15, 150, 0, 1000, 2000, 0, 6, END)
+        for code, request, scope in ((1, 0, "compact"), (2, 4, "full"), (3, 9, "focused")):
+            with self.subTest(scope=scope):
+                payload = head + ROW.pack(MAGIC, 42, 2, 8, 1, request, code, *([0] * 7), END)
+                decoded = decode(payload, 42)
+                self.assertEqual((decoded.view_request, decoded.view_scope), (request, scope))
+        self.assertIsNone(decode(head + ROW.pack(MAGIC, 42, 2, 8, 1, 0, 2, *([0] * 7), END), 42))
+
+    def test_feudal_uses_the_actual_starting_roster_and_checks_expected_civ(self):
+        franks = replace(sample(1, entity(11), entity(12), entity(13), entity(61, "town_center"),
+                                wood=200, food=200), civ=2, age=0, created=3)
+        self.assertEqual(starting_workers(franks, feudal=True, expected_civ=2), {11, 12, 13})
+        with self.assertRaisesRegex(ValueError, "Expected civilization 6"):
+            starting_workers(franks, feudal=True, expected_civ=6)
+        with self.assertRaisesRegex(ValueError, "Dark Age"):
+            starting_workers(replace(franks, age=1), feudal=True)
+
+    def test_arabia_collector_reads_its_own_outbox(self):
+        with TemporaryDirectory() as directory:
+            profile = Path(directory)
+            collector = Collector(profile, 42, profile / "log", scene="GVA_XS_Arabia")
+            self.assertEqual(collector.path, profile / "GVA_XS_Arabia.xsdat")
+
+    def test_view_requests_preserve_gameplay_mailbox_and_match_the_exact_response(self):
+        with TemporaryDirectory() as directory:
+            profile = Path(directory)
+            gameplay = encode(42, 2, 8, 61)
+            (profile / INBOX).write_bytes(gameplay)
+            compact = replace(sample(2), view_scope="compact")
+            collector = Collector(profile, 42, profile / "log", [compact])
+            collector.view_path.write_bytes(VIEW_PACKET.pack(MAGIC, 42, 6, -1, END))
+            collector = Collector(profile, 42, profile / "log", [compact])
+
+            def respond(path, data):
+                magic, token, request, target, end = VIEW_PACKET.unpack(data)
+                self.assertEqual((path, magic, token, end), (collector.view_path, MAGIC, 42, END))
+                self.assertEqual(target, -1 if request == 7 else 51)
+                scope = "full" if target == -1 else "focused"
+                collector._samples.extend([
+                    replace(compact, view_request=request - 1, view_scope=scope),
+                    replace(compact, view_request=request, view_scope=scope),
+                    compact,
+                ])
+
+            with patch("aoe2_pilot.adapters.aoe2.xs.bridge.xs_bridge.publish", side_effect=respond):
+                self.assertEqual(collector.request_view(timeout=1).view_request, 7)
+                self.assertEqual(collector.request_view(timeout=1, target=51).view_request, 8)
+            self.assertEqual((profile / INBOX).read_bytes(), gameplay)
+
+    def test_missing_action_is_reported_before_checking_target(self):
+        with self.assertRaisesRegex(ValueError, "missing_action"):
+            parse_decision({"type": "json_object", "reason": "准备安排采集"}, {}, map_actions=True, feudal=True)
+        for action in (None, "", True, []):
+            with self.subTest(action=action), self.assertRaisesRegex(ValueError, "invalid_action"):
+                parse_decision({"action": action}, {})
+        with self.assertRaisesRegex(ValueError, "Target must be a currently listed integer ID"):
+            parse_decision({"action": "train", "target": 99}, {})
+
+    def test_gather_checks_resource_in_the_focused_response(self):
+        tree = entity(51, "wood", wood=100)
+        worker = entity(11)
+        full = sample(4, worker, tree)
+        decision = parse_decision({"action": "gather", "actors": [11], "target": 51}, full.entities)
+        self.assertEqual(resource_to_recheck(decision, full), 51)
+        self.assertIsNone(resource_to_recheck({"action": "observe"}, full))
+        self.assertIsNone(resource_to_recheck({"action": "train", "target": 61}, full))
+        self.assertEqual(command_from(decision, full, sample(5, worker, tree)), 1)
+        with self.assertRaisesRegex(ValueError, "Target no longer present"):
+            command_from(decision, full, sample(6, worker))
+
+    def test_gather_normalizes_numeric_strings_only_for_current_targets(self):
+        targets = sample(4, entity(11), entity(51, "wood", wood=100)).entities
+        answer = {"action": "gather", "actors": [11], "resource": "wood"}
+        for reference in (51, "51", "W51"):
+            with self.subTest(reference=reference):
+                decision = parse_decision({**answer, "target": reference}, targets, map_actions=True, feudal=True)
+                self.assertEqual(decision["target"], 51)
+        for reference in (52, "52", "W52", "B51", True):
+            with self.subTest(reference=reference), self.assertRaisesRegex(ValueError, "未匹配本帧资源编号"):
+                parse_decision({**answer, "target": reference}, targets, map_actions=True, feudal=True)
+
+    def test_hunt_uses_fresh_visible_target_and_normal_work_order(self):
+        head = ROW.pack(MAGIC, 42, 2, 1, 2, 1000, 4, 1, 200, 200, 5000, 5000, 0, 3, END)
+        hunt = ROW.pack(MAGIC, 42, 2, 22, 51, 48, 0, -1, 0, 140, 6200, 5000, 0, 909, END)
+        tail = ROW.pack(MAGIC, 42, 2, 8, 2, 1, 2, *([0] * 7), END)
+        decoded = decode(head + hunt + tail, 42)
+        resource = decoded.records("hunt")[51]
+        self.assertEqual((resource["food"], resource["predator"]), (140, False))
+        worker = entity(11)
+        full = replace(decoded, entities={11: worker, 51: resource})
+        order = parse_decision({"action": "gather", "actors": [11], "target": 51},
+                               full.entities, map_actions=True, feudal=True)
+        self.assertEqual(resource_to_recheck(order, full), 51)
+        self.assertEqual(command_from(order, full, full), 1)
+        with self.assertRaisesRegex(ValueError, "无可采食物"):
+            depleted = replace(full, entities={11: worker, 51: dict(resource, food=0)})
+            command_from(order, full, depleted)
+
+    def test_batch_cannot_reassign_a_worker_that_started_moving(self):
+        tree = entity(51, "wood", wood=100)
+        observed = sample(4, entity(11), entity(12), tree)
+        decision = parse_decision({"action": "gather", "actors": [11, 12], "target": 51}, observed.entities)
+        self.assertEqual(command_from(decision, observed, observed), 1)
+        latest = sample(5, entity(11, action=613, target=52), entity(12), tree)
+        with self.assertRaisesRegex(ValueError, "11 is not confirmed idle"):
+            command_from(decision, observed, latest)
+
+    def test_new_worker_is_available_on_the_first_observation_after_birth(self):
+        tree = entity(51, "wood", wood=100)
+        before = sample(4, entity(11), tree)
+        current = sample(5, entity(11), entity(42), tree)
+        decision = parse_decision({"action": "gather", "actors": [42], "target": 51}, current.entities)
+        with self.assertRaisesRegex(ValueError, "42 is not confirmed idle"):
+            command_from(decision, before, current)
+        self.assertEqual(command_from(decision, current, current), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

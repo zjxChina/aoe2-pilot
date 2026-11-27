@@ -1,0 +1,168 @@
+"""Capture-derived observations, model prompt data and turn screenshots."""
+
+from dataclasses import dataclass
+
+from PIL.Image import Image
+
+from .economy_knowledge import select_economy_cards
+from .farm_work import farm_assignments
+from ..trials.feudal_goal import feudal_prompt, feudal_queue_feedback
+from .food_transition import food_context, food_dispatch_summary, update_food_recovery
+from .game_observation import build_observation, camera_result, camera_steps, encoded_image
+from .game_observation import map_point_visible, mark_failed_placements, mark_site, resource_search_context
+from .game_observation import visible_resource_stats
+from ..actions.map_action_checks import local_activity
+from ..trials.placement_feedback import recent_placements
+from ..trials.records import append
+from .resource_ledger import food_budget, resource_ledger
+from .work_area import WORK_AREAS, resource_work_area
+from .workforce import resource_allocation, workforce_context
+from ..bridge.xs_bridge import Snapshot
+
+
+@dataclass
+class TurnObservation:
+    snapshot: Snapshot
+    image: Image
+    capture_size: tuple[int, int]
+    annotated: Image
+    targets: dict
+    descriptions: list
+    look_options: dict
+    last_camera: dict | None
+    farms: dict | None
+
+
+@dataclass
+class FeudalObservation:
+    workforce: dict
+    food: dict
+    economy: dict
+    allocation: dict
+    budget: dict | None
+    food_recovery: dict | None
+    research_queue: dict | None
+    placements: list
+    food_dispatch: dict | None
+    view_activity: dict
+    survey_sites: list
+    work_areas: dict
+
+
+def observe_turn(observed, image, samples, initial, commands, *, feudal_trial, map_actions):
+    capture_size = image.size
+    previous = next((item for item in reversed(samples) if 0 < observed.game_s - item.game_s <= 5), None)
+    farms = farm_assignments(observed, previous) if feudal_trial else None
+    annotated, targets, descriptions = build_observation(observed, image, initial, map_actions=map_actions,
+                                                         farms=farms)
+    look_options = camera_steps(observed, capture_size) if map_actions else {}
+    last_camera = camera_result(observed, commands) if map_actions else None
+    return TurnObservation(observed, image, capture_size, annotated, targets, descriptions,
+                           look_options, last_camera, farms)
+
+
+def describe_feudal_turn(view, samples, commands, action_failures, food_recovery, previous_work_areas,
+                         pending_site_review, *, post_feudal):
+    observed = view.snapshot
+    targets, descriptions = view.targets, view.descriptions
+    annotated, capture_size = view.annotated, view.capture_size
+    look_options, farms = view.look_options, view.farms
+    workforce = workforce_context(observed, samples)
+    food = food_context(observed, samples, commands, targets.keys())
+    economy = resource_ledger(observed, samples, commands)
+    rejected_targets = {failure["target"] for failure in action_failures
+                        if failure["action"] == "gather" and failure["status"] == "game_rejected"
+                        and 0 <= observed.game_s - failure["game_s"] <= 30
+                        and not any(order["action"] == "gather" and order["target"] == failure["target"]
+                                    and order["game_s"] >= failure["game_s"] for order in commands)}
+    allocation = resource_allocation(workforce, economy, descriptions, rejected_targets=rejected_targets)
+    budget = None if post_feudal else food_budget(observed, economy, observed.upgrade_food)
+    if not post_feudal:
+        food_recovery = update_food_recovery(observed, food, food_recovery, budget=budget)
+    research_queue = None if post_feudal else feudal_queue_feedback(observed, samples, commands)
+    placements = recent_placements(observed, samples, commands)
+    food_dispatch = None if post_feudal else food_dispatch_summary(observed, food, workforce, budget, farms, placements)
+    view_activity = local_activity(observed, observed.camera[:2])
+    mark_failed_placements(annotated, observed, placements)
+    survey_sites = list(food["scout_berry_sites"])
+    work_areas = {}
+    for resource in WORK_AREAS:
+        area = resource_work_area(observed, samples, targets.keys(), previous_work_areas.get(resource),
+                                  resource=resource, camera_steps=look_options)
+        if area is not None:
+            work_areas[resource] = previous_work_areas[resource] = area
+            survey_sites.append(area)
+            if area.get("other_area"):
+                survey_sites.append(area["other_area"])
+    if pending_site_review and map_point_visible(pending_site_review["point"], observed, capture_size):
+        mark_site(annotated, observed, pending_site_review["point"], pending_site_review["building"])
+    return FeudalObservation(workforce, food, economy, allocation, budget, food_recovery, research_queue,
+                             placements, food_dispatch, view_activity, survey_sites, work_areas)
+
+
+def prepare_model_images(view, evidence, output, *, feudal_trial, building_trial, map_actions,
+                         post_feudal, turn, first_turn):
+    observed, image, annotated = view.snapshot, view.image, view.annotated
+    if feudal_trial and observed.feudal_state == 2 and evidence.get("research_started_s") is not None:
+        elapsed = observed.game_s - evidence["research_started_s"]
+        milestone = min(2, elapsed // 45)
+        milestone_path = output / f"research-{milestone}.jpg"
+        if not milestone_path.exists():
+            image.save(milestone_path, quality=87)
+    if building_trial:
+        for kind, proof in evidence["buildings"].items():
+            if proof["completed_s"] is not None:
+                milestone = "deposit" if proof["deposit"] else "completed"
+            elif proof["foundation"]:
+                milestone = "foundation"
+            else:
+                continue
+            milestone_path = output / f"{kind}-{milestone}.jpg"
+            if not milestone_path.exists():
+                image.save(milestone_path, quality=84)
+    for model_image in (image, annotated):
+        model_image.thumbnail((1200, 700))
+    raw_image = encoded_image(image.quantize(256) if map_actions else image, "PNG")
+    id_image = encoded_image(annotated.quantize(256) if map_actions else annotated, "PNG")
+    if turn == 1:
+        image.save(output / "start.jpg", quality=85)
+        annotated.save(output / "grounding.jpg", quality=85)
+    elif post_feudal and turn == first_turn:
+        image.save(output / "post-feudal-start.jpg", quality=85)
+    return raw_image, id_image
+
+
+def prepare_feudal_prompt(view, context, evidence, commands, economy_knowledge, previous_error, *,
+                          action_failures, auto_scout_result, resource_views, search_intent,
+                          pending_site_review, food_plan, post_feudal, log, turn):
+    observed, capture_size = view.snapshot, view.capture_size
+    descriptions, look_options, last_camera = view.descriptions, view.look_options, view.last_camera
+
+    resource_stats = visible_resource_stats(observed, capture_size)
+    cards = select_economy_cards(context.food, resource_stats)
+    recent_failures = list(action_failures)
+    search = resource_search_context(observed, descriptions, look_options, resource_views,
+                                     intent=search_intent, commands=commands)
+    resource_views = [*search["other_recent_views"], search["current"]]
+    prompt = feudal_prompt(observed, commands, evidence, descriptions, previous_error,
+                           food_transition=context.food, economy=context.economy, budget=context.budget,
+                           recovery=context.food_recovery, placements=context.placements,
+                           references=tuple(economy_knowledge[card] for card in cards), action_failures=recent_failures,
+                           workforce=context.workforce, auto_scout_result=auto_scout_result,
+                           look_options=look_options, last_camera=last_camera, resource_search=search,
+                           research_queue=context.research_queue, view_activity=context.view_activity,
+                           site_review=pending_site_review, food_dispatch=context.food_dispatch, food_plan=food_plan,
+                           wood_area=context.work_areas.get("wood"), food_area=context.work_areas.get("food"),
+                           mining_areas={resource: context.work_areas[resource] for resource in ("gold", "stone")
+                                         if resource in context.work_areas},
+                           post_feudal=post_feudal, allocation=context.allocation, resource_stats=resource_stats)
+    append(log, dict(event="food_observation", turn=turn, game_s=observed.game_s,
+                     knowledge_cards=cards, food_transition=context.food, resource_ledger=context.economy, food_budget=context.budget,
+                     resource_allocation=context.allocation, visible_resource_stats=resource_stats,
+                     costs=observed.cost_context(), food_recovery=context.food_recovery,
+                     recent_build_sites=context.placements, recent_action_failures=recent_failures, workforce=context.workforce,
+                     auto_scout_result=auto_scout_result, camera_steps=look_options, last_camera=last_camera,
+                     resource_search=search, research_queue=context.research_queue, view_activity=context.view_activity,
+                     site_review=pending_site_review, food_dispatch=context.food_dispatch, food_plan=food_plan,
+                     **{f"{resource}_area": context.work_areas.get(resource) for resource in WORK_AREAS}))
+    return prompt, resource_views

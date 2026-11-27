@@ -1,0 +1,144 @@
+"""Verify that a model-issued build became a working resource drop-off."""
+
+from math import dist
+
+from ..bridge.xs_bridge import BUILDINGS
+
+
+STOCKS = {"wood": "wood", "berries": "food", "livestock": "food", "hunt": "food", "gold": "gold", "stone": "stone"}
+DROP_OFFS = {"wood": {"town_center", "lumber_camp"}, "food": {"town_center", "mill"},
+             "gold": {"town_center", "mining_camp"}, "stone": {"town_center", "mining_camp"}}
+
+
+def stock(snapshot, resource):
+    if resource in ("food", "wood"):
+        return getattr(snapshot, resource)
+    return snapshot.minerals.get(resource, 0)
+
+
+def complete(unit):
+    return (unit["required_points"] > 0 and unit["build_points"] >= unit["required_points"] - 0.01
+            or unit["max_hit_points"] > 0 and unit["hit_points"] >= unit["max_hit_points"] - 0.01)
+
+
+def deposit(samples, building, resource, completed_at, *, worker_ids=None, source_ids=None, newest_first=False):
+    ident = building["id"]
+    point = building["position"][:2]
+    pairs = zip(samples, samples[1:])
+    for before, after in reversed(list(pairs)) if newest_first else pairs:
+        increase = stock(after, resource) - stock(before, resource)
+        if before.game_s < completed_at or after.game_s - before.game_s > 2 or increase <= 0:
+            continue
+        if ident not in after.entities:
+            continue
+        alternatives = [dist(point, row["position"][:2]) for row in after.entities.values()
+                        if row["id"] != ident and row["kind"] in DROP_OFFS[resource]]
+        for actor, old in before.records("worker").items():
+            if worker_ids is not None and actor not in worker_ids:
+                continue
+            new = after.entities.get(actor)
+            if not new or old.get(resource, 0) <= new.get(resource, 0):
+                continue
+            if source_ids is not None and not any(row.get(key) in source_ids for row in (old, new)
+                                                  for key in ("target", "secondary_target")):
+                continue
+            distance = dist(point, new["position"][:2])
+            if distance > 2.75 or increase < old[resource] - new.get(resource, 0):
+                continue
+            other = min(alternatives, default=1000)
+            if other < 6 and min(
+                (dist(row["position"][:2], new["position"][:2]) for row in after.entities.values()
+                 if row["id"] != ident and row["kind"] in DROP_OFFS[resource]), default=1000
+            ) < distance + 2:
+                continue
+            return dict(building_id=ident, worker_id=actor, resource=resource, game_s=after.game_s,
+                        carried_before=old[resource], carried_after=new.get(resource, 0),
+                        stock_before=stock(before, resource), stock_after=stock(after, resource),
+                        worker_position=new["position"], building_position=building["position"],
+                        nearest_alternative=round(other, 2), target=new["target"],
+                        secondary_target=new.get("secondary_target"))
+    return None
+
+
+def dropoff_delivery(samples, building, order, completed_at):
+    grounding = order.get("site_grounding", {})
+    resource = grounding.get("stock") or STOCKS.get(order.get("resource"))
+    if resource is None:
+        resource = {"mill": "food", "lumber_camp": "wood"}.get(building["kind"])
+    if resource is None:
+        return None
+    source_ids = grounding.get("source_ids")
+    return deposit(samples, building, resource, completed_at, source_ids=set(source_ids) if source_ids else None)
+
+
+def construction(samples, command):
+    second = command["game_s"]
+    kind = command["building"]
+    proof = dict(sequence=command["sequence"], site=command["point"], actor=command["actors"][0],
+                 resource_id=command["resource_id"], resource_position=command.get("resource_position"),
+                 visible_group=command.get("visible_group", []),
+                 command_s=second, wood_cost=None, expected_wood_cost=None, foundation=None, construction_s=None,
+                 completed_s=None, deposit=None)
+    old_ids = set()
+    for sample in samples:
+        if sample.game_s < second:
+            old_ids.update(sample.records(kind))
+        if second <= sample.game_s <= second + 6 and sample.receipt:
+            receipt = sample.receipt
+            if receipt["sequence"] == command["sequence"] and "wood_before" in receipt:
+                paid = receipt["wood_before"] - sample.wood
+                expected = sample.building_cost(kind)
+                proof["expected_wood_cost"] = expected
+                if paid == expected:
+                    proof["wood_cost"] = paid
+    latest = None
+    for sample in samples:
+        if sample.game_s < second:
+            continue
+        buildings = [unit for ident, unit in sample.records(kind).items()
+                     if ident not in old_ids and dist(unit["position"][:2], command["point"]) <= 1.6]
+        if not buildings:
+            continue
+        unit = min(buildings, key=lambda row: dist(row["position"][:2], command["point"]))
+        if proof["foundation"] is None and not complete(unit):
+            proof["foundation"] = dict(id=unit["id"], game_s=sample.game_s, position=unit["position"],
+                                       points=unit["build_points"], hp=unit["hit_points"])
+        foundation = proof["foundation"]
+        if foundation is None or foundation["id"] != unit["id"]:
+            continue
+        worker = sample.entities.get(proof["actor"])
+        if worker and (worker["action"] == 602 or worker["order"] == 702) and (
+            worker["target"] == unit["id"] or dist(worker["position"][:2], unit["position"][:2]) < 3
+        ):
+            if proof["construction_s"] is None:
+                proof["construction_s"] = sample.game_s
+        if complete(unit):
+            proof["completed_s"] = sample.game_s
+            proof["completed_points"] = unit["build_points"]
+            proof["completed_hp"] = unit["hit_points"]
+            latest = unit
+            break
+    if latest:
+        proof["deposit"] = dropoff_delivery(samples, latest, command, proof["completed_s"])
+    anchor = command.get("resource_position")
+    center = proof["foundation"]["position"][:2] if proof["foundation"] else command["point"]
+    proof["resource_group_fit"] = (anchor is not None and dist(anchor, center) <= 4.5
+                                   and (kind != "lumber_camp" or len(proof["visible_group"]) >= 5))
+    proof["verified"] = proof["resource_group_fit"] and all(proof[key] is not None for key in (
+        "wood_cost", "foundation", "construction_s", "completed_s", "deposit"
+    ))
+    return proof
+
+
+def evaluate_build(samples, commands):
+    results = {}
+    for kind in BUILDINGS:
+        records = [construction(samples, command) for command in commands
+                   if command["action"] == "build" and command["building"] == kind]
+        if records:
+            results[kind] = max(records, key=lambda record: (
+                record["verified"], record["resource_group_fit"], record["deposit"] is not None,
+                record["completed_s"] is not None,
+                record["foundation"] is not None, record["sequence"]
+            ))
+    return dict(verified=bool(results.get("lumber_camp", {}).get("verified")), buildings=results)

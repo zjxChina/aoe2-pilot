@@ -1,0 +1,160 @@
+import io
+import json
+import os
+from contextlib import redirect_stderr
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError, URLError
+
+from aoe2_pilot.adapters.aoe2.xs.runtime.cli import main
+from aoe2_pilot.adapters.aoe2.xs.bridge.xs_bridge import prepare
+from aoe2_pilot.adapters.aoe2.xs.runtime.runner import run
+from aoe2_pilot.core.model import ModelError, ModelImage
+from aoe2_pilot.providers import create_model
+from aoe2_pilot.providers.deepseek import DeepSeekModel
+
+
+_OPEN = "aoe2_pilot.providers.openai_compatible.urlopen"
+
+
+def completion(content, finish_reason="stop"):
+    return io.BytesIO(json.dumps({"choices": [{"message": {"content": content},
+                                               "finish_reason": finish_reason}]}).encode("utf-8"))
+
+
+class DeepSeekTests(unittest.TestCase):
+    def setUp(self):
+        self.model = DeepSeekModel()
+        with patch.dict(os.environ, {"DEEPSEEK_API_KEY": " test-key "}):
+            self.model.prepare()
+        self.addCleanup(self.model.close)
+
+    def test_posts_both_images_and_decodes_the_decision(self):
+        images = ModelImage("raw.png", "image/png", b"raw"), ModelImage("ids.png", "image/png", b"ids")
+        with patch(_OPEN, return_value=completion('{"action":"observe"}')) as send:
+            decision = self.model.ask(images=images, prompt="选择下一步", timeout_seconds=5)
+
+        self.assertEqual(decision, {"action": "observe"})
+        request = send.call_args.args[0]
+        self.assertEqual(request.full_url, "https://api.deepseek.com/chat/completions")
+        self.assertEqual(request.get_method(), "POST")
+        self.assertEqual(request.get_header("Authorization"), "Bearer test-key")
+        self.assertGreater(send.call_args.kwargs["timeout"], 0)
+        payload = json.loads(request.data)
+        self.assertEqual(payload["model"], "deepseek-flash")
+        self.assertEqual(payload["reasoning_effort"], "none")
+        self.assertEqual(payload["response_format"], {"type": "json_object"})
+        self.assertIn('顶层必须有字符串字段 "action"', payload["messages"][0]["content"])
+        self.assertEqual(payload["messages"][1]["content"], [
+            {"type": "text", "text": "选择下一步"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,cmF3", "detail": "original"}},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,aWRz", "detail": "original"}},
+        ])
+
+    def test_rejects_empty_invalid_and_truncated_decisions(self):
+        for content, reason, code in (("   ", "stop", "invalid_json"), ("[]", "stop", "invalid_json"),
+                                      ('{"action":"observe"}', "length", "max_tokens")):
+            with self.subTest(code=code, content=content), patch(_OPEN, return_value=completion(content, reason)):
+                with self.assertRaisesRegex(ModelError, code):
+                    self.model.ask(images=(), prompt="choose", timeout_seconds=5)
+
+    def test_maps_transport_failures_without_logging_the_error_body(self):
+        for error, code in (
+            (HTTPError("https://api.deepseek.com", 401, "bad credentials", {}, io.BytesIO(b"test-key")), "api_rejected"),
+            (HTTPError("https://api.deepseek.com", 503, "unavailable", {}, io.BytesIO()), "api_unavailable"),
+            (URLError(TimeoutError("timed out")), "model_timeout"),
+        ):
+            with self.subTest(code=code), patch(_OPEN, side_effect=error):
+                with self.assertRaisesRegex(ModelError, code) as result:
+                    self.model.ask(images=(), prompt="choose", timeout_seconds=5)
+                self.assertNotIn("test-key", str(result.exception))
+
+    def test_does_not_send_a_request_after_the_deadline(self):
+        with patch(_OPEN) as send, self.assertRaisesRegex(ModelError, "model_timeout"):
+            self.model.ask(images=(), prompt="choose", timeout_seconds=0)
+        send.assert_not_called()
+
+    def test_run_reports_a_missing_key_before_waiting_for_the_game(self):
+        with TemporaryDirectory() as folder:
+            profile = Path(folder)
+            prepare(profile)
+            output = profile / "run"
+            args = SimpleNamespace(confirm_offline_single_player=True, resume=False, profile=profile,
+                                   output=output, effort="off")
+            with patch.dict(os.environ, {"DEEPSEEK_API_KEY": ""}), patch(
+                "aoe2_pilot.adapters.aoe2.xs.runtime.runner.Collector"
+            ) as collector, patch("builtins.print"):
+                self.assertEqual(run(args), 1)
+            collector.assert_not_called()
+            status = json.loads((output / "result.json").read_text(encoding="utf-8"))["status"]
+            self.assertIn("missing_credential", status)
+
+
+class OpenAICompatibleTests(unittest.TestCase):
+    def test_custom_api_uses_its_own_key_and_standard_image_parts(self):
+        model = create_model(provider="openai-compatible", api_base_url="https://model.example/v1/",
+                             model="vision-test")
+        with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "deepseek-test-key", "AOE2_PILOT_API_KEY": "other-test-key"}):
+            model.prepare()
+        with patch(_OPEN, return_value=completion('{"action":"observe"}')) as send:
+            decision = model.ask(images=(ModelImage("scene.png", "image/png", b"raw"),),
+                                 prompt="choose", timeout_seconds=5)
+
+        self.assertEqual(decision, {"action": "observe"})
+        request = send.call_args.args[0]
+        self.assertEqual(request.full_url, "https://model.example/v1/chat/completions")
+        self.assertEqual(request.get_header("Authorization"), "Bearer other-test-key")
+        payload = json.loads(request.data)
+        self.assertEqual(payload["model"], "vision-test")
+        self.assertNotIn("reasoning_effort", payload)
+        self.assertEqual(payload["messages"][1]["content"][1], {
+            "type": "image_url", "image_url": {"url": "data:image/png;base64,cmF3"},
+        })
+
+    def test_local_api_can_run_without_a_key(self):
+        endpoint = "http://127.0.0.1:11434/v1/chat/completions"
+        model = create_model(provider="openai-compatible", api_base_url=endpoint, model="local-vision")
+        with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "deepseek-test-key", "AOE2_PILOT_API_KEY": ""}):
+            model.prepare()
+        with patch(_OPEN, return_value=completion('{"action":"observe"}')) as send:
+            model.ask(images=(), prompt="choose", timeout_seconds=5)
+        request = send.call_args.args[0]
+        self.assertEqual(request.full_url, endpoint)
+        self.assertIsNone(request.get_header("Authorization"))
+
+    def test_remote_api_does_not_fall_back_to_the_deepseek_key(self):
+        model = create_model(provider="openai-compatible", api_base_url="https://model.example/v1",
+                             model="vision-test")
+        with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "deepseek-test-key", "AOE2_PILOT_API_KEY": ""}):
+            with self.assertRaisesRegex(ModelError, "AOE2_PILOT_API_KEY"):
+                model.prepare()
+
+    def test_cli_explains_incomplete_provider_configuration_before_creating_output(self):
+        with TemporaryDirectory() as folder:
+            output = Path(folder) / "run"
+            error = io.StringIO()
+            with redirect_stderr(error), self.assertRaises(SystemExit) as result:
+                main(["--profile", folder, "run", "--confirm-offline-single-player", "--output", str(output),
+                      "--feudal", "--provider", "openai-compatible", "--model", "vision-test"])
+            self.assertEqual(result.exception.code, 2)
+            self.assertIn("requires --api-base-url and --model", error.getvalue())
+            self.assertFalse(output.exists())
+
+    def test_cli_requires_an_explicit_task_and_applies_task_budgets(self):
+        base = ["--profile", "profile", "run", "--confirm-offline-single-player", "--output", "run"]
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as result:
+            main(base)
+        self.assertEqual(result.exception.code, 2)
+
+        for flags, expected in ((["--feudal"], (780, 150, 24, 120)),
+                                (["--build-dropoffs"], (600, 100, 24, 120)),
+                                (["--xs-smoke-test"], (360, 38, 18, 30)),
+                                (["--feudal", "--resume", "--post-feudal-game-seconds", "90"], (600, 120, 24, 120)),
+                                (["--feudal", "--seconds", "25", "--turns", "5"], (25, 5, 24, 120))):
+            with self.subTest(flags=flags), patch("aoe2_pilot.adapters.aoe2.xs.runtime.runner.run", return_value=0) as invoked:
+                self.assertEqual(main(base + flags), 0)
+                args = invoked.call_args.args[0]
+                self.assertEqual((args.seconds, args.turns, args.model_seconds, args.listen_wait), expected)

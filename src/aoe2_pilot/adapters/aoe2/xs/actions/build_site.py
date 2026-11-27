@@ -1,0 +1,246 @@
+"""Find a construction footprint in the area the model chose."""
+
+from collections import Counter
+from math import dist, floor
+from statistics import median
+
+from ..trials.build_evidence import STOCKS, complete
+from .building_space import FOOTPRINT_WIDTHS, OBSTACLE_QUANTITY, farm_dropoff, finished_dropoffs, footprint_bounds
+from ..bridge.xs_bridge import RESOURCES
+from .action_protocol import entity_reference, parse_decision
+from ..observation.game_observation import RESOURCE_QUANTITY, map_point_visible
+from ..observation.work_area import WORK_AREAS, WORK_AREA_TILES
+
+
+AREA_BUILDINGS = {site: building for site, building in WORK_AREAS.values()}
+BASE_BUILDINGS = {"house", "barracks"}
+MAX_EDGE_TILES = 4.5
+VIEW_REACH_TILES = 17
+FAILED_SITE_REVIEW_GAME_S = 45
+
+
+def occupied_tiles(snapshot, placements=()):
+    occupied = set()
+    buildings = [(row["kind"], row["position"]) for row in snapshot.entities.values()
+                 if row["kind"] in FOOTPRINT_WIDTHS]
+    buildings.extend((row["building"], row["point"]) for row in placements if row["state"] == "sent_pending")
+    for building, point in buildings:
+        left, top, right, bottom = footprint_bounds(point, building)
+        occupied.update((x, y) for x in range(left, right) for y in range(top, bottom))
+    occupied.update(tuple(map(floor, row["position"][:2])) for row in snapshot.entities.values()
+                    if row["kind"] in OBSTACLE_QUANTITY and row[OBSTACLE_QUANTITY[row["kind"]]] > 0)
+    return occupied
+
+
+def footprint_clear(point, building, snapshot, size, occupied):
+    left, top, right, bottom = footprint_bounds(point, building)
+    tiles = [(x, y) for x in range(left, right) for y in range(top, bottom)]
+    return all(x >= 1 and y >= 1 and (x, y) not in occupied
+               and map_point_visible((x + 0.5, y + 0.5), snapshot, size) for x, y in tiles)
+
+
+def nearby_points(center, radius, offset):
+    cx, cy = map(floor, center)
+    for x in range(cx - radius, cx + radius + 1):
+        for y in range(cy - radius, cy + radius + 1):
+            yield x + offset, y + offset
+
+
+def base_layout(snapshot, size, occupied):
+    """Find usable space for future farms and tile positions near current food work."""
+    farm_tiles = set()
+    for dropoff in finished_dropoffs(snapshot, "food"):
+        for point in nearby_points(dropoff["position"][:2], WORK_AREA_TILES, 0.5):
+            if farm_dropoff(point, dropoff)["gap_tiles"] <= 1 and footprint_clear(point, "farm", snapshot, size, occupied):
+                left, top, right, bottom = footprint_bounds(point, "farm")
+                farm_tiles.update((x, y) for x in range(left, right) for y in range(top, bottom))
+    food_work = set()
+    for worker in snapshot.records("worker").values():
+        target = snapshot.entities.get(worker["target"], {})
+        if target.get("kind") in {"farm", "berries", "livestock", "hunt"} or worker.get("food", 0) > 0:
+            x, y = map(floor, worker["position"][:2])
+            food_work.update(((x, y), (x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)))
+    return occupied, farm_tiles, food_work
+
+
+def layout_for_point(point, building, layout):
+    occupied, farm_tiles, food_work = layout
+    left, top, right, bottom = footprint_bounds(point, building)
+    footprint = {(x, y) for x in range(left, right) for y in range(top, bottom)}
+    margin = {(x, y) for x in range(left - 1, right + 1) for y in range(top - 1, bottom + 1)} - footprint
+    return dict(food_work_tiles=len(footprint & food_work), farm_space_tiles=len(footprint & farm_tiles),
+                crowded_edge_tiles=len(margin & occupied))
+
+
+def resource_area(building, site, anchor_id, targets, snapshot, size, work_areas):
+    kinds = RESOURCES[building]
+    if site is not None:
+        area = next((current for row in work_areas.values() for current in (row, row.get("other_area"))
+                     if current is not None and current["site"] == site), None)
+        if area is None:
+            raise ValueError("本轮没有该工作区编号。可用当前同类资源 ID 指定区域，或先换视野查找。")
+        if area.get("dropoff_building", AREA_BUILDINGS.get(site)) != building:
+            raise ValueError("该建筑不适用于指定的当前工作区")
+        center = area["tile"]
+        if building == "mill":
+            kinds = kinds | {"farm"}
+        elif building == "mining_camp":
+            kinds = {area.get("resource", site)}
+        kinds_in_use = set(area.get("work_sources", ())) or {
+            snapshot.entities[ident]["kind"] for ident in area["current_resource_ids"] if ident in snapshot.entities
+        }
+        kinds = (kinds & kinds_in_use) or kinds
+    else:
+        anchor = targets.get(anchor_id) if type(anchor_id) is int else None
+        if anchor is None or anchor["kind"] not in kinds:
+            raise ValueError("找空地需要该建筑对应的当前资源编号")
+        center = anchor["position"][:2]
+        kinds = {anchor["kind"]}
+    sources = [row for row in snapshot.entities.values() if row["kind"] in kinds
+               and (complete(row) if row["kind"] == "farm" else row[RESOURCE_QUANTITY[row["kind"]]] > 0)
+               and dist(center, row["position"][:2]) <= WORK_AREA_TILES
+               and map_point_visible(row["position"][:2], snapshot, size)]
+    if not sources or (anchor_id is not None and all(row["id"] != anchor_id for row in sources)):
+        raise ValueError("指定区域没有当前画面可确认的资源，请移镜头回看该处")
+    return center, sources
+
+
+def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=()):
+    """Resolve the selected site and pass the resulting coordinates through the regular parser."""
+    if not isinstance(answer, dict) or answer.get("action") != "build":
+        return None
+    building, site, anchor_id = (answer.get(key) for key in ("building", "site", "resource_id"))
+    if answer.get("point") is not None:
+        if site is not None or "search_radius" in answer or "allow_farther_resource_site" in answer:
+            raise ValueError("自选落点请给 point，与委托选址参数二选一")
+        return None
+    if site is None and anchor_id is None:
+        return None
+    if not isinstance(building, str) or building not in (*RESOURCES, "farm", *BASE_BUILDINGS):
+        return None
+    if site is not None and anchor_id is not None:
+        raise ValueError("区域选址请只给 site 或 resource_id 之一")
+    cost = snapshot.building_cost(building)
+    if snapshot.wood < cost:
+        raise ValueError(f"木材未达到建造预算，需要 {cost:g}，当前 {snapshot.wood}")
+
+    chosen_dropoff = None
+    builder = None
+    if building == "farm":
+        site = entity_reference(site, targets)
+        chosen_dropoff = next((row for row in finished_dropoffs(snapshot, "food")
+                               if row["id"] == site and site in targets), None)
+        if chosen_dropoff is None:
+            raise ValueError("农田找空地请用 site 指定当前已完工的城镇中心或磨坊 ID")
+        center, sources = chosen_dropoff["position"][:2], []
+    elif building in BASE_BUILDINGS:
+        if site == "view":
+            center = snapshot.camera[:2]
+        elif (isinstance(site, list) and len(site) == 2 and all(type(value) in (int, float)
+              and 1 <= value <= 1000 and (value * 2) % 1 == 0 for value in site)
+              and map_point_visible(site, snapshot, size)):
+            center = site
+        else:
+            raise ValueError('住房和兵营可用 site:"view" 搜当前视野，或用当前地图坐标 site:[X,Y] 指定小范围')
+        actors = answer.get("actors")
+        builder = targets.get(actors[0]) if isinstance(actors, list) and len(actors) == 1 and type(actors[0]) is int else None
+        if not builder or builder["kind"] != "worker":
+            raise ValueError("请为住房或兵营指定一名当前列出的己方村民")
+        sources = []
+    else:
+        if anchor_id is not None:
+            anchor_id = entity_reference(anchor_id, targets)
+            if anchor_id is None:
+                raise ValueError("找空地需要该建筑对应的当前资源 ID 或画面标签")
+        center, sources = resource_area(building, site, anchor_id, targets, snapshot, size, work_areas)
+
+    occupied = occupied_tiles(snapshot, placements)
+    failed_sites = {tuple(row["tile"]): row for row in placements
+                    if row["building"] == building and row["state"] == "no_foundation_seen"}
+    recent_failures = {tile for tile, row in failed_sites.items()
+                       if snapshot.game_s - row.get("last_sent_game_s", snapshot.game_s) <= FAILED_SITE_REVIEW_GAME_S}
+    source_points = [row["position"][:2] for row in sources]
+    candidates = []
+    offset = 0.5 if FOOTPRINT_WIDTHS[building] % 2 else 0
+    radius = answer.get("search_radius", VIEW_REACH_TILES if site == "view" else WORK_AREA_TILES)
+    if type(radius) is not int or not WORK_AREA_TILES <= radius <= VIEW_REACH_TILES:
+        raise ValueError(f"search_radius 需为 {WORK_AREA_TILES} 到 {VIEW_REACH_TILES} 的整数格数")
+    allow_farther = answer.get("allow_farther_resource_site", False)
+    if type(allow_farther) is not bool:
+        raise ValueError("allow_farther_resource_site 需为布尔值")
+    prefer_near = not allow_farther
+    rejected = Counter()
+    farther_candidates = 0
+    layout = base_layout(snapshot, size, occupied) if builder else None
+    for point in nearby_points(center, radius, offset):
+        distance = dist(point, center)
+        if site != "view" and distance > radius:
+            continue
+        if not footprint_clear(point, building, snapshot, size, occupied):
+            rejected["footprint_not_clear_in_view"] += 1
+            continue
+        farther = False
+        if builder:
+            space = layout_for_point(point, building, layout)
+            score = (space["food_work_tiles"], space["farm_space_tiles"], space["crowded_edge_tiles"],
+                     dist(point, builder["position"][:2]), distance)
+        elif chosen_dropoff:
+            score = farm_dropoff(point, chosen_dropoff)["gap_tiles"], distance
+        else:
+            distances = [dist(point, source) for source in source_points]
+            nearest = min(distances)
+            farther = nearest > MAX_EDGE_TILES
+            farther_candidates += farther
+            score = median(distances), nearest, distance
+        priority = (prefer_near and farther, tuple(map(floor, point)) in recent_failures)
+        candidates.append((priority, score, point))
+    if not candidates:
+        raise ValueError(f"已在所选位置周围搜索 {radius} 格，{rejected['footprint_not_clear_in_view']} 个占地"
+                         "不在当前画面内或与已知物体重叠。可扩大搜索范围、移动视野或另选区域。")
+
+    _, score, point = min(candidates)
+    if sources and anchor_id is None:
+        nearby = [row for row in sources if row["kind"] != "farm" and row["id"] in targets]
+        anchor_id = min(nearby, key=lambda row: (dist(point, row["position"][:2]), row["id"]))["id"] if nearby else None
+        if anchor_id is None and building != "mill":
+            raise ValueError("看到了资源区域，但没有本轮可引用的同类资源编号。换镜头后重新确认。")
+    resolved = parse_decision(dict(answer, point=list(point), resource_id=anchor_id), targets,
+                              map_actions=True, feudal=True)
+    grounding = dict(site=site, region=list(center), candidate_count=len(candidates), search_radius=radius,
+                     rejected=dict(rejected), recent_failure_candidates=sum(priority[1] for priority, _, _ in candidates))
+    prior = failed_sites.get(tuple(map(floor, point)))
+    if prior:
+        grounding["previous_attempt"] = dict(status=prior["state"], game_s=prior.get("last_sent_game_s"),
+                                             observed_obstacles=prior.get("known_obstacles", []))
+    if builder:
+        grounding["layout"] = dict(layout_for_point(point, building, layout), builder_tiles=round(score[3], 1))
+    elif chosen_dropoff:
+        grounding["dropoff"] = farm_dropoff(point, chosen_dropoff)
+    else:
+        proposed_median, nearest, _ = score
+        stock = "food" if building == "mill" else STOCKS[sources[0]["kind"]]
+        dropoffs = [row["position"][:2] for row in finished_dropoffs(snapshot, stock)]
+        existing = median(min(dist(source, dropoff) for dropoff in dropoffs) for source in source_points) if dropoffs else None
+        grounding.update(source_ids=sorted(row["id"] for row in sources), stock=stock,
+                         near_edge_preference=prefer_near, farther_candidates=farther_candidates,
+                         nearest_tiles=round(nearest, 1), median_tiles=round(proposed_median, 1),
+                         existing_median_tiles=None if existing is None else round(existing, 1))
+    resolved["site_grounding"] = grounding
+    return resolved
+
+
+def better_base_site(decision, targets, snapshot, size, placements):
+    request = dict(action="build", building=decision["building"], actors=decision["actors"],
+                   site=decision["point"], reassign=decision["reassign"])
+    try:
+        alternative = resolve_build_site(request, targets, snapshot, size, {}, placements)
+    except ValueError:
+        return None
+    layout = alternative["site_grounding"]["layout"]
+    current = decision["site_layout"]
+    keys = ("food_work_tiles", "farm_space_tiles", "crowded_edge_tiles")
+    space = decision["site_space"]
+    overlaps = space["resources"] or any(row["overlaps"] for row in space["neighbors"])
+    if not overlaps and tuple(layout[k] for k in keys) >= tuple(current[k] for k in keys):
+        return None
+    return dict(point=alternative["point"], layout=layout)

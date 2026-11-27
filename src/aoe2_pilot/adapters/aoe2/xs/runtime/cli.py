@@ -1,0 +1,82 @@
+"""Command line for the local AoE2 DE XS backend."""
+
+import argparse
+import json
+from pathlib import Path
+
+from ..bridge.installer import OPENING_SCENES, install
+from ..bridge.xs_bridge import prepare
+from ..trials.records import audit
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profile", type=Path)
+    modes = parser.add_subparsers(dest="mode", required=True)
+    setup = modes.add_parser("install")
+    setup.add_argument("--stock-map", type=Path, required=True)
+    modes.add_parser("prepare")
+    play_parser = modes.add_parser("run")
+    play_parser.add_argument("--confirm-offline-single-player", action="store_true", required=True)
+    play_parser.add_argument("--map", choices=tuple(OPENING_SCENES), default="arena")
+    play_parser.add_argument("--civ-id", type=int, help="Reject the match if player 1 is a different civilization")
+    play_parser.add_argument("--output", type=Path, required=True)
+    play_parser.add_argument("--seconds", type=float, help="Wall-clock play budget after the game connects")
+    play_parser.add_argument("--turns", type=int, help="Maximum decision rounds for this invocation")
+    play_parser.add_argument("--model-seconds", type=float, help="Wall-clock timeout per model decision")
+    play_parser.add_argument("--listen-wait", type=float, help="Wall-clock wait for the game to connect")
+    play_parser.add_argument("--window-title", default="Age of Empires II: Definitive Edition")
+    play_parser.add_argument("--provider", choices=("deepseek", "openai-compatible"), default="deepseek",
+                             help="Model API (default: deepseek)")
+    play_parser.add_argument("--api-base-url", help="Base URL for an OpenAI-compatible Chat Completions API")
+    play_parser.add_argument("--model", help="Vision model name for --provider openai-compatible")
+    play_parser.add_argument("--effort", choices=("off", "low"), default="off",
+                             help="DeepSeek reasoning effort (default: off)")
+    play_trial = play_parser.add_mutually_exclusive_group(required=True)
+    play_trial.add_argument("--xs-smoke-test", action="store_true",
+                            help="Test XS dispatch with a wood-gathering and villager-training task")
+    play_trial.add_argument("--build-dropoffs", action="store_true", help="Test resource buildings and delivery")
+    play_trial.add_argument("--feudal", action="store_true", help="Reach Feudal Age")
+    play_parser.add_argument("--resume", action="store_true", help="Continue this live match and log")
+    play_parser.add_argument("--post-feudal-game-seconds", type=int,
+                             help="Continue a resumed Feudal match for this many in-game seconds")
+    play_parser.set_defaults(window_handle=None, window_wait=3, wgc_timeout=6, capture_backend="wgc")
+    audit_parser = modes.add_parser("audit")
+    audit_parser.add_argument("directory", type=Path)
+    audit_trial = audit_parser.add_mutually_exclusive_group(required=True)
+    audit_trial.add_argument("--xs-smoke-test", action="store_true")
+    audit_trial.add_argument("--build-dropoffs", action="store_true")
+    audit_trial.add_argument("--feudal", action="store_true")
+    args = parser.parse_args(argv)
+    if args.mode == "audit":
+        return audit(args.directory, args.build_dropoffs, args.feudal)
+    if args.profile is None:
+        parser.error("--profile is required for install, prepare and run")
+    if args.mode == "run" and args.resume and not (args.build_dropoffs or args.feudal):
+        parser.error("--resume requires --build-dropoffs or --feudal")
+    if args.mode == "run" and args.post_feudal_game_seconds is not None:
+        if not (args.resume and args.feudal) or args.post_feudal_game_seconds <= 0:
+            parser.error("--post-feudal-game-seconds requires --resume --feudal and a positive duration")
+    if args.mode == "install":
+        install(args.profile, args.stock_map)
+    elif args.mode == "prepare":
+        print(json.dumps({"token": prepare(args.profile)}))
+    else:
+        from .runner import run
+
+        if args.post_feudal_game_seconds is not None:
+            limits = dict(seconds=600, turns=120, model_seconds=24, listen_wait=120)
+        elif args.feudal:
+            limits = dict(seconds=780, turns=150, model_seconds=24, listen_wait=120)
+        elif args.build_dropoffs:
+            limits = dict(seconds=600, turns=100, model_seconds=24, listen_wait=120)
+        else:
+            limits = dict(seconds=360, turns=38, model_seconds=18, listen_wait=30)
+        for key, default in limits.items():
+            if getattr(args, key) is None:
+                setattr(args, key, default)
+        try:
+            return run(args)
+        except ValueError as error:
+            play_parser.error(str(error))
+    return 0

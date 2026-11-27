@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+*.egg-info/
+build/
+dist/
+.env
+.env.*
+!.env.example
+runs/
+*.dpapi
+*.xsdat
+*.aoe2save
+*.aoe2record
+*.onnx

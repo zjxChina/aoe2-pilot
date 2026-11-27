@@ -1,0 +1,69 @@
+"""Read, validate and replay journals from an AoE2 XS session."""
+
+import json
+
+from .build_evidence import evaluate_build
+from ..bridge.installer import OPENING_SCENES
+from ..bridge.xs_bridge import ACCEPTED_CODES, INBOX, MAGIC, PACKET, Snapshot
+from .smoke_trial import evaluate
+from ..observation.work_area import WORK_AREAS
+
+
+def append(path, fields):
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(fields, ensure_ascii=False) + "\n")
+
+
+def trial_records(output):
+    samples = []
+    for line in (output / "telemetry.jsonl").read_text(encoding="utf-8").splitlines():
+        record = json.loads(line)
+        record["entities"] = {int(ident): entity for ident, entity in record["entities"].items()}
+        record["scout_berries"] = {int(ident): resource for ident, resource in record.get("scout_berries", {}).items()}
+        samples.append(Snapshot(**record))
+    events = [json.loads(line) for line in (output / "actions.jsonl").read_text(encoding="utf-8").splitlines()]
+    commands = [event["command"] for event in events if event.get("receipt", {}).get("code") in ACCEPTED_CODES]
+    return samples, events, commands
+
+
+def resume_history(args):
+    history, events, commands = trial_records(args.output)
+    magic, token, sent, *_ = PACKET.unpack((args.profile / INBOX).read_bytes())
+    last_receipt = history[-1].receipt
+    confirmed = next((event["receipt"] for event in reversed(events) if "receipt" in event), None)
+    if magic != MAGIC or last_receipt != confirmed or not confirmed or confirmed["sequence"] != sent:
+        raise ValueError("Cannot resume: last recorded receipt does not match the current command")
+    result_path = args.output / "result.json"
+    recorded = json.loads(result_path.read_text(encoding="utf-8"))
+    if (recorded.get("trial") != ("feudal" if args.feudal else "build_dropoffs")
+            or recorded.get("token", token) != token
+            or recorded.get("scene", OPENING_SCENES["arena"]) != OPENING_SCENES[args.map]):
+        raise ValueError("Cannot resume a different trial, map or token")
+    next_turn = max(event["turn"] for event in events if "turn" in event) + 1
+    last_observation = next((event for event in reversed(events) if event.get("event") == "food_observation"), {})
+    auto_scout_result = next((event["result"] for event in reversed(events) if event.get("event") == "auto_scout"), None)
+    if auto_scout_result and auto_scout_result["status"] == "not_sent":
+        auto_scout_result = None
+    search = last_observation.get("resource_search")
+    resource_views = [*search["other_recent_views"], search["current"]] if search else ()
+    search_intent = next((event["intent"] for event in reversed(events)
+                          if event.get("event") == "resource_search_intent"), None)
+    food_plan = next((event["plan"] for event in reversed(events) if event.get("event") == "food_plan"), None)
+    previous_work_areas = {resource: next((event[f"{resource}_area"] for event in reversed(events)
+                                          if event.get(f"{resource}_area")), None)
+                           for resource in WORK_AREAS}
+    return (token, confirmed, history, next_turn, commands, last_observation.get("food_recovery"),
+            auto_scout_result, resource_views, search_intent, food_plan, previous_work_areas)
+
+
+def audit(output, build_dropoffs=False, feudal=False):
+    samples, _, commands = trial_records(output)
+    if feudal:
+        from .feudal_goal import evaluate_feudal
+        evidence = evaluate_feudal(samples, commands)
+    elif build_dropoffs:
+        evidence = evaluate_build(samples, commands)
+    else:
+        evidence = evaluate(samples, commands, set(samples[0].records("worker")))
+    print(json.dumps(evidence, ensure_ascii=False, indent=2))
+    return 0 if evidence["verified"] else 1

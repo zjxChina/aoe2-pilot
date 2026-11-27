@@ -1,0 +1,540 @@
+// Opening listener for the local single-player map copies.
+const int openingMagic = 196837121;
+const int openingEnd = 196837122;
+const int townCenterObject = 109;
+const int villagerObject = 83;
+const int openingLumberCamp = 562;
+const int openingMill = 68;
+const int openingMiningCamp = 584;
+const int openingGoldMine = 66;
+const int openingStoneMine = 102;
+const int openingHouse = 70;
+const int openingBarracks = 12;
+const int openingFarm = 50;
+const int openingFeudalTech = 101;
+int openingToken = 0;
+int openingSecond = 0;
+int frameRows = 0;
+int lastSequence = 0;
+int lastVerb = 0;
+int lastCode = 0;
+int lastTarget = -1;
+int lastFood = 0;
+int lastWood = 0;
+int lastCommandSecond = 0;
+int wantedView = 0;
+int reportedView = 0;
+int viewTarget = -1;
+int requested = -1;
+int selected = -1;
+int workerIds = -1;
+int centerIds = -1;
+int scoutIds = -1;
+int currentScout = -1;
+int nextScoutScan = 0;
+int treeIds = -1;
+int berryIds = -1;
+int herds = -1;
+int ownedHerds = -1;
+int prey = -1;
+int predators = -1;
+int goldMines = -1;
+int stoneMines = -1;
+int lumberCamps = -1;
+int mills = -1;
+int miningCamps = -1;
+int houses = -1;
+int barracks = -1;
+int farms = -1;
+
+bool openingActor(int unit = -1, bool reassign = false) {
+    if (xsDoesUnitExist(unit) == false) {
+        return (false);
+    }
+    if (xsGetUnitOwner(unit) != 1 || xsGetUnitClass(unit) != cVillagerClass) {
+        return (false);
+    }
+    int action = xsGetUnitProperty(unit, cUnitActionId, 0);
+    if (reassign) {
+        return (action != cUnitActionBuild && xsGetUnitProperty(unit, cUnitOrderId, 0) != cUnitOrderBuild);
+    }
+    return (action == -1 && xsGetUnitTargetUnitId(unit) == -1);
+}
+
+bool openingHuntable(int unit = -1, int unitClass = -1) {
+    return ((unitClass == cPreyAnimalClass || unitClass == cPredatorAnimalClass) &&
+            xsGetUnitOwner(unit) == 0 && xsGetUnitAttributeHeld(unit, cAttributeFood) > 0);
+}
+
+bool openingResource(int unit = -1) {
+    if (xsDoesUnitExist(unit) == false || xsUnsyncIsUnitVisible(unit, false, 1) == false) {
+        return (false);
+    }
+    int unitClass = xsGetUnitClass(unit);
+    int objectId = xsGetUnitObjectId(unit);
+    int owner = xsGetUnitOwner(unit);
+    return ((owner == 0 || owner == 1) &&
+            (unitClass == cTreeClass || unitClass == cForageBushClass || unitClass == cLivestockClass ||
+             unitClass == cGoldMine || unitClass == cStoneMineClass || objectId == openingFarm ||
+             objectId == openingGoldMine || objectId == openingStoneMine || openingHuntable(unit, unitClass)));
+}
+
+int openingBuildingKind(int objectId = -1) {
+    if (objectId == openingLumberCamp) { return (9); }
+    if (objectId == openingMill) { return (10); }
+    if (objectId == openingMiningCamp) { return (11); }
+    if (objectId == openingHouse) { return (17); }
+    if (objectId == openingBarracks) { return (18); }
+    if (objectId == openingFarm) { return (19); }
+    return (0);
+}
+
+bool openingOwnedUnit(int unit = -1) {
+    return (unit >= 0 && xsDoesUnitExist(unit) && xsGetUnitOwner(unit) == 1);
+}
+
+int openingScoutId() {
+    if (openingOwnedUnit(currentScout)) {
+        return (currentScout);
+    }
+    int startingScout = xsPlayerAttribute(1, cAttributeStartingScoutID);
+    if (openingOwnedUnit(startingScout) &&
+        xsGetUnitClass(startingScout) != cVillagerClass && xsGetUnitObjectId(startingScout) != townCenterObject) {
+        currentScout = startingScout;
+        return (currentScout);
+    }
+    scoutIds = xsGetPlayerUnitIds(1, cScoutCavalryClass, scoutIds);
+    if (scoutIds >= 0 && xsArrayGetSize(scoutIds) > 0) {
+        currentScout = xsArrayGetInt(scoutIds, 0);
+        return (currentScout);
+    }
+    return (-1);
+}
+
+void openingMapOrder(int verb = 0, int target = 0, int count = 0) {
+    lastCode = 6;
+    if (verb == 4 && count == 0 && openingOwnedUnit(target) &&
+        (xsGetUnitObjectId(target) == townCenterObject || target == openingScoutId())) {
+        if (xsSetViewPosition(1, xsGetUnitPosition(target), 0)) {
+            lastCode = 7;
+        }
+        return;
+    }
+    float x = xsArrayGetInt(requested, 1) / 1000.0;
+    float y = xsArrayGetInt(requested, 2) / 1000.0;
+    vector view = xsUnsyncGetViewPosition(1);
+    float dx = x - xsVectorGetX(view);
+    float dy = y - xsVectorGetY(view);
+    if (x < 1 || y < 1 || dx < -18 || dx > 18 || dy < -18 || dy > 18) {
+        return;
+    }
+    vector point = xsVectorSet(x, y, 0);
+    if (verb == 4) {
+        if (count == 0 && xsSetViewPosition(1, point, 0)) {
+            lastCode = 7;
+        }
+        return;
+    }
+    if (verb == 9) {
+        if (count == 0 && target >= 0 && target == openingScoutId()) {
+            xsArrayResizeInt(selected, 1);
+            xsArraySetInt(selected, 0, target);
+            xsTaskUnits(selected, cActionTypeMove, point, -1, false, false, false, 0);
+            lastCode = 13;
+        }
+        return;
+    }
+    if (count != 1 || openingBuildingKind(target) == 0) {
+        return;
+    }
+    int actor = xsArrayGetInt(requested, 0);
+    if (openingActor(actor, verb == 6) == false) {
+        return;
+    }
+    if (lastWood < xsGetObjectAttribute(1, target, cWoodCost)) {
+        lastCode = 8;
+        return;
+    }
+    xsArrayResizeInt(selected, 1);
+    xsArraySetInt(selected, 0, actor);
+    // This build accepts the native call as a statement. Placement is verified from the world.
+    xsBuildUnit(selected, target, point, cInvalidVector, false, false);
+    lastCode = 4;
+}
+
+void openingResearch(int center = -1) {
+    lastCode = 10;
+    if (xsDoesUnitExist(center) == false || xsGetUnitOwner(center) != 1 ||
+        xsGetUnitObjectId(center) != townCenterObject) {
+        return;
+    }
+    if (xsPlayerAttribute(1, cAttributeCurrentAge) != cDarkAge ||
+        xsGetTechState(openingFeudalTech, 1) != cTechStateReady) {
+        lastCode = 11;
+        return;
+    }
+    int foodCost = xsGetTechAttribute(1, openingFeudalTech, cTechCost, cAttributeFood);
+    if (foodCost >= 0 && lastFood < foodCost) {
+        lastCode = 12;
+        return;
+    }
+    if (xsInitiateResearch(center, openingFeudalTech)) {
+        lastCode = 9;
+    }
+}
+
+void openingRead() {
+    if (xsOpenFile("gva_xs_opening_command") == false) {
+        return;
+    }
+    int magic = xsReadInt();
+    int token = xsReadInt();
+    int seq = xsReadInt();
+    int verb = xsReadInt();
+    int target = xsReadInt();
+    int count = xsReadInt();
+    for (i = 0; < 6) {
+        xsArraySetInt(requested, i, xsReadInt());
+    }
+    int end = xsReadInt();
+    xsCloseFile();
+    if (magic != openingMagic || end != openingEnd || token <= 0) {
+        return;
+    }
+    if (openingToken == 0 && seq == 0 && verb == 0) {
+        openingToken = token;
+        xsChatData("[GVA XS] Opening connected");
+        return;
+    }
+    if (token != openingToken || seq <= lastSequence) {
+        return;
+    }
+    lastSequence = seq;
+    lastVerb = verb;
+    lastTarget = target;
+    lastFood = xsPlayerAttribute(1, cAttributeFood);
+    lastWood = xsPlayerAttribute(1, cAttributeWood);
+    lastCommandSecond = openingSecond;
+    lastCode = 3;
+    if (verb == 1 || verb == 5) {
+        if (count < 1 || count > 6 || openingResource(target) == false) {
+            return;
+        }
+        xsArrayResizeInt(selected, count);
+        for (j = 0; < count) {
+            int actor = xsArrayGetInt(requested, j);
+            if (openingActor(actor, verb == 5) == false) {
+                return;
+            }
+            for (k = 0; < j) {
+                if (xsArrayGetInt(selected, k) == actor) {
+                    return;
+                }
+            }
+            xsArraySetInt(selected, j, actor);
+        }
+        xsTaskUnits(selected, cActionTypeWork, xsGetUnitPosition(target), target, false, false, false, 0);
+        lastCode = 1;
+    } else if (verb == 2 && count == 0) {
+        if (xsDoesUnitExist(target) == false || xsGetUnitOwner(target) != 1) {
+            return;
+        }
+        if (xsGetUnitObjectId(target) != townCenterObject ||
+            lastFood < xsGetObjectAttribute(1, villagerObject, cFoodCost)) {
+            return;
+        }
+        if (xsTrainObject(target, villagerObject, 1)) {
+            lastCode = 2;
+        }
+    } else if (verb == 3 || verb == 4 || verb == 6 || verb == 9) {
+        openingMapOrder(verb, target, count);
+    } else if (verb == 8 && count == 0) {
+        openingResearch(target);
+    }
+}
+
+void openingReadView() {
+    if (xsOpenFile("gva_xs_opening_view") == false) {
+        return;
+    }
+    int magic = xsReadInt();
+    int token = xsReadInt();
+    int requestId = xsReadInt();
+    int target = xsReadInt();
+    int end = xsReadInt();
+    xsCloseFile();
+    if (magic == openingMagic && end == openingEnd && token == openingToken && requestId > wantedView) {
+        wantedView = requestId;
+        viewTarget = target;
+    }
+}
+
+void openingRow(int kind = 0, int id = 0, int type = 0, int action = 0, int target = 0,
+                int wood = 0, int food = 0, vector point = cInvalidVector, int extra = 0) {
+    xsWriteInt(openingMagic);
+    xsWriteInt(openingToken);
+    xsWriteInt(openingSecond);
+    xsWriteInt(kind);
+    xsWriteInt(id);
+    xsWriteInt(type);
+    xsWriteInt(action);
+    xsWriteInt(target);
+    xsWriteInt(wood);
+    xsWriteInt(food);
+    xsWriteInt(xsVectorGetX(point) * 1000.0);
+    xsWriteInt(xsVectorGetY(point) * 1000.0);
+    xsWriteInt(xsVectorGetZ(point) * 1000.0);
+    xsWriteInt(extra);
+    xsWriteInt(openingEnd);
+    frameRows = frameRows + 1;
+}
+
+void openingUnit(int kind = 0, int unit = -1) {
+    int action = xsGetUnitProperty(unit, cUnitActionId, 0);
+    int order = xsGetUnitProperty(unit, cUnitOrderId, 0);
+    openingRow(kind, unit, xsGetUnitObjectId(unit), action, xsGetUnitTargetUnitId(unit),
+               xsGetUnitAttributeHeld(unit, cAttributeWood), xsGetUnitAttributeHeld(unit, cAttributeFood),
+               xsGetUnitPosition(unit), order);
+}
+
+void openingResourceRow(int unit = -1, int kind = 0, vector point = cInvalidVector) {
+    if (kind == 12 || kind == 13) {
+        openingRow(kind, unit, xsGetUnitObjectId(unit), 0, -1,
+                   xsGetUnitAttributeHeld(unit, cAttributeGold), xsGetUnitAttributeHeld(unit, cAttributeStone), point);
+    } else if (kind == 22) {
+        int unitClass = xsGetUnitClass(unit);
+        if (openingHuntable(unit, unitClass)) {
+            openingRow(kind, unit, xsGetUnitObjectId(unit), 0, -1, 0,
+                       xsGetUnitAttributeHeld(unit, cAttributeFood), point, unitClass);
+        }
+    } else {
+        openingRow(kind, unit, xsGetUnitObjectId(unit), 0, -1,
+                   xsGetUnitAttributeHeld(unit, cAttributeWood), xsGetUnitAttributeHeld(unit, cAttributeFood), point);
+    }
+}
+
+bool openingInView(vector point = cInvalidVector, vector view = cInvalidVector) {
+    float dx = xsVectorGetX(view) - xsVectorGetX(point);
+    float dy = xsVectorGetY(view) - xsVectorGetY(point);
+    return (dx >= -18.0 && dx <= 18.0 && dy >= -18.0 && dy <= 18.0);
+}
+
+void openingResources(int ids = -1, int kind = 0, vector view = cInvalidVector) {
+    if (ids < 0) {
+        return;
+    }
+    int n = xsArrayGetSize(ids);
+    for (i = 0; < n) {
+        int unit = xsArrayGetInt(ids, i);
+        vector p = xsGetUnitPosition(unit);
+        if (openingInView(p, view) && xsUnsyncIsUnitVisible(unit, false, 1)) {
+            openingResourceRow(unit, kind, p);
+        }
+    }
+}
+
+void openingScoutBerries(vector scoutPosition = cInvalidVector) {
+    if (berryIds < 0) {
+        return;
+    }
+    int published = 0;
+    int count = xsArrayGetSize(berryIds);
+    for (i = 0; < count) {
+        int unit = xsArrayGetInt(berryIds, i);
+        vector point = xsGetUnitPosition(unit);
+        float dx = xsVectorGetX(point) - xsVectorGetX(scoutPosition);
+        float dy = xsVectorGetY(point) - xsVectorGetY(scoutPosition);
+        if (dx * dx + dy * dy <= 36.0 && xsUnsyncIsUnitVisible(unit, false, 1) &&
+            xsGetUnitAttributeHeld(unit, cAttributeFood) > 0) {
+            openingResourceRow(unit, 21, point);
+            published = published + 1;
+            if (published >= 12) {
+                return;
+            }
+        }
+    }
+}
+
+void openingFocusedResource(int unit = -1, vector view = cInvalidVector) {
+    if (openingResource(unit) == false) {
+        return;
+    }
+    vector point = xsGetUnitPosition(unit);
+    if (openingInView(point, view) == false) {
+        return;
+    }
+    int unitClass = xsGetUnitClass(unit);
+    int objectId = xsGetUnitObjectId(unit);
+    if (unitClass == cTreeClass) {
+        openingResourceRow(unit, 3, point);
+    } else if (unitClass == cForageBushClass) {
+        openingResourceRow(unit, 4, point);
+    } else if (unitClass == cLivestockClass) {
+        openingResourceRow(unit, 5, point);
+    } else if (openingHuntable(unit, unitClass)) {
+        openingResourceRow(unit, 22, point);
+    } else if (unitClass == cGoldMine || objectId == openingGoldMine) {
+        openingResourceRow(unit, 12, point);
+    } else if (unitClass == cStoneMineClass || objectId == openingStoneMine) {
+        openingResourceRow(unit, 13, point);
+    }
+}
+
+void openingBuilding(int unit = -1, int kind = 0) {
+    openingRow(kind, unit, xsGetUnitObjectId(unit),
+               xsGetUnitProperty(unit, cUnitBuildpoints, 0) * 1000.0,
+               xsGetUnitAttribute(unit, cTrainTime) * 1000.0,
+               xsGetUnitProperty(unit, cUnitHitpoints, 0) * 1000.0,
+               xsGetUnitAttribute(unit, cHitpoints) * 1000.0,
+               xsGetUnitPosition(unit));
+}
+
+void openingBuildings(int ids = -1, int kind = 0) {
+    if (ids < 0) {
+        return;
+    }
+    int n = xsArrayGetSize(ids);
+    for (i = 0; < n) {
+        openingBuilding(xsArrayGetInt(ids, i), kind);
+    }
+}
+
+void openingFoundation(int worker = -1) {
+    if (xsGetUnitProperty(worker, cUnitActionId, 0) != cUnitActionBuild &&
+        xsGetUnitProperty(worker, cUnitOrderId, 0) != cUnitOrderBuild) {
+        return;
+    }
+    int unit = xsGetUnitTargetUnitId(worker);
+    if (unit < 0 || xsGetUnitOwner(unit) != 1) {
+        return;
+    }
+    int kind = openingBuildingKind(xsGetUnitObjectId(unit));
+    if (kind > 0) {
+        openingBuilding(unit, kind);
+    }
+}
+
+void openingCost(int kind = 0, int objectId = 0) {
+    openingRow(24, kind, objectId, 0, 0, xsGetObjectAttribute(1, objectId, cWoodCost) * 1000.0);
+}
+
+void openingSnapshot() {
+    if (xsCreateFile(false) == false) {
+        return;
+    }
+    frameRows = 0;
+    int viewRequest = 0;
+    int viewScope = 1;
+    vector view = xsUnsyncGetViewPosition(1);
+    float zoom = xsUnsyncGetZoom(1);
+    openingRow(1, xsGetPlayerCivilization(1), zoom * 1000.0, xsPlayerAttribute(1, cAttributePopulation),
+               xsPlayerAttribute(1, cAttributePopulationCap), xsPlayerAttribute(1, cAttributeWood),
+               xsPlayerAttribute(1, cAttributeFood), view, xsPlayerAttribute(1, cAttributeVillagersCreatedTotal));
+    openingRow(14, 0, 0, 0, 0, xsPlayerAttribute(1, cAttributeGold), xsPlayerAttribute(1, cAttributeStone));
+    openingRow(16, xsPlayerAttribute(1, cAttributeCurrentAge), openingFeudalTech,
+               xsGetTechState(openingFeudalTech, 1));
+    openingRow(23, openingFarm, xsGetObjectAttribute(1, openingFarm, cAvailableFlag),
+               xsGetObjectAttribute(1, openingFarm, cDisabledFlag));
+    openingCost(9, openingLumberCamp);
+    openingCost(10, openingMill);
+    openingCost(11, openingMiningCamp);
+    openingCost(17, openingHouse);
+    openingCost(18, openingBarracks);
+    openingCost(19, openingFarm);
+    openingRow(25, openingFeudalTech, villagerObject, xsGetTechAttribute(1, openingFeudalTech, cTechResearchTime, 0),
+               0, xsGetTechAttribute(1, openingFeudalTech, cTechCost, cAttributeFood),
+               xsGetObjectAttribute(1, villagerObject, cFoodCost) * 1000.0);
+    workerIds = xsGetPlayerUnitIds(1, cVillagerClass, workerIds);
+    centerIds = xsGetPlayerUnitIds(1, townCenterObject, centerIds);
+    lumberCamps = xsGetPlayerUnitIds(1, openingLumberCamp, lumberCamps);
+    mills = xsGetPlayerUnitIds(1, openingMill, mills);
+    miningCamps = xsGetPlayerUnitIds(1, openingMiningCamp, miningCamps);
+    houses = xsGetPlayerUnitIds(1, openingHouse, houses);
+    barracks = xsGetPlayerUnitIds(1, openingBarracks, barracks);
+    farms = xsGetPlayerUnitIds(1, openingFarm, farms);
+    if (workerIds >= 0) {
+        int workers = xsArrayGetSize(workerIds);
+        for (i = 0; < workers) {
+            int worker = xsArrayGetInt(workerIds, i);
+            openingUnit(2, worker);
+            openingRow(15, worker, 0, 0, xsGetUnitProperty(worker, cUnitTarget2Id, 0),
+                       xsGetUnitAttributeHeld(worker, cAttributeGold), xsGetUnitAttributeHeld(worker, cAttributeStone));
+            openingFoundation(worker);
+        }
+    }
+    if (centerIds >= 0) {
+        int centers = xsArrayGetSize(centerIds);
+        for (j = 0; < centers) {
+            openingUnit(6, xsArrayGetInt(centerIds, j));
+        }
+    }
+    int scout = openingScoutId();
+    if (scout >= 0) {
+        openingUnit(20, scout);
+        if (openingSecond >= nextScoutScan) {
+            nextScoutScan = openingSecond + 3;
+            openingScoutBerries(xsGetUnitPosition(scout));
+        }
+    }
+    if (wantedView > reportedView) {
+        viewRequest = wantedView;
+        if (viewTarget < 0) {
+            viewScope = 2;
+            herds = xsGetPlayerUnitIds(0, cLivestockClass, herds);
+            ownedHerds = xsGetPlayerUnitIds(1, cLivestockClass, ownedHerds);
+            prey = xsGetPlayerUnitIds(0, cPreyAnimalClass, prey);
+            predators = xsGetPlayerUnitIds(0, cPredatorAnimalClass, predators);
+            openingResources(treeIds, 3, view);
+            openingResources(berryIds, 4, view);
+            openingResources(herds, 5, view);
+            openingResources(ownedHerds, 5, view);
+            openingResources(prey, 22, view);
+            openingResources(predators, 22, view);
+            openingResources(goldMines, 12, view);
+            openingResources(stoneMines, 13, view);
+        } else {
+            viewScope = 3;
+            openingFocusedResource(viewTarget, view);
+        }
+    }
+    openingBuildings(lumberCamps, 9);
+    openingBuildings(mills, 10);
+    openingBuildings(miningCamps, 11);
+    openingBuildings(houses, 17);
+    openingBuildings(barracks, 18);
+    openingBuildings(farms, 19);
+    if (lastSequence > 0) {
+        openingRow(7, lastSequence, lastVerb, lastCode, lastTarget, lastCommandSecond, lastFood,
+                   xsVectorSet(lastWood, 0, 0));
+    }
+    openingRow(8, frameRows, viewRequest, viewScope);
+    xsCloseFile();
+    if (viewRequest > 0) {
+        reportedView = viewRequest;
+    }
+}
+
+void main() {
+    if (xsUnsyncGetLocalPlayerId() == 1) {
+        requested = xsArrayCreateInt(6, -1, "gva_opening_request");
+        selected = xsArrayCreateInt(1, -1, "gva_opening_actors");
+        treeIds = xsGetPlayerUnitIds(0, cTreeClass);
+        berryIds = xsGetPlayerUnitIds(0, cForageBushClass);
+        goldMines = xsGetPlayerUnitIds(0, cGoldMine);
+        stoneMines = xsGetPlayerUnitIds(0, cStoneMineClass);
+        xsEnableRule("gvaOpeningPoll");
+    }
+}
+
+rule gvaOpeningPoll
+inactive
+minInterval 1
+maxInterval 1
+{
+    openingSecond = xsGetGameTime();
+    openingRead();
+    if (openingToken > 0) {
+        openingReadView();
+        openingSnapshot();
+    }
+}
