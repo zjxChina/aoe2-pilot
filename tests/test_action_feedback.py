@@ -1,0 +1,184 @@
+from dataclasses import replace
+from functools import partial
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from aoe2_pilot.adapters.aoe2.xs.actions.action_feedback import ActionCheckError, record_action_feedback
+from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
+from aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch import command_from, dispatch_command
+from aoe2_pilot.adapters.aoe2.xs.observation.production import town_center_production, training_observation
+from aoe2_pilot.adapters.aoe2.xs.observation.action_evidence import action_facts, observed_action_feedback, recent_action_summary
+from aoe2_pilot.adapters.aoe2.xs.observation.pending_item import pending_item_view, update_pending_item
+from aoe2_pilot.adapters.aoe2.xs.trials.feudal_goal import feudal_prompt
+
+from xs_fixtures import entity, sample
+
+
+class DecisionContinuityTests(unittest.TestCase):
+    def test_one_item_survives_other_actions_and_can_be_deferred_or_closed(self):
+        plan = dict(status="active", purpose="核对林区", next_step="先看成片林", site="forest-42")
+        saved = update_pending_item({"action": "train", "pending_item": plan}, None)
+        self.assertEqual(saved, plan)
+        self.assertIsNone(update_pending_item({"action": "build"}, saved))
+        self.assertIsNone(update_pending_item({"pending_item": {"status": "completed"}}, saved))
+        self.assertIsNone(update_pending_item({"pending_item": {"status": "active", "site": "forest-41"}}, saved))
+        deferred = update_pending_item({"action": "build", "pending_item": {
+            "status": "deferred", "reason": "先补人口", "next_step": "住房完工后再查"}}, saved)
+        revealed = pending_item_view(deferred, [dict(site="forest-42", state="recheck",
+                                                     camera_action={"action": "camera", "site": "forest-42"})])
+        self.assertEqual(revealed["site_observation"]["state"], "recheck")
+        self.assertEqual(revealed["status"], "deferred")
+        completed = update_pending_item({"pending_item": {"status": "completed", "reason": "已核对新画面"}}, deferred)
+        self.assertEqual(completed["status"], "completed")
+        self.assertIsNone(pending_item_view(completed, []))
+
+    def test_summary_joins_receipts_but_keeps_distinct_gather_orders(self):
+        first = dict(turn=26, sequence=13, game_s=320, action="gather", actors=[21], target=31, resource="wood")
+        second = dict(first, sequence=14, turn=27, game_s=330, actors=[22])
+        feedback = dict(turn=27, sequence=14, game_s=331, action="gather",
+                        delivery="sent", receipt_status="accepted", target=31,
+                        observed_effect=dict(state="target_observed", game_s=332, workers_matching_target=[22]))
+        blocked = dict(turn=28, game_s=340, action="build", delivery="not_sent", receipt_status="not_applicable",
+                       reason_code="site_review_required", message="待复核")
+        reason = dict(turn=27, game_s=330, action="gather", reason="暂用散树")
+        summary = recent_action_summary([first, second], [feedback, blocked], [reason])
+        self.assertEqual([entry.get("sequence") for entry in summary], [13, 14, None])
+        self.assertEqual([entry.get("actors") for entry in summary], [[21], [22], None])
+        self.assertEqual(summary[1]["reason"], "暂用散树")
+        self.assertEqual(summary[1]["observed"]["workers_matching_target"], [22])
+        self.assertEqual(summary[2]["delivery"], "not_sent")
+
+
+class TrainingFeedbackTests(unittest.TestCase):
+    def setUp(self):
+        self.observed = replace(sample(100, entity(27535, "town_center"), food=150), view_request=21, age=0)
+        self.request = dict(action="train", target="T27535")
+        self.decision = parse_decision(self.request, self.observed.entities, feudal=True)
+        self.recent = []
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.output = Path(directory.name)
+        self.log = self.output / "actions.jsonl"
+
+    def recorder(self, request):
+        return partial(record_action_feedback, self.recent, self.log, 8, "frame-1", self.observed,
+                       request, training_observation)
+
+    def test_parse_uses_current_ids_and_keeps_original_target(self):
+        request = dict(action="train", target="T10352")
+        with self.assertRaises(ActionCheckError) as raised:
+            parse_decision(request, self.observed.entities, feudal=True)
+        feedback = self.recorder(request)(current=self.observed, stage="parse", reason_code=raised.exception.reason_code,
+                                           message=str(raised.exception))
+        self.assertEqual((feedback["reason_code"], feedback["delivery"]), ("invalid_target", "not_sent"))
+        self.assertEqual(feedback["requested_target"], "T10352")
+        self.assertIsNone(feedback["target"])
+        self.assertEqual(feedback["facts"]["centers"], [{"id": 27535, "tag": "T27535"}])
+        prompt = feudal_prompt(self.observed, [], {}, [], None, action_summary=recent_action_summary([], self.recent))
+        self.assertIn('"tag": "T27535"', prompt)
+        self.assertIn("近期行动简报", prompt)
+        self.assertIn('"target": "T10352"', prompt)
+        self.assertNotIn("T10352", feudal_prompt(self.observed, [], {}, [], None))
+
+    def test_preflight_reports_blockers_from_the_same_fresh_facts(self):
+        for changes, expected in ((dict(cap=7), ["population_full"]), (dict(food=42), ["insufficient_food"]),
+                                   (dict(cap=7, food=42), ["population_full", "insufficient_food"])):
+            with self.subTest(changes=changes):
+                current = replace(self.observed, game_s=103, **changes)
+                with self.assertRaises(ActionCheckError) as raised:
+                    command_from(self.decision, self.observed, current)
+                feedback = self.recorder(self.request)(current=current, stage="preflight", decision=self.decision,
+                                                        reason_code=raised.exception.reason_code,
+                                                        message=str(raised.exception))
+                self.assertEqual(feedback["facts"]["preflight_blockers"], expected)
+                self.assertEqual(feedback["facts"], training_observation(current))
+                self.assertEqual((feedback["observation_game_s"], feedback["game_s"]), (100, 103))
+
+    def dispatch(self, collector, commands):
+        view = SimpleNamespace(snapshot=self.observed, image=Mock(), annotated=Mock())
+        with patch("aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch.publish") as publish:
+            dispatch_command(self.output, self.output, collector, 1, 2, self.decision, view, turn=8, log=self.log,
+                             commands=commands, action_failures=[], feudal_trial=True,
+                             feedback=self.recorder(self.request))
+            publish.assert_called_once()
+
+    def test_accepted_receipt_and_later_birth_are_separate_observations(self):
+        receipt = {"sequence": 1, "code": 2, "game_s": 103}
+        at_receipt = replace(self.observed, game_s=103, food=100, receipt=receipt)
+        collector = Mock(token=42)
+        collector.wait.return_value = at_receipt
+        commands = []
+        self.dispatch(collector, commands)
+        feedback = self.recent[-1]
+        self.assertEqual(feedback["receipt_status"], "accepted")
+        self.assertEqual(feedback["effect"], "awaiting_birth_observation")
+        pending = town_center_production(at_receipt, [self.observed], commands)["centers"][0]
+        self.assertEqual(pending["accepted_pending_birth_at_least"], 1)
+        self.assertEqual(pending["player_births_since_last_training_receipt"], 0)
+        later = replace(at_receipt, game_s=130, created=at_receipt.created + 1)
+        born = town_center_production(later, [self.observed, at_receipt], commands)["centers"][0]
+        self.assertEqual(born["accepted_pending_birth_at_least"], 0)
+        self.assertEqual(born["player_births_since_last_training_receipt"], 1)
+        recorded = [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(recorded[-1], {"event": "action_feedback", **feedback})
+
+    def test_timeout_after_sending_keeps_the_receipt_unknown(self):
+        collector = Mock(token=42)
+        collector.wait.side_effect = TimeoutError("no receipt")
+        collector.samples.return_value = [self.observed]
+        commands = []
+        with self.assertRaises(TimeoutError):
+            self.dispatch(collector, commands)
+        feedback = self.recent[-1]
+        self.assertEqual((feedback["delivery"], feedback["receipt_status"]), ("sent", "unknown"))
+        self.assertEqual(feedback["reason_code"], "receipt_timeout")
+        self.assertEqual(commands, [])
+        summary = recent_action_summary(commands, self.recent)
+        self.assertEqual(summary[0]["receipt_status"], "unknown")
+        self.assertNotIn("observed", summary[0])
+
+    def test_receipts_carry_the_same_feedback_for_other_actions(self):
+        cases = (
+            (1, 1, dict(action="gather", target=30, actors=[11], resource="wood"), "gather_accepted"),
+            (3, 4, dict(action="build", target=70, actors=[11], building="house", point=[5, 6]), "build_accepted"),
+            (8, 9, dict(action="research_feudal", target=27535, actors=[]), "research_accepted"),
+            (4, 7, dict(action="camera", target=-1, actors=[], site="S1", point=[9, 10]), "camera_accepted"),
+        )
+        for verb, code, decision, expected in cases:
+            with self.subTest(action=decision["action"]):
+                current = replace(self.observed, game_s=104, receipt=dict(sequence=2, code=code, game_s=103))
+                collector = Mock(token=42)
+                collector.wait.return_value = current
+                commands = []
+                view = SimpleNamespace(snapshot=self.observed, image=Mock(), annotated=Mock())
+                feedback = partial(record_action_feedback, self.recent, self.log, 8, "frame-1", self.observed,
+                                   decision, partial(action_facts, decision))
+                with patch("aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch.publish"), patch(
+                    "aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch.mark_site"
+                ):
+                    dispatch_command(self.output, self.output, collector, 2, verb, decision, view, turn=8,
+                                     log=self.log, commands=commands, action_failures=[], feudal_trial=True,
+                                     feedback=feedback)
+                result = self.recent[-1]
+                self.assertEqual((result["stage"], result["delivery"], result["receipt_status"]),
+                                 ("receipt", "sent", "accepted"))
+                self.assertEqual(result["reason_code"], expected)
+                self.assertEqual(result["receipt_game_s"], 103)
+                self.assertEqual(commands[0]["sequence"], result["sequence"])
+
+    def test_followup_uses_observed_targets_and_matching_camera_sequence(self):
+        worker = entity(11, target=41)
+        observed = sample(104, worker)
+        view = SimpleNamespace(snapshot=observed, last_camera=dict(sequence=3, state="moved"))
+        orders = [dict(action="gather", target=41, game_s=103, sequence=1, actors=[11, 12]),
+                  dict(action="camera", game_s=102, sequence=2), dict(action="camera", game_s=103, sequence=3)]
+        entries = [dict(sequence=seq, receipt_status="accepted") for seq in (1, 2, 3)]
+        followup = observed_action_feedback(view, None, orders, entries)
+        self.assertEqual(followup[0]["observed_effect"],
+                         dict(state="target_observed", game_s=104, workers_matching_target=[11]))
+        self.assertNotIn("observed_effect", followup[1])
+        self.assertEqual(followup[2]["observed_effect"]["state"], "moved")

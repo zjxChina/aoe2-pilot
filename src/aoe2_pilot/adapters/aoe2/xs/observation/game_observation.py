@@ -101,6 +101,13 @@ def retain_view_reason(decision, answer):
     return decision
 
 
+def remember_decision_reason(recent, answer, turn, game_s):
+    """Retain the model's words even when it chooses a different immediate action."""
+    action, reason = answer.get("action"), answer.get("reason")
+    if isinstance(action, str) and isinstance(reason, str) and reason.strip():
+        recent.append(dict(turn=turn, game_s=game_s, action=action, reason=reason.strip()[:VIEW_REASON_LIMIT]))
+
+
 def resource_search_context(snapshot, objects, look_options, history, *, intent=None, commands=()):
     """Remember resource candidates from matching screenshots, grouped by camera center."""
     center = [round(value, 1) for value in snapshot.camera[:2]]

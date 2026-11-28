@@ -28,8 +28,9 @@ class FeudalTests(unittest.TestCase):
         later = replace(start, game_s=15)
         filled = town_center_production(later, [start], orders)
         self.assertEqual(filled["population_room"], 4)
-        self.assertEqual(filled["centers"], [{"id": 99, "accepted_pending_birth_at_least": 2,
-                                               "last_training_game_s": 11}])
+        self.assertEqual(filled["centers"], [{"id": 99, "tag": "T99", "accepted_pending_birth_at_least": 2,
+                                              "last_training_game_s": 11,
+                                              "player_births_since_last_training_receipt": None}])
         after = replace(later, game_s=16, created=6, population=7)
         self.assertEqual(town_center_production(after, [start], orders)["centers"][0]["accepted_pending_birth_at_least"], 1)
         self.assertIsNone(town_center_production(after, [], orders)["centers"][0]["accepted_pending_birth_at_least"])
@@ -83,14 +84,14 @@ class FeudalTests(unittest.TestCase):
         self.assertEqual(command_from(dict(action="train", target=99), ready, replace(ready, food=41)), 2)
         prompt = feudal_prompt(ready, [], {}, [], None)
         self.assertIn('"research_available": true', prompt)
-        self.assertIn('"standard_building_prerequisite_met": false', prompt)
-        self.assertIn('"standard_building_types_remaining": 2', prompt)
-        self.assertIn('"game_reports_prerequisites_met": true', prompt)
-        self.assertIn('"minimum_additional_wood_if_using_standard_prerequisites": 0', prompt)
+        self.assertIn('"game_state": "ready"', prompt)
+        self.assertNotIn("standard_building_prerequisite_met", prompt)
         self.assertIn('"feudal_food": 400', prompt)
 
-    def test_plan_costs_and_prerequisite_options_come_from_the_current_match(self):
-        view = replace(sample(30, entity(61, "town_center"), wood=200), age=0, feudal_state=0,
+    def test_plan_costs_and_building_progress_come_from_the_current_match(self):
+        foundation = dict(entity(62, "mill"), build_points=5, required_points=35,
+                          hit_points=50, max_hit_points=600)
+        view = replace(sample(30, entity(61, "town_center"), foundation, wood=200), age=0, feudal_state=0,
                        building_wood_costs={"lumber_camp": 50, "mill": 50, "mining_camp": 50})
         plan = dict(purpose="准备经济", next_step="建磨坊和兵营", review_when="开工",
                     planned_buildings=["mill", "barracks"])
@@ -98,8 +99,9 @@ class FeudalTests(unittest.TestCase):
         allocation = json.loads(next(line.split("：", 1)[1] for line in prompt.splitlines()
                                      if line.startswith("当前调配表：")))
         self.assertEqual(allocation["planned_building_budget"], dict(wood_stock=200, total_wood=225, additional_wood=25))
-        self.assertEqual(allocation["research_conditions"]["minimum_additional_wood_if_using_standard_prerequisites"], 100)
-        self.assertEqual(allocation["research_conditions"]["alternative_buildings_by_wood_cost"]["barracks"], 175)
+        self.assertEqual(allocation["research_conditions"], dict(game_state="not_ready", food_stock=50, food_cost=500))
+        self.assertNotIn("alternative_buildings_by_wood_cost", prompt)
+        self.assertIn('"under_construction": {"mill": 1}', prompt)
 
     def test_upgrade_requires_a_model_selected_tc_ready_state_and_food(self):
         center = entity(99, "town_center")
@@ -246,7 +248,7 @@ class FeudalTests(unittest.TestCase):
         self.assertEqual(rows[20]["nearby_trees"], 1)
         self.assertEqual(rows[20]["nearest_dropoff"], {"id": 13, "kind": "lumber_camp", "tiles": 1.0})
         prompt = feudal_prompt(snapshot, [], {}, descriptions, None)
-        self.assertIn('"standard_building_prerequisite_met": true', prompt)
+        self.assertIn('"completed": {"lumber_camp": 1, "mill": 1', prompt)
 
     def test_display_deduplication_preserves_unlabelled_action_targets(self):
         first = entity(54, "wood", wood=100, position=(30.5, 30.5, 0))

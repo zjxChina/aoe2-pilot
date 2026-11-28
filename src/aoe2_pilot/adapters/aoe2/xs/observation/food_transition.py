@@ -49,9 +49,10 @@ def scout_berry_sites(snapshot, samples, full_views, actionable, camera_steps):
         if site["currently_actionable"]:
             continue
         first = min(first_seen[row["id"]] for row in group)
-        reviewed_at = next((view.game_s for view in reversed(full_views)
-                            if view.game_s >= first and dist(site["tile"], view.camera[:2]) <= SITE_REVIEW_TILES),
-                           None)
+        last_check = next((view for view in reversed(full_views)
+                           if view.game_s >= first and dist(site["tile"], view.camera[:2]) <= SITE_REVIEW_TILES),
+                          None)
+        reviewed_at = last_check.game_s if last_check is not None else None
         reachable = all(abs(value - center) <= CAMERA_REACH_TILES
                         for value, center in zip(site["tile"], snapshot.camera))
         entry = dict(site=f"S{len(sites) + 1}", tile=site["tile"], last_seen_game_s=site["last_seen_game_s"],
@@ -59,6 +60,11 @@ def scout_berry_sites(snapshot, samples, full_views, actionable, camera_steps):
                      state="unreviewed" if reviewed_at is None else "reviewed_no_current_target")
         if reviewed_at is not None:
             entry["last_checked_game_s"] = reviewed_at
+            entry["currently_centered"] = dist(site["tile"], snapshot.camera[:2]) <= SITE_REVIEW_TILES
+            entry["new_sighting_after_check"] = site["last_seen_game_s"] > reviewed_at
+            if any(row["food"] > 0 and dist(site["tile"], row["position"][:2]) <= 5
+                   for row in last_check.records("berries").values()):
+                entry["state"] = "previously_seen_no_current_target"
         if not reachable and camera_steps:
             entry["toward"] = min(camera_steps, key=lambda direction: dist(site["tile"], camera_steps[direction]))
         sites.append(entry)
@@ -76,7 +82,7 @@ def scout_berry_review(snapshot, commands, actionable):
     berries = snapshot.records("berries").values()
     targets = sorted(row["id"] for row in berries if row["id"] in actionable and row["food"] > 0
                      and dist(order["point"], row["position"][:2]) <= 5)
-    return dict(tile=order["point"], viewed_game_s=snapshot.game_s, target_ids=targets,
+    return dict(site=order["site"], tile=order["point"], viewed_game_s=snapshot.game_s, target_ids=targets,
                 state="targets_visible" if targets else "no_current_target")
 
 

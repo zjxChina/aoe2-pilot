@@ -1,0 +1,109 @@
+"""Describe the same placement evidence for each building type."""
+
+from ..bridge.xs_bridge import RESOURCES
+
+
+CHECKS = {
+    "possible_footprint_overlap": "估计占地可能与已观察物体重叠",
+    "tight_food_area_edge": "占地紧邻交粮点或田区",
+    "near_active_food_work": "占地可能影响当前采食活动",
+    "uses_farm_space": "占用了潜在田区",
+    "farm_far_from_dropoff": "田块与最近完工交粮点之间有空隙",
+    "mill_tight_to_town_center": "磨坊几乎贴着城镇中心",
+    "small_tree_group": "当前资源区确认到的可采树较少",
+    "small_wood_group_with_nearby_dropoff": "这批散树已有可用交付点",
+    "small_wood_group_at_food_edge": "给少量树建场会挤到采食区边缘",
+    "far_from_resource_group": "拟建点离该资源区较远",
+    "does_not_shorten_dropoff": "对这片资源没有交付距离收益",
+    "far_from_current_economy": "离城镇中心较远且附近工作村民少",
+    "no_confirmed_wood_at_site": "拟建点附近尚未确认可采树",
+}
+
+
+def resource_area_text(group):
+    remaining = group.get("remaining")
+    amount = "余量未确认" if remaining is None else f"剩余 {remaining:g}"
+    workers = group.get("workers_on_sources")
+    work = f"，有 {workers} 名村民的当前目标在这片资源" if workers is not None else ""
+    return f"拟服务区本次确认 {group['count']} 个资源对象，{amount}{work}。"
+
+
+def dropoff_distance_text(group):
+    existing = group.get("existing_median_tiles")
+    new = f"拟建点到所选资源的直线距离中位数 {group['median_tiles']} 格"
+    if existing is None:
+        distance = "现有交付点未确认，" + new
+    else:
+        references = "、".join(f"{row['kind']} {row['id']}" for row in group.get("existing_dropoffs", ()))
+        distance = f"现有交付点 {references} 对同片资源为 {existing} 格，{new}"
+        reduction = existing - group["median_tiles"]
+        distance += f"，每趟单程估计少 {reduction:.1f} 格" if reduction > 0 else "，这片资源未获距离改善"
+    return f"若继续用这片资源，再比较交付距离。{distance}。"
+
+
+def site_options_text(options):
+    lines = []
+    for option in options:
+        count = option.get("known_resources", option.get("bushes_seen"))
+        seen = option.get("sighting_game_s") or [option.get("last_seen_game_s")]
+        remaining = option.get("last_seen_remaining")
+        prior = f"曾见 {count} 个" if count is not None else "已记录位置"
+        if remaining is not None:
+            prior += f"、当时余量 {remaining:g}"
+        if seen[-1] is not None:
+            prior += f"（游戏 {seen[-1]} 秒）"
+        current = option.get("build_anchor")
+        control = (f"当轮可用 resource_id {current}" if current else
+                   f'可先用 {{"action":"camera","site":"{option["site"]}"}} 回查，随后取当前资源编号')
+        lines.append(f"{option['site']}（{option['stock']}）{prior}，{control}")
+    return "\n".join(lines)
+
+
+def site_review_feedback(review):
+    if not review:
+        return ""
+    building = review["building"]
+    lines = [f"待复核的落点是 {building} {review['point']}。尚未发送建造指令。"]
+    group = review.get("site_resource")
+    if building in RESOURCES:
+        lines.append("先决定未来要持续采哪片资源、计划多少人去，再比较该处的交付距离。"
+                     "若只是补前置，可比较其他可用建筑及其后续用途。")
+    if group:
+        lines.append(resource_area_text(group))
+    elif building in RESOURCES:
+        lines.append("这个落点的拟服务资源仍待确认。若用于其他用途，请说明。")
+    if options := review.get("resource_options"):
+        lines.append("还可比较其他已知资源区。请按当前观察核对可用编号。\n" + site_options_text(options))
+        if group and any((option.get("known_resources") or option.get("bushes_seen") or 0) > group["count"]
+                         for option in options):
+            lines.append("另有曾见资源更多的区域。若目标是持续采集，先回查是否适合接班，再为选定区域定点。")
+    elif sites := review.get("other_forest_sites"):
+        lines.append("旧记录可回查的林区有 " + "、".join(sites) + "。")
+    if review.get("observed_game_s") is not None:
+        lines.append(f"以下证据来自游戏 {review['observed_game_s']} 秒，请结合当前画面。")
+    if review.get("wood_cost") is not None:
+        lines.append(f"本局造价 {review['wood_cost']:g} 木材。")
+    lines.append("需留意的情况包括" + "、".join(CHECKS.get(check, check) for check in review["checks"]) + "。")
+    if group:
+        lines.append(dropoff_distance_text(group))
+    if dropoff := review.get("site_dropoff"):
+        lines.append(f"最近的已完工交粮点是 {dropoff['kind']} {dropoff['id']}，与农田占地边缘相隔 {dropoff['gap_tiles']} 格。")
+    if space := review.get("site_space"):
+        lines.append(f"估计地面占地 {space['bounds']}。")
+        if space["neighbors"]:
+            neighbors = (f"{row['kind']} {row['id']} 边缘相隔 {row['gap_tiles']} 格" for row in space["neighbors"][:3])
+            lines.append("邻近建筑包括" + "、".join(neighbors) + "。")
+        if space.get("resources"):
+            obstacles = (f"{row['kind']} {row['id']}" for row in space["resources"][:3])
+            lines.append("占地内观察到" + "、".join(obstacles) + "。")
+    if activity := review.get("site_activity"):
+        if activity["town_center_tiles"] is not None:
+            lines.append(f"离最近城镇中心约 {activity['town_center_tiles']} 格，附近有 {activity['nearby_working_villagers']} 名工作村民。")
+    if layout := review.get("site_layout"):
+        lines.append(f"占地涉及 {layout['food_work_tiles']} 格采食活动区域、{layout['farm_space_tiles']} 格潜在田位。")
+    if alternative := review.get("alternative"):
+        lines.append(f"可比较同一活动区域内的空地 {alternative['point']}。")
+    if building in RESOURCES:
+        lines.append("先说明这座建筑服务哪片接下来会持续采的资源。若只作短期周转或补前置，说明这一用途及采完后打算去哪。")
+    lines.append('可以换落点、回查其他资源区或暂缓。若保留相同提案，附 "accept_site_tradeoff":true，并在 reason 说明这笔建造的用途。')
+    return "\n" + "\n".join(lines)

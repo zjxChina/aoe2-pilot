@@ -2,6 +2,29 @@
 
 from bisect import bisect_left
 
+from ..bridge.xs_bridge import LABELS
+
+
+def town_center_targets(entities):
+    return [dict(id=ident, tag=f"{LABELS['town_center']}{ident}") for ident, entity in entities.items()
+            if entity["kind"] == "town_center"]
+
+
+def training_conditions(snapshot):
+    room = max(0, snapshot.cap - snapshot.population)
+    blockers = []
+    if room == 0:
+        blockers.append("population_full")
+    if snapshot.food < snapshot.training_food:
+        blockers.append("insufficient_food")
+    return dict(food=snapshot.food, villager_food_cost=snapshot.training_food, population=snapshot.population,
+                capacity=snapshot.cap, population_room=room, preflight_blockers=blockers)
+
+
+def training_observation(snapshot):
+    return dict(training_conditions(snapshot), centers=town_center_targets(snapshot.entities),
+                player_villagers_created=snapshot.created)
+
 
 def pending_villager_births(snapshot, samples, training):
     """Count accepted orders not yet accounted for by player-wide births."""
@@ -26,11 +49,16 @@ def pending_villager_births(snapshot, samples, training):
 
 
 def town_center_production(snapshot, samples, commands):
-    centers = []
-    for ident in snapshot.records("town_center"):
+    production = training_observation(snapshot)
+    for center in production["centers"]:
         training = [order for order in commands if order["action"] == "train" and order.get("code") == 2
-                    and order["target"] == ident and order["game_s"] <= snapshot.game_s]
-        centers.append(dict(id=ident, accepted_pending_birth_at_least=pending_villager_births(snapshot, samples, training),
-                            last_training_game_s=training[-1]["game_s"] if training else None))
-    return dict(population_room=max(0, snapshot.cap - snapshot.population),
-                villager_food_cost=snapshot.training_food, centers=centers)
+                    and order["target"] == center["id"] and order["game_s"] <= snapshot.game_s]
+        latest = training[-1] if training else {}
+        created_at_receipt = latest.get("player_villagers_created_at_receipt")
+        births_since_receipt = None
+        if created_at_receipt is not None and 0 <= created_at_receipt <= snapshot.created:
+            births_since_receipt = snapshot.created - created_at_receipt
+        center.update(accepted_pending_birth_at_least=pending_villager_births(snapshot, samples, training),
+                      last_training_game_s=latest.get("game_s"),
+                      player_births_since_last_training_receipt=births_since_receipt)
+    return production

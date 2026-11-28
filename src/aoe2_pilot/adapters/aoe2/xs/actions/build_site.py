@@ -9,6 +9,7 @@ from .building_space import FOOD_BUILDINGS, FOOTPRINT_WIDTHS, OBSTACLE_QUANTITY,
 from .building_space import existing_delivery, footprint_bounds, footprint_relation
 from ..bridge.xs_bridge import RESOURCES
 from .action_protocol import entity_reference, parse_decision
+from .action_feedback import ActionCheckError
 from ..observation.game_observation import RESOURCE_QUANTITY, map_point_visible
 from ..observation.work_area import WORK_AREAS, WORK_AREA_TILES
 
@@ -102,8 +103,24 @@ def resource_area(building, site, anchor_id, targets, snapshot, size, work_areas
                and dist(center, row["position"][:2]) <= WORK_AREA_TILES
                and map_point_visible(row["position"][:2], snapshot, size)]
     if not sources or (anchor_id is not None and all(row["id"] != anchor_id for row in sources)):
-        raise ValueError("指定区域没有当前画面可确认的资源，请移镜头回看该处")
+        raise ActionCheckError("site_resources_unconfirmed", "指定区域没有当前画面可确认的资源，请移镜头回看该处",
+                               stage="site_resolution")
     return center, sources
+
+
+def farm_view_error(snapshot, point, *, dropoff=None, stage=None):
+    """Return a camera action that can bring the farm's intended area into view."""
+    target = dropoff
+    if target is None or (target["kind"] != "town_center" and any(abs(value - center) > VIEW_REACH_TILES
+                            for value, center in zip(point, snapshot.camera))):
+        target = min(snapshot.records("town_center").values(), default=None,
+                     key=lambda row: dist(point, row["position"][:2]))
+    details = dict(site_point=list(point))
+    message = "拟建农田区域不在当前可确认地面内。需要新视野才能重新选址。"
+    if target is not None:
+        details["camera_action"] = dict(action="camera", target=target["id"])
+        message += f"可用 camera 的 target={target['id']} 回看附近，按新画面选择田位。"
+    return ActionCheckError("farm_site_outside_view", message, stage=stage, details=details)
 
 
 def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=()):
@@ -207,8 +224,12 @@ def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(
         priority = (prefer_near and farther, tuple(map(floor, point)) in recent_failures, touches_food)
         candidates.append((priority, score, point))
     if not candidates:
-        raise ValueError(f"已在所选位置周围搜索 {radius} 格，{rejected['footprint_not_clear_in_view']} 个占地"
-                         "不在当前画面内或与已知物体重叠。可扩大搜索范围、移动视野或另选区域。")
+        if chosen_dropoff and not map_point_visible(center, snapshot, size):
+            raise farm_view_error(snapshot, center, dropoff=chosen_dropoff, stage="site_resolution")
+        raise ActionCheckError("no_clear_site",
+                               f"已在所选位置周围搜索 {radius} 格，{rejected['footprint_not_clear_in_view']} 个占地"
+                               "不在当前画面内或与已知物体重叠。可扩大搜索范围、移动视野或另选区域。",
+                               stage="site_resolution")
 
     _, score, point = min(candidates)
     if sources and anchor_id is None:

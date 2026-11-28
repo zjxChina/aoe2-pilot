@@ -2,6 +2,8 @@
 
 from ..bridge.xs_bridge import BUILDINGS, FEUDAL_BUILDINGS, LABELS, MAP_RESOURCES, MAX_GATHER_ACTORS
 from ..bridge.xs_bridge import RESOURCES, STOCK_BY_SOURCE, available_worker, idle
+from ..observation.production import town_center_targets
+from .action_feedback import ActionCheckError
 
 
 def entity_reference(value, targets):
@@ -43,7 +45,7 @@ def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_s
         if any(answer.get(key) is not None for key in ("point", "target", "site")):
             raise ValueError("换视野请只指定 direction、point、target 或 site 其中一种")
         if not isinstance(direction, str) or direction not in (camera_steps or {}):
-            raise ValueError("请使用本轮 camera_steps 中列出的方向")
+            raise ActionCheckError("invalid_direction", "请使用本轮 camera_steps 中列出的方向")
         return dict(action=action, target=-1, point=list(camera_steps[direction]), direction=direction, actors=[])
     if feudal and map_actions and action == "auto_scout":
         target = answer.get("target")
@@ -59,12 +61,12 @@ def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_s
             ident = entity_reference(reference, targets)
             if ident in targets:
                 return dict(action=action, point=list(targets[ident]["position"][:2]), target=ident, actors=[])
-            raise ValueError("请使用本轮给出的侦察点或工作区域编号")
+            raise ActionCheckError("invalid_target", "请使用本轮给出的侦察点或工作区域编号")
         if site.get("camera_reachable") is False:
             direction = site.get("toward")
             step = (camera_steps or {}).get(direction)
             if step is None:
-                raise ValueError("该地点离当前镜头太远，本轮没有可用的接近方向")
+                raise ActionCheckError("site_out_of_reach", "该地点离当前镜头太远，本轮没有可用的接近方向")
             return dict(action=action, target=-1, point=list(step), direction=direction,
                         site_destination=dict(site=reference, tile=list(site["tile"])), actors=[])
         return dict(action=action, target=-1, point=list(site["tile"]), site=site["site"], actors=[])
@@ -117,9 +119,11 @@ def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_s
                     reassign=answer.get("reassign", not idle(actor)) is True)
     target = answer.get("target")
     if action == "train" or (feudal and action == "research_feudal"):
+        if target is None:
+            raise ActionCheckError("missing_target", "请从 town_center_production.centers 选择本轮己方城镇中心。")
         target = entity_reference(target, targets)
-        if targets.get(target, {}).get("kind") != "town_center":
-            raise ValueError("请指定本轮己方城镇中心的数字 ID 或 T 标号")
+        if not any(center["id"] == target for center in town_center_targets(targets)):
+            raise ActionCheckError("invalid_target", "目标编号无效，请使用本轮己方城镇中心的数字 ID 或 T 标号。")
         return dict(action=action, target=target, actors=[])
     if feudal and action in ("gather", "assign_farm"):
         target = entity_reference(target, targets)
@@ -141,7 +145,7 @@ def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_s
     if type(target) is not int or target not in targets:
         if feudal and action == "gather":
             reference = repr(answer.get("target"))[:30]
-            raise ValueError(f"采集目标 {reference} 未匹配本帧资源编号。"
+            raise ActionCheckError("invalid_target", f"采集目标 {reference} 未匹配本帧资源编号。"
                              "请从所需资源的 current_targets 原样选一个标签；为空时可换视野重新找。"
                              "旧侦察记录只用于回查。")
         raise ValueError("Target must be a currently listed integer ID")
@@ -150,7 +154,7 @@ def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_s
     gatherable = set(MAP_RESOURCES) if map_actions else {"wood", "berries", "livestock"}
     if action == "gather" and kind in gatherable and isinstance(actors, list):
         if feudal and "resource" in answer and answer["resource"] not in (kind, STOCK_BY_SOURCE[kind]):
-            raise ValueError(f"目标 {LABELS[kind]}{target} 属于 {STOCK_BY_SOURCE[kind]}，与所声明的采集资源不符。"
+            raise ActionCheckError("resource_type_mismatch", f"目标 {LABELS[kind]}{target} 属于 {STOCK_BY_SOURCE[kind]}，与所声明的采集资源不符。"
                              f"该目标对应类型 {kind}，也可省略 resource，由目标确定。")
         if not actors or any(type(actor) is not int for actor in actors):
             raise ValueError("Provide one to six numeric worker IDs")

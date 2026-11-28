@@ -3,6 +3,8 @@
 import json
 from math import dist
 
+from ..observation.production import training_observation
+
 
 GOAL = """你是游戏 Agent，操作《帝国时代 II：决定版》蓝方离线开局。看真实截图，结合可见对象的 XS 编号。你自己决定采什么、派谁、用哪片树林和何时下令。
 本局目标：两名初始闲置村民一起接受同一条采木命令并真正采到木；然后正常训练一名村民，认出新 ID，把他也派去采木。第一次对两人下令前，至少另有一名村民已经在采集，之后两次木材派工都保留这名村民的原工作。若全员空闲，先自行安排别的工人并观察，等至少一人携有采到的资源再发两人命令。直到新村民采到木并实际交木，已有工作继续。
@@ -14,18 +16,22 @@ def safe_summary(snapshot, commands, evidence, initial, prior_error):
     working = [unit["id"] for unit in snapshot.records("worker").values()
                if unit["action"] >= 0 and max(unit["wood"], unit["food"]) > 0]
     queued = next((cmd for cmd in reversed(commands) if cmd["action"] == "train"), None)
+    production = training_observation(snapshot)
     return dict(game_s=snapshot.game_s, food=snapshot.food, wood=snapshot.wood,
                 population=snapshot.population, cap=snapshot.cap, initial_workers=sorted(initial),
                 workers_confirmed_carrying_resources=working,
                 costs=snapshot.cost_context(),
-                training_available=snapshot.food >= snapshot.training_food and snapshot.cap > snapshot.population,
+                training_available=bool(production["centers"]) and not production["preflight_blockers"],
+                town_center_production=production,
                 latest_commands=commands[-3:], latest_error=prior_error,
                 first_wood=evidence.get("first_wood"), queued_training=queued, training=evidence.get("trained"),
                 new_wood=evidence.get("new_wood"), recent_deposits=evidence.get("deposits", [])[-3:])
 
 
-def smoke_prompt(observed, commands, evidence, initial, previous_error, descriptions):
+def smoke_prompt(observed, commands, evidence, initial, previous_error, descriptions, *, action_feedback=()):
     context = safe_summary(observed, commands, evidence, initial, previous_error)
+    if action_feedback:
+        context["recent_action_feedback"] = action_feedback
     prompt = GOAL + "\n当前局面：" + json.dumps(context, ensure_ascii=False)
     prompt += "\n可用编号：" + json.dumps(descriptions, ensure_ascii=False)
     if not context["training_available"]:

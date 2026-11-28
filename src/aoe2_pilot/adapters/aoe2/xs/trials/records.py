@@ -1,5 +1,6 @@
 """Read, validate and replay journals from an AoE2 XS session."""
 
+from collections import deque
 import json
 
 from .build_evidence import evaluate_build
@@ -8,6 +9,7 @@ from ..bridge.xs_bridge import ACCEPTED_CODES, INBOX, MAGIC, PACKET, Snapshot
 from .smoke_trial import evaluate
 from ..observation.work_area import WORK_AREAS
 from ..observation.economy_knowledge import knowledge_choice
+from ..observation.game_observation import VIEW_HISTORY_LIMIT, remember_decision_reason
 
 
 def append(path, fields):
@@ -23,7 +25,8 @@ def trial_records(output):
         record["scout_berries"] = {int(ident): resource for ident, resource in record.get("scout_berries", {}).items()}
         samples.append(Snapshot(**record))
     events = [json.loads(line) for line in (output / "actions.jsonl").read_text(encoding="utf-8").splitlines()]
-    commands = [event["command"] for event in events if event.get("receipt", {}).get("code") in ACCEPTED_CODES]
+    commands = [dict(event["command"], turn=event["turn"]) for event in events
+                if event.get("receipt", {}).get("code") in ACCEPTED_CODES]
     return samples, events, commands
 
 
@@ -50,6 +53,9 @@ def resume_history(args):
     search_intent = next((event["intent"] for event in reversed(events)
                           if event.get("event") == "resource_search_intent"), None)
     food_plan = next((event["plan"] for event in reversed(events) if event.get("event") == "food_plan"), None)
+    pending_item = next((event["item"] for event in reversed(events) if event.get("event") == "pending_item"), None)
+    knowledge_plan = next((event["plan"] for event in reversed(events)
+                           if event.get("event") in ("knowledge_lookup", "knowledge_plan_closed")), None)
     previous_work_areas = {resource: next((event[f"{resource}_area"] for event in reversed(events)
                                           if event.get(f"{resource}_area")), None)
                            for resource in WORK_AREAS}
@@ -59,8 +65,15 @@ def resume_history(args):
         changed = any(event.get("event") == "food_plan" and event.get("turn") == last_answer["turn"]
                       and event["plan"] is not None for event in events)
         last_model_choice = knowledge_choice(last_answer["answer"], last_answer.get("decision"), food_plan_changed=changed)
+    action_feedback = [{key: value for key, value in event.items() if key != "event"}
+                       for event in events if event.get("event") == "action_feedback"][-3:]
+    decision_reasons = deque(maxlen=VIEW_HISTORY_LIMIT)
+    for event in events:
+        if isinstance(event.get("answer"), dict):
+            remember_decision_reason(decision_reasons, event["answer"], event["turn"], event["game_s"])
     return (token, confirmed, history, next_turn, commands, last_model_choice,
-            auto_scout_result, resource_views, search_intent, food_plan, previous_work_areas)
+            auto_scout_result, resource_views, search_intent, food_plan, previous_work_areas, knowledge_plan,
+            action_feedback, decision_reasons, pending_item)
 
 
 def audit(output, build_dropoffs=False, feudal=False):

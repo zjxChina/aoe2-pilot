@@ -1,0 +1,42 @@
+"""Record an action decision and the evidence for its delivery and result."""
+
+from ..trials.records import append
+
+
+TRACKED_ACTIONS = ("train", "gather", "assign_farm", "build", "research_feudal", "camera")
+ACTION_PARAMETERS = ("actors", "resource", "resource_id", "building", "point", "site", "direction", "reassign")
+
+
+class ActionCheckError(ValueError):
+    def __init__(self, reason_code, message, *, stage=None, details=None):
+        super().__init__(message)
+        self.reason_code = reason_code
+        self.stage = stage
+        self.details = details
+
+
+def record_action_feedback(recent, log, turn, frame_id, observed, request, facts_from_snapshot, *, current, stage,
+                           reason_code, message, decision=None, delivery="not_sent", receipt_status="not_applicable",
+                           receipt_code=None, receipt_game_s=None, sequence=None, effect=None, details=None):
+    resolved = decision or {}
+    result = dict(turn=turn, frame=frame_id, observation_game_s=observed.game_s, view_request=observed.view_request,
+                  game_s=current.game_s, action=resolved.get("action", request["action"]), requested_target=request.get("target"),
+                  target=resolved.get("target"), stage=stage, reason_code=reason_code, message=message,
+                  delivery=delivery, receipt_status=receipt_status, facts=facts_from_snapshot(current))
+    if result["action"] != request["action"]:
+        result["requested_action"] = request["action"]
+    for name, source in (("requested_parameters", request), ("applied_parameters", resolved)):
+        parameters = {key: source[key] for key in ACTION_PARAMETERS if key in source}
+        if parameters:
+            result[name] = parameters
+    if "dispatch" in resolved:
+        result["dispatch"] = resolved["dispatch"]
+    if sequence is not None:
+        result.update(sequence=sequence, receipt_code=receipt_code, receipt_game_s=receipt_game_s)
+    if effect is not None:
+        result["effect"] = effect
+    if details is not None:
+        result["details"] = details
+    append(log, dict(event="action_feedback", **result))
+    recent.append(result)
+    return result

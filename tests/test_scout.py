@@ -12,12 +12,25 @@ from aoe2_pilot.adapters.aoe2.xs.bridge.xs_bridge import END, MAGIC, PACKET, ROW
 from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
 from aoe2_pilot.adapters.aoe2.xs.observation.game_observation import build_observation, camera_result, camera_steps
 from aoe2_pilot.adapters.aoe2.xs.observation.game_observation import resource_search_context, scout_feedback, view_point
+from aoe2_pilot.adapters.aoe2.xs.observation.game_observation import remember_decision_reason
+from aoe2_pilot.adapters.aoe2.xs.observation.action_evidence import recent_action_summary
 from aoe2_pilot.adapters.aoe2.xs.observation.game_observation import retain_view_reason, update_resource_search_intent
+from aoe2_pilot.adapters.aoe2.xs.observation.resource_report import resource_report
 from xs_fixtures import entity, sample
 from aoe2_pilot.adapters.aoe2.xs.actions.auto_scout import enable_auto_scout
 
 
 class ScoutTests(unittest.TestCase):
+    def test_an_ordinary_action_can_carry_the_models_own_search_plan(self):
+        recent = []
+        reason = "先砍散树，等确认成片林区后再决定是否建伐木场"
+        remember_decision_reason(recent, dict(action="gather", reason=reason), 20, 171)
+        remember_decision_reason(recent, dict(action="train", reason="补一个村民"), 21, 181)
+        prompt = feudal_prompt(sample(198), [], {}, [], None, action_summary=recent_action_summary([], [], recent))
+        self.assertIn(reason, prompt)
+        self.assertLess(prompt.index(reason), prompt.index("当前对象"))
+        self.assertEqual(prompt.count(reason), 1)
+
     def test_view_reason_survives_without_an_inferred_search_type(self):
         first = replace(sample(1013), camera=(109.153, 164.501, -1), view_scope="full")
         options = camera_steps(first, (1304, 728))
@@ -245,8 +258,22 @@ class ScoutTests(unittest.TestCase):
         order = dict(action="camera", site="S1", point=[89.5, 164.5], game_s=25)
         missing = food_context(looked, [before], [order], set())
         self.assertEqual(missing["scout_berry_review"]["state"], "no_current_target")
+        self.assertEqual(missing["scout_berry_review"]["site"], "S1")
         self.assertEqual(missing["scout_berry_review"]["target_ids"], [])
-        self.assertIn("没有可派工的浆果 ID", feudal_prompt(looked, [order], {}, [], None, food_transition=missing))
+        prompt = feudal_prompt(looked, [order], {}, [], None, food_transition=missing)
+        self.assertIn("没有可派工的浆果 ID", prompt)
+        self.assertIn("再次选择同一位置不会扩大视野", prompt)
+        offsite = replace(looked, game_s=28, camera=(95, 176, 0))
+        observations = [before, looked]
+        for view in (looked, offsite):
+            evidence = food_context(view, observations, [order], set())
+            reported = resource_report(view, observations, {}, (), evidence, (), {}, {})
+            self.assertNotIn("camera_action", reported["food"]["sites"][0])
+            self.assertEqual(reported["food"]["sites"][0]["state"], "reviewed_no_current_target")
+        sighted_again = replace(offsite, scout_berries={77: sight})
+        evidence = food_context(sighted_again, observations, [order], set())
+        reported = resource_report(sighted_again, observations, {}, (), evidence, (), {}, {})
+        self.assertEqual(reported["food"]["sites"][0]["camera_action"], dict(action="camera", site="S1"))
         with self.assertRaisesRegex(ValueError, "旧侦察记录"):
             parse_decision({"action": "gather", "target": 77, "actors": [21]}, looked.entities,
                            map_actions=True, feudal=True)

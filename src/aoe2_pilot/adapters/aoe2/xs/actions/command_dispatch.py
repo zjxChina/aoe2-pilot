@@ -5,10 +5,21 @@ import time
 from ..observation.farm_work import validate_farm_gather
 from ..trials.feudal_goal import REJECTIONS as RESEARCH_REJECTIONS
 from ..observation.game_observation import RESOURCE_QUANTITY, mark_site
+from ..observation.production import town_center_targets, training_conditions
+from .action_feedback import ActionCheckError
 from .map_action_checks import REJECTIONS
 from ..trials.records import append
 from ..bridge.transport import publish
 from ..bridge.xs_bridge import ACCEPTED_CODES, INBOX, MAP_RESOURCES, available_worker, encode
+
+
+ACCEPTED_FEEDBACK = {
+    "train": ("training_accepted", "awaiting_birth_observation", "游戏接受训练请求，等待后续出生证据。"),
+    "gather": ("gather_accepted", "awaiting_gather_observation", "XS 接受派工，等待核对村民当前目标。"),
+    "build": ("build_accepted", "awaiting_foundation_observation", "游戏接受建造请求，等待地基证据。"),
+    "research_feudal": ("research_accepted", "awaiting_research_observation", "游戏接受研发请求，等待队列和研发进度。"),
+    "camera": ("camera_accepted", "awaiting_camera_observation", "游戏接受换镜头请求，等待新视野核对。"),
+}
 
 
 def partial_gather_dispatch(decision, *, sent=False, receipt_code=None):
@@ -42,22 +53,32 @@ def command_from(decision, observed, current):
     if decision["action"] == "observe":
         return None
     target = current.entities.get(decision["target"])
-    if not target or target["kind"] != observed.entities[decision["target"]]["kind"]:
-        raise ValueError("Target no longer present")
     if decision["action"] == "train":
-        if current.food < current.training_food or current.population >= current.cap:
-            raise ValueError("Training currently lacks food or population room")
+        if (observed.entities.get(decision["target"], {}).get("kind") != "town_center"
+                or not any(center["id"] == decision["target"] for center in town_center_targets(current.entities))):
+            raise ActionCheckError("target_unavailable", "选中的城镇中心在最新采样中已不可用。")
+        facts = training_conditions(current)
+        blockers = facts["preflight_blockers"]
+        if blockers:
+            reasons = []
+            if "population_full" in blockers:
+                reasons.append(f"人口已满 {facts['population']}/{facts['capacity']}")
+            if "insufficient_food" in blockers:
+                reasons.append(f"食物 {facts['food']}，训练需要 {facts['villager_food_cost']:g}")
+            raise ActionCheckError(blockers[0], "。".join(reasons) + "。")
         return 2
+    if not target or target["kind"] != observed.entities[decision["target"]]["kind"]:
+        raise ActionCheckError("target_unavailable", "Target no longer present")
     if decision["action"] == "research_feudal":
         from ..trials.feudal_goal import validate_research
         return validate_research(current)
     if target["kind"] == "wood" and target["wood"] <= 0:
-        raise ValueError("Tree no longer has wood")
+        raise ActionCheckError("resource_depleted", "Tree no longer has wood")
     if target["kind"] == "hunt" and target["food"] <= 0:
-        raise ValueError("猎物已无可采食物")
+        raise ActionCheckError("resource_depleted", "猎物已无可采食物")
     quantity = RESOURCE_QUANTITY.get(target["kind"])
     if quantity is not None and target[quantity] <= 0:
-        raise ValueError("当前目标已无可采资源")
+        raise ActionCheckError("resource_depleted", "当前目标已无可采资源")
     if target["kind"] == "farm":
         validate_farm_gather(target["id"], decision["actors"], current, observed)
     reassign = decision.get("reassign", False)
@@ -65,7 +86,7 @@ def command_from(decision, observed, current):
         old = observed.entities.get(actor)
         latest = current.entities.get(actor)
         if not old or not latest or not all(available_worker(row, reassign) for row in (old, latest)):
-            raise ValueError(f"Worker {actor} is not confirmed idle")
+            raise ActionCheckError("worker_unavailable", f"Worker {actor} is not confirmed idle")
     return 5 if reassign else 1
 
 
@@ -79,38 +100,73 @@ def resource_to_recheck(decision, observed):
 
 
 def dispatch_command(profile, output, collector, sequence, verb, decision, view, *,
-                     turn, log, commands, action_failures, feudal_trial):
+                     turn, log, commands, action_failures, feudal_trial, feedback=None):
     observed, image, annotated = view.snapshot, view.image, view.annotated
     submitted = time.monotonic()
-    publish(profile / INBOX, encode(collector.token, sequence, verb, decision["target"], decision["actors"],
-                                    decision.get("point")))
+    try:
+        packet = encode(collector.token, sequence, verb, decision["target"], decision["actors"], decision.get("point"))
+    except ValueError as error:
+        if feedback is not None:
+            feedback(current=observed, stage="dispatch", decision=decision, sequence=sequence,
+                     reason_code="invalid_packet", message=str(error))
+        raise
+    try:
+        publish(profile / INBOX, packet)
+    except OSError:
+        if feedback is not None:
+            feedback(current=observed, stage="dispatch", decision=decision, sequence=sequence,
+                     reason_code="mailbox_write_failed", message="写入 XS 命令文件失败，请先核对游戏状态。",
+                     delivery="unknown", receipt_status="unknown")
+        raise
     if "dispatch" in decision:
         decision["dispatch"] = partial_gather_dispatch(decision, sent=True)
     append(log, dict(turn=turn, sequence=sequence, submitted=True, command=decision))
-    if decision["action"] == "build":
-        mark_site(annotated, observed, decision["point"], decision["building"])
-        image.save(output / f"build-{sequence:02d}-scene.jpg", quality=85)
-    annotated.save(output / f"command-{sequence:02d}.jpg", quality=85)
-    receipt_frame = collector.wait(lambda sample: sample.receipt and sample.receipt["sequence"] == sequence,
-                                   timeout=5)
+    action = decision["action"]
+    try:
+        if action == "build":
+            mark_site(annotated, observed, decision["point"], decision["building"])
+            image.save(output / f"build-{sequence:02d}-scene.jpg", quality=85)
+        annotated.save(output / f"command-{sequence:02d}.jpg", quality=85)
+    except OSError as error:
+        append(log, dict(turn=turn, sequence=sequence, screenshot_error=str(error)))
+    try:
+        receipt_frame = collector.wait(lambda sample: sample.receipt and sample.receipt["sequence"] == sequence,
+                                       timeout=5)
+    except TimeoutError:
+        if feedback is not None:
+            feedback(current=collector.samples()[-1], stage="receipt", decision=decision, sequence=sequence,
+                     reason_code="receipt_timeout", message="指令已发送，等待回执超时。请先核对后续观察。",
+                     delivery="sent", receipt_status="unknown")
+        raise
     receipt = receipt_frame.receipt
     if "dispatch" in decision:
         decision["dispatch"] = partial_gather_dispatch(decision, sent=True, receipt_code=receipt["code"])
-    command = dict(decision, sequence=sequence, game_s=receipt["game_s"], code=receipt["code"],
+    command = dict(decision, turn=turn, sequence=sequence, game_s=receipt["game_s"], code=receipt["code"],
                    receipt_elapsed_s=round(time.monotonic() - submitted, 3))
+    accepted = receipt["code"] in ACCEPTED_CODES
+    if accepted and decision["action"] == "train":
+        command["player_villagers_created_at_receipt"] = receipt_frame.created
     append(log, dict(turn=turn, receipt=receipt, command=command))
-    if receipt["code"] in ACCEPTED_CODES:
+    rejected_reason = RESEARCH_REJECTIONS.get(receipt["code"], REJECTIONS.get(receipt["code"], "XS 未接受请求。"))
+    if not accepted and action == "train":
+        rejected_reason = "XS 回执未接受训练，具体原因未区分。"
+    if receipt["code"] == 3 and action == "gather":
+        rejected_reason = "XS 未接受这批派工。资源目标或至少一名村民未通过检查，具体原因未知。"
+    if feedback is not None:
+        reason_code, effect, message = (ACCEPTED_FEEDBACK[action] if accepted else
+                                        ("training_rejected" if action == "train" else "xs_rejected", None, rejected_reason))
+        feedback(current=receipt_frame, stage="receipt", decision=decision, sequence=sequence,
+                 receipt_code=receipt["code"], receipt_game_s=receipt["game_s"], delivery="sent",
+                 receipt_status="accepted" if accepted else "rejected", reason_code=reason_code, message=message, effect=effect)
+    if accepted:
         commands.append(command)
         previous_error = None
     else:
-        previous_error = dict(sequence=sequence, action=decision, code=receipt["code"],
-                              reason=RESEARCH_REJECTIONS.get(receipt["code"],
-                                      REJECTIONS.get(receipt["code"], "游戏未接受指令，重新观察")))
-        if feudal_trial:
-            reason = previous_error["reason"]
-            if receipt["code"] == 3 and decision["action"] == "gather":
-                reason = "游戏未接受这批派工，未下达采集。资源目标或至少一名村民未通过检查，具体原因未知。"
+        previous_error = dict(sequence=sequence, action=decision, code=receipt["code"], reason=rejected_reason)
+        if feedback is not None:
+            previous_error = None
+        elif feudal_trial:
             record_action_failure(action_failures, log, turn, receipt["game_s"], decision,
-                                  "game_rejected", reason, code=receipt["code"])
+                                  "game_rejected", rejected_reason, code=receipt["code"])
             previous_error = None
     return previous_error

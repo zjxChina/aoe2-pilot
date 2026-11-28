@@ -2,6 +2,7 @@ from dataclasses import replace
 import unittest
 
 from aoe2_pilot.adapters.aoe2.xs.observation.economy_knowledge import knowledge_choice, load_economy_knowledge, select_economy_cards
+from aoe2_pilot.adapters.aoe2.xs.observation.resource_report import dropoff_comparisons, dropoff_focus
 from aoe2_pilot.adapters.aoe2.xs.observation.farm_work import farm_assignments
 from aoe2_pilot.adapters.aoe2.xs.trials.feudal_goal import feudal_prompt
 from aoe2_pilot.adapters.aoe2.xs.observation.food_transition import food_context, food_status, update_food_plan
@@ -130,6 +131,8 @@ class FoodTransitionTests(unittest.TestCase):
              ("economy-allocation", "villager-production")),
             ({"action": "build", "building": "lumber_camp"}, None,
              ("economy-allocation", "wood-income", "resource-dropoff", "building-layout")),
+            ({"action": "build", "building": "mining_camp", "resource": "gold"}, None,
+             ("economy-allocation", "gold-income", "resource-dropoff", "building-layout")),
             ({"action": "build", "building": "farm"}, None,
              ("economy-allocation", "food-income", "building-layout")),
             ({"action": "gather", "resource": "stone"}, None, ("economy-allocation", "stone-income")),
@@ -154,8 +157,41 @@ class FoodTransitionTests(unittest.TestCase):
                     self.assertEqual(body in prompt, card in cards)
 
     def test_wood_site_comparison_gets_references_before_the_first_build_decision(self):
-        self.assertEqual(select_economy_cards({"action": "observe"}, comparing_wood_sites=True),
+        camera = {"action": "camera", "site": "forest-1"}
+        forest = dict(site="forest-1", tile=[31, 40], camera_action=camera, known_resources=22,
+                      last_seen_remaining=1900, sighting_game_s=[55, 75])
+        same_area = dict(forest, site="forest-2", tile=[18, 20], camera_action=dict(camera, site="forest-2"))
+        report = {"wood": {"sites": [same_area, forest]}}
+        area = dict(site="W1", tile=[18, 19], worker_ids=[1], current_resource_ids=[11, 12],
+                    current_resource_remaining={"wood": 170}, nearest_dropoff={"straight_tiles": 4.7})
+        focus = dropoff_focus(report, {"wood": area})
+        self.assertEqual(select_economy_cards({"action": "observe"}, dropoff_resources=focus),
                          ("economy-allocation", "wood-income", "resource-dropoff"))
+        comparisons = dropoff_comparisons(report, {"wood": area}, focus)
+        self.assertEqual(comparisons["wood"], dict(
+            current_work=dict(site="W1", workers=1, confirmed_sources=2, confirmed_remaining={"wood": 170}),
+            can_recheck=[dict(site="forest-1", last_seen_sources=22, last_seen_remaining=1900,
+                              last_seen_game_s=75, camera_action=camera)]))
+        prompt = feudal_prompt(full(9), [], {}, [], None, dropoff_comparisons=comparisons)
+        self.assertIn('"site": "forest-1"', prompt)
+        self.assertLess(prompt.index("可回查的资源区"), prompt.index("当前对象"))
+
+    def test_standard_prerequisites_are_supplied_by_a_knowledge_card(self):
+        self.assertNotIn("feudal-prerequisites", select_economy_cards())
+        self.assertIn("feudal-prerequisites", select_economy_cards(research_not_ready=True))
+        card = load_economy_knowledge()["feudal-prerequisites"]
+        self.assertIn("两种不同类型", card)
+        self.assertIn("磨坊、伐木场、采矿场和兵营", card)
+
+    def test_remote_active_mines_get_their_own_income_cards_before_any_build(self):
+        report = {stock: {"sites": []} for stock in ("gold", "stone", "food")}
+        close = dict(worker_ids=[1], current_resource_ids=[11], nearest_dropoff={"straight_tiles": 2})
+        distant = dict(worker_ids=[2, 3], current_resource_ids=[12, 13],
+                       nearest_dropoff={"straight_tiles": 8}, confirmed_delivery={"straight_tiles": 12})
+        focus = dropoff_focus(report, {"gold": dict(close, other_area=distant), "stone": distant, "food": close})
+        self.assertEqual(focus, {"gold", "stone"})
+        self.assertEqual(select_economy_cards(dropoff_resources=focus),
+                         ("economy-allocation", "gold-income", "stone-income", "resource-dropoff"))
 
     def test_knowledge_choice_uses_parsed_resource_and_keeps_explicit_requests_on_errors(self):
         worker = entity(21)
