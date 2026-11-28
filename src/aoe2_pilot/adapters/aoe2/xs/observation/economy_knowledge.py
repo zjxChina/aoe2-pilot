@@ -12,7 +12,14 @@ def load_economy_knowledge():
     return {name: read_card(f"{name}.md") for name in ECONOMY_CARDS}
 
 
-def select_economy_cards(last_choice=None, *, search_intent=None, food_plan=None):
+def knowledge_choice(answer, decision=None, *, food_plan_changed=False):
+    """Keep parsed action semantics and the model's explicit requests."""
+    choice = {key: decision[key] for key in ("action", "resource", "building") if decision and key in decision}
+    return dict(choice, knowledge_card=answer.get("knowledge_card"), search_for=answer.get("search_for"),
+                food_plan_changed=food_plan_changed)
+
+
+def select_economy_cards(last_choice=None, *, search_intent=None, comparing_wood_sites=False):
     choice = last_choice or {}
     selected = {"economy-allocation"}
     requested = choice.get("knowledge_card")
@@ -29,10 +36,16 @@ def select_economy_cards(last_choice=None, *, search_intent=None, food_plan=None
             selected.add("resource-dropoff")
         if building in ("mill", "farm"):
             selected.add("food-income")
+        if building == "lumber_camp":
+            selected.add("wood-income")
+    if comparing_wood_sites:
+        selected.update(("wood-income", "resource-dropoff"))
 
-    if food_plan:
+    if choice.get("food_plan_changed"):
         selected.add("food-income")
-    search = (search_intent or {}).get("resource")
+    search = choice.get("search_for")
+    if search is None and action in ("camera", "scout"):
+        search = (search_intent or {}).get("resource")
     for kind in (search, choice.get("resource") if action == "gather" else None):
         if isinstance(kind, str):
             stock = STOCK_BY_SOURCE.get(kind, kind)

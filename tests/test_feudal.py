@@ -84,13 +84,34 @@ class FeudalTests(unittest.TestCase):
         prompt = feudal_prompt(ready, [], {}, [], None)
         self.assertIn('"research_available": true', prompt)
         self.assertIn('"standard_building_prerequisite_met": false', prompt)
+        self.assertIn('"standard_building_types_remaining": 2', prompt)
+        self.assertIn('"game_reports_prerequisites_met": true', prompt)
+        self.assertIn('"minimum_additional_wood_if_using_standard_prerequisites": 0', prompt)
         self.assertIn('"feudal_food": 400', prompt)
+
+    def test_plan_costs_and_prerequisite_options_come_from_the_current_match(self):
+        view = replace(sample(30, entity(61, "town_center"), wood=200), age=0, feudal_state=0,
+                       building_wood_costs={"lumber_camp": 50, "mill": 50, "mining_camp": 50})
+        plan = dict(purpose="准备经济", next_step="建磨坊和兵营", review_when="开工",
+                    planned_buildings=["mill", "barracks"])
+        prompt = feudal_prompt(view, [], {}, [], None, food_plan=plan)
+        allocation = json.loads(next(line.split("：", 1)[1] for line in prompt.splitlines()
+                                     if line.startswith("当前调配表：")))
+        self.assertEqual(allocation["planned_building_budget"], dict(wood_stock=200, total_wood=225, additional_wood=25))
+        self.assertEqual(allocation["research_conditions"]["minimum_additional_wood_if_using_standard_prerequisites"], 100)
+        self.assertEqual(allocation["research_conditions"]["alternative_buildings_by_wood_cost"]["barracks"], 175)
 
     def test_upgrade_requires_a_model_selected_tc_ready_state_and_food(self):
         center = entity(99, "town_center")
-        ready = replace(sample(5, center, food=500), age=0, feudal_state=1)
+        ready = replace(sample(5, center, entity(21), food=500), age=0, feudal_state=1)
         answer = {"action": "research_feudal", "target": 99}
         decision = parse_decision(answer, ready.entities, map_actions=True, feudal=True)
+        for target in ("99", "T99"):
+            self.assertEqual(parse_decision(dict(answer, target=target), ready.entities, map_actions=True, feudal=True),
+                             decision)
+        for target in ("T100", "M99", "V21", 21):
+            with self.assertRaisesRegex(ValueError, "本轮己方城镇中心"):
+                parse_decision(dict(answer, target=target), ready.entities, map_actions=True, feudal=True)
         self.assertEqual(command_from(decision, ready, ready), 8)
         with self.assertRaisesRegex(ValueError, "not_ready"):
             command_from(decision, ready, replace(ready, feudal_state=0))
@@ -164,7 +185,7 @@ class FeudalTests(unittest.TestCase):
                 command_from(research, short, short)
             except ValueError as error:
                 record_action_failure(failures, log, 178, short.game_s, research, "not_sent", str(error))
-            gather = {"action": "gather", "target": 8453}
+            gather = {"action": "gather", "target": 8453, "actors": [21], "resource": "berries"}
             record_action_failure(failures, log, 179, 1752, gather, "game_rejected", "派工未通过检查", code=3)
             entries = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
 
@@ -178,6 +199,8 @@ class FeudalTests(unittest.TestCase):
         self.assertEqual([(r["action"], r["status"]) for r in current["recent_action_failures"]],
                          [("research_feudal", "not_sent"), ("gather", "game_rejected")])
         self.assertEqual([e["turn"] for e in entries], [178, 179])
+        self.assertEqual(entries[-1]["actors"], [21])
+        self.assertEqual(entries[-1]["resource"], "berries")
         self.assertTrue(state(replace(later, food=500))["research_available"])
         self.assertFalse(state(replace(later, food=500, feudal_state=4))["research_available"])
 
@@ -225,15 +248,23 @@ class FeudalTests(unittest.TestCase):
         prompt = feudal_prompt(snapshot, [], {}, descriptions, None)
         self.assertIn('"standard_building_prerequisite_met": true', prompt)
 
-    def test_visible_resources_count_before_display_deduplication(self):
+    def test_display_deduplication_preserves_unlabelled_action_targets(self):
         first = entity(54, "wood", wood=100, position=(30.5, 30.5, 0))
         nearby = entity(55, "wood", wood=70, position=(30.5, 31.0, 0))
         far = entity(56, "wood", wood=150, position=(65.5, 65.5, 0))
-        view = replace(sample(20, first, nearby, far), camera=(30, 30, 0))
+        berries = entity(57, "berries", food=125, position=(30.5, 31.0, 0))
+        worker = entity(21, position=(29, 30, 0))
+        view = replace(sample(20, first, nearby, far, berries, worker), camera=(30, 30, 0))
         size = (1621, 909)
-        _, actions, _ = build_observation(view, Image.new("RGB", size), [], map_actions=True)
-        self.assertEqual(len(actions), 1)
+        _, actions, descriptions = build_observation(view, Image.new("RGB", size), [], map_actions=True)
+        self.assertEqual(set(actions), {21, 54, 55, 57})
         self.assertEqual(visible_resource_stats(view, size)["wood"], {"count": 2, "remaining": 170})
+        self.assertTrue(next(row for row in descriptions if row["id"] == 57)["approx_screen"])
+        order = parse_decision(dict(action="gather", target="B57", actors=[21]), actions, map_actions=True, feudal=True)
+        self.assertEqual(command_from(order, view, view), 1)
+        depleted = replace(view, entities={**view.entities, 57: dict(berries, food=0)})
+        with self.assertRaisesRegex(ValueError, "已无可采资源"):
+            command_from(order, view, depleted)
 
 
 if __name__ == "__main__":

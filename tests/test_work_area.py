@@ -4,7 +4,7 @@ import unittest
 from aoe2_pilot.adapters.aoe2.xs.actions.map_action_checks import map_command
 from aoe2_pilot.adapters.aoe2.xs.actions.build_site import resolve_build_site
 from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
-from aoe2_pilot.adapters.aoe2.xs.observation.work_area import resource_work_area
+from aoe2_pilot.adapters.aoe2.xs.observation.work_area import resource_work_area, summarize_work_areas
 from xs_fixtures import entity, sample
 
 
@@ -74,6 +74,17 @@ class WorkAreaTests(unittest.TestCase):
         self.assertEqual(area["current_resource_ids"], [])
         self.assertEqual(area["confirmed_delivery"]["id"], 10)
         targets = after.entities
+        later = replace(after, game_s=12)
+        unchanged = resource_work_area(later, [before, full, after], set(), area, resource="wood")
+        summary = summarize_work_areas({"wood": unchanged})["wood"][0]
+        self.assertEqual(summary["site"], "W1")
+        self.assertEqual(summary["workers"], 1)
+        self.assertEqual(summary["visible_sources"], 0)
+        self.assertEqual(summary["last_confirmed_delivery"]["kind"], "town_center")
+        self.assertEqual(summary["nearest_dropoff"]["straight_tiles"], 12.5)
+        self.assertEqual(summary["last_relocation"],
+                         {"game_s": 11, "from_tile": [13.5, 10.5],
+                          "from_nearest_dropoff": {"id": 10, "kind": "town_center", "straight_tiles": 3.5}})
         decision = parse_decision({"action": "camera", "site": "W1"}, targets, map_actions=True,
                                   feudal=True, survey_sites=[area])
         self.assertEqual(map_command(decision, after, after, (1621, 909)), 4)

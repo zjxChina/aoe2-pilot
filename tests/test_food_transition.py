@@ -1,7 +1,7 @@
 from dataclasses import replace
 import unittest
 
-from aoe2_pilot.adapters.aoe2.xs.observation.economy_knowledge import load_economy_knowledge, select_economy_cards
+from aoe2_pilot.adapters.aoe2.xs.observation.economy_knowledge import knowledge_choice, load_economy_knowledge, select_economy_cards
 from aoe2_pilot.adapters.aoe2.xs.observation.farm_work import farm_assignments
 from aoe2_pilot.adapters.aoe2.xs.trials.feudal_goal import feudal_prompt
 from aoe2_pilot.adapters.aoe2.xs.observation.food_transition import food_context, food_status, update_food_plan
@@ -17,6 +17,17 @@ def full(second, *entities, food=25):
 
 
 class FoodTransitionTests(unittest.TestCase):
+    def test_food_choices_distinguish_retaliation_depletion_and_unseen_targets(self):
+        live = dict(entity(42, "hunt", food=380), predator=True, life_state="alive")
+        carcass = dict(live, id=43, life_state="dead")
+        old = entity(44, "berries", food=100)
+        unseen = dict(old, id=45)
+        now = full(11, live, carcass, dict(old, food=0))
+        known = food_context(now, [full(10, old, unseen)], [], {42, 43})["food_choices"]
+        self.assertEqual([row["target"] for row in known["hunt_with_retaliation_risk"]], ["D42"])
+        self.assertEqual([row["target"] for row in known["ordinary_targets"]], ["D43"])
+        self.assertEqual(known["confirmed_depleted"], ["B44"])
+
     def test_farm_gather_uses_newest_occupation_and_rejects_multiple_workers(self):
         farm = dict(entity(45, "farm"), build_points=15, required_points=15, hit_points=480, max_hit_points=480)
         worker, farmer = entity(21), entity(22, target=45)
@@ -43,19 +54,26 @@ class FoodTransitionTests(unittest.TestCase):
         farm = dict(entity(45, "farm"), build_points=15, required_points=15, hit_points=480, max_hit_points=480)
         view = full(10, farm, entity(21), entity(22))
         answer = dict(action="assign_farm", actor=21, target="P45")
+        gather = dict(action="gather", actors=[21], target="P45")
         prompt = feudal_prompt(view, [], {}, [], None, farm_targets=("P45",))
-        self.assertIn('"action":"assign_farm","actor":', prompt)
-        self.assertNotIn('"action":"assign_farm"', feudal_prompt(view, [], {}, [], None))
-        with self.assertRaisesRegex(ValueError, "没有可接手的空田"):
-            parse_decision(answer, view.entities, feudal=True)
-        with self.assertRaisesRegex(ValueError, "从本轮 farm_targets"):
-            parse_decision(answer, view.entities, feudal=True, farm_targets=("P46",))
+        self.assertIn('派村民耕田也用 gather', prompt)
+        self.assertNotIn('派村民耕田也用 gather', feudal_prompt(view, [], {}, [], None))
+        for action in (answer, gather):
+            with self.subTest(action=action["action"]):
+                with self.assertRaisesRegex(ValueError, "没有可接手的空田"):
+                    parse_decision(action, view.entities, feudal=True)
+                with self.assertRaisesRegex(ValueError, "从本轮 farm_targets"):
+                    parse_decision(action, view.entities, feudal=True, farm_targets=("P46",))
         with self.assertRaisesRegex(ValueError, "指定一名"):
             parse_decision(dict(answer, actor=[21, 22]), view.entities, feudal=True, farm_targets=("P45",))
         with self.assertRaisesRegex(ValueError, "指定一名"):
             parse_decision(dict(action="gather", actors=[21, 22], target="P45"), view.entities, feudal=True)
+        with self.assertRaisesRegex(ValueError, "resource"):
+            parse_decision(dict(gather, resource="wood"), view.entities, feudal=True, farm_targets=("P45",))
         decision = parse_decision(answer, view.entities, feudal=True, farm_targets=("P45",))
         self.assertEqual(decision["actors"], [21])
+        self.assertEqual(parse_decision(dict(gather, resource="food"), view.entities, feudal=True,
+                                        farm_targets=("P45",)), decision)
         self.assertEqual(command_from(decision, view, view), 1)
 
     def test_current_source_interruption_is_visible_even_if_older_food_was_delivered(self):
@@ -69,9 +87,6 @@ class FoodTransitionTests(unittest.TestCase):
         summary = food_status(foods, allocation)
         self.assertGreater(summary["net_change"], 0)
         self.assertFalse(summary["active_food_work_seen"])
-        prompt = feudal_prompt(now, [], {}, [], None, food_status=summary)
-        self.assertIn('"active_food_work_seen": false', prompt)
-        self.assertNotIn("restore_food_income", prompt)
 
     def test_model_plan_is_visible_after_temporary_actions_and_can_be_cleared(self):
         plan = dict(purpose="恢复采食", next_step="攒木后造田", review_when="木材够造田")
@@ -109,32 +124,49 @@ class FoodTransitionTests(unittest.TestCase):
     def test_economy_cards_follow_model_intent_and_explicit_requests(self):
         knowledge = load_economy_knowledge()
         cases = (
-            (None, None, None, ("economy-allocation",)),
-            ({"action": "train"}, None, None, ("economy-allocation", "villager-production")),
-            ({"action": "observe", "knowledge_card": "villager-production"}, None, None,
+            (None, None, ("economy-allocation",)),
+            ({"action": "train"}, None, ("economy-allocation", "villager-production")),
+            ({"action": "observe", "knowledge_card": "villager-production"}, None,
              ("economy-allocation", "villager-production")),
-            ({"action": "build", "building": "lumber_camp"}, None, None,
-             ("economy-allocation", "resource-dropoff", "building-layout")),
-            ({"action": "build", "building": "farm"}, None, None,
+            ({"action": "build", "building": "lumber_camp"}, None,
+             ("economy-allocation", "wood-income", "resource-dropoff", "building-layout")),
+            ({"action": "build", "building": "farm"}, None,
              ("economy-allocation", "food-income", "building-layout")),
-            ({"action": "gather", "resource": "stone"}, None, None, ("economy-allocation", "stone-income")),
-            ({"action": "camera"}, {"resource": "berries"}, None,
+            ({"action": "gather", "resource": "stone"}, None, ("economy-allocation", "stone-income")),
+            ({"action": "camera"}, {"resource": "berries"},
              ("economy-allocation", "food-income", "find-food-xs")),
-            ({"action": "observe"}, None, {"purpose": "转场采食"}, ("economy-allocation", "food-income")),
-            ({"action": "observe", "knowledge_card": "gold-income"}, None, None,
+            ({"action": "observe", "food_plan_changed": True}, None, ("economy-allocation", "food-income")),
+            ({"action": "observe"}, {"resource": "berries"}, ("economy-allocation",)),
+            ({"action": "gather", "resource": "farm"}, None, ("economy-allocation", "food-income")),
+            ({"action": "observe", "knowledge_card": "gold-income"}, None,
              ("economy-allocation", "gold-income")),
-            ({"action": "gather", "resource": {}, "knowledge_card": "../private"}, None, None,
+            ({"action": "gather", "resource": {}, "knowledge_card": "../private"}, None,
              ("economy-allocation",)),
         )
-        for choice, intent, plan, expected in cases:
-            with self.subTest(choice=choice, intent=intent, plan=plan):
-                cards = select_economy_cards(choice, search_intent=intent, food_plan=plan)
+        for choice, intent, expected in cases:
+            with self.subTest(choice=choice, intent=intent):
+                cards = select_economy_cards(choice, search_intent=intent)
                 self.assertEqual(cards, expected)
                 prompt = feudal_prompt(full(9), [], {}, [], None,
                                        references=tuple(knowledge[card] for card in cards))
                 for card, body in knowledge.items():
                     self.assertTrue(body)
                     self.assertEqual(body in prompt, card in cards)
+
+    def test_wood_site_comparison_gets_references_before_the_first_build_decision(self):
+        self.assertEqual(select_economy_cards({"action": "observe"}, comparing_wood_sites=True),
+                         ("economy-allocation", "wood-income", "resource-dropoff"))
+
+    def test_knowledge_choice_uses_parsed_resource_and_keeps_explicit_requests_on_errors(self):
+        worker = entity(21)
+        berry = entity(46, "berries", food=125)
+        targets = {21: worker, 46: berry}
+        answer = dict(action="gather", actors=[21], target="B46")
+        parsed = parse_decision(answer, targets, map_actions=True, feudal=True)
+        self.assertEqual(select_economy_cards(knowledge_choice(answer, parsed)),
+                         ("economy-allocation", "food-income"))
+        self.assertEqual(select_economy_cards(knowledge_choice(dict(answer, knowledge_card="wood-income"))),
+                         ("economy-allocation", "wood-income"))
 
     def test_stock_increase_reports_observed_delivery_and_ignores_future_samples(self):
         center = entity(10, "town_center", position=(5, 5, 0))
@@ -151,23 +183,27 @@ class FoodTransitionTests(unittest.TestCase):
         farm = dict(entity(45, "farm"), build_points=15, required_points=15, hit_points=480, max_hit_points=480)
         berry = entity(46, "berries", food=125)
         snapshot = full(30, entity(21), farm, berry)
-        descriptions = [dict(id=45, tag="P45", kind="farm", work_state="open"),
-                        dict(id=46, tag="B46", kind="berries")]
+        descriptions = [dict(id=45, tag="P45", kind="farm", work_state="open", on_screen=True),
+                        dict(id=46, tag="B46", kind="berries"),
+                        dict(id=47, tag="P47", kind="farm", work_state="open", on_screen=False)]
         ledger = resource_ledger(snapshot, [], [])
         workforce = workforce_context(snapshot, [])
         food = food_context(snapshot, [], [], {46})
         allocation = resource_allocation(workforce, ledger, descriptions, rejected_targets={45})
         summary = food_status(food, allocation)
-        self.assertEqual(summary["current_targets"], ["B46"])
+        self.assertEqual(summary["current_targets"], ["P45", "B46"])
         self.assertEqual(summary["recently_rejected_targets"], ["P45"])
         model_objects = dispatch_descriptions(descriptions, allocation)
-        self.assertEqual(model_objects[0]["work_state"], "no_worker_observed")
+        self.assertEqual(model_objects[0]["work_state"], "open")
         self.assertEqual(model_objects[0]["dispatch_status"], "recently_rejected")
         self.assertEqual(model_objects[1], descriptions[1])
-        prompt = feudal_prompt(snapshot, [], {}, model_objects, None, allocation=allocation, food_status=summary)
-        self.assertNotIn('"work_state": "open"', prompt)
+        prompt = feudal_prompt(snapshot, [], {}, model_objects, None, allocation=allocation)
+        self.assertIn('"work_state": "open"', prompt)
         self.assertIn('"dispatch_status": "recently_rejected"', prompt)
         refreshed = resource_allocation(workforce, ledger, descriptions)
         self.assertEqual(dispatch_descriptions(descriptions, refreshed)[0]["work_state"], "open")
         self.assertEqual(food_status(food, refreshed)["current_targets"], ["P45", "B46"])
-        self.assertEqual(command_from(dict(action="gather", target=45, actors=[21]), snapshot, snapshot), 1)
+        farm_targets = [tag for tag in summary["current_targets"] if tag.startswith("P")]
+        order = parse_decision(dict(action="assign_farm", actor=21, target="P45"), snapshot.entities,
+                               map_actions=True, feudal=True, farm_targets=farm_targets)
+        self.assertEqual(command_from(order, snapshot, snapshot), 1)

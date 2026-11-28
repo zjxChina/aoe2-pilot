@@ -14,6 +14,25 @@ from xs_fixtures import entity, sample
 
 
 class XSBridgeTests(unittest.TestCase):
+    def test_training_accepts_current_town_center_labels(self):
+        view = sample(4, entity(61, "town_center"), entity(11), food=200)
+        for target in (61, "61", "T61"):
+            decision = parse_decision(dict(action="train", target=target), view.entities, feudal=True)
+            self.assertEqual(decision, dict(action="train", target=61, actors=[]))
+            self.assertEqual(command_from(decision, view, view), 2)
+        for target in ("T11", "V11", "T62", True):
+            with self.assertRaisesRegex(ValueError, "本轮己方城镇中心"):
+                parse_decision(dict(action="train", target=target), view.entities, feudal=True)
+
+    def test_hunt_life_state_is_backward_compatible(self):
+        head = ROW.pack(MAGIC, 42, 2, 1, 6, 1000, 7, 15, 150, 0, 1000, 2000, 0, 6, END)
+        tail = ROW.pack(MAGIC, 42, 2, 8, 2, *([0] * 9), END)
+        for flag, state in ((0, "unknown"), (1, "alive"), (2, "dead")):
+            hunt = ROW.pack(MAGIC, 42, 2, 22, 15, 2737, flag, -1, 0, 380, 5000, 5000, 0, 910, END)
+            row = decode(head + hunt + tail, 42).entities[15]
+            self.assertEqual(row["life_state"], state)
+            self.assertTrue(row["predator"])
+
     def test_incomplete_and_foreign_snapshots_are_ignored(self):
         header = [MAGIC, 42, 2, 1, 6, 1000, 7, 15, 150, 0, 1000, 2000, 0, 6, END]
         trailer = [MAGIC, 42, 2, 8, 1, *([0] * 9), END]
@@ -81,7 +100,7 @@ class XSBridgeTests(unittest.TestCase):
         for action in (None, "", True, []):
             with self.subTest(action=action), self.assertRaisesRegex(ValueError, "invalid_action"):
                 parse_decision({"action": action}, {})
-        with self.assertRaisesRegex(ValueError, "Target must be a currently listed integer ID"):
+        with self.assertRaisesRegex(ValueError, "本轮己方城镇中心"):
             parse_decision({"action": "train", "target": 99}, {})
 
     def test_gather_checks_resource_in_the_focused_response(self):

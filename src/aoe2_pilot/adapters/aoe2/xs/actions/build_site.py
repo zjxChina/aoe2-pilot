@@ -5,7 +5,8 @@ from math import dist, floor
 from statistics import median
 
 from ..trials.build_evidence import STOCKS, complete
-from .building_space import FOOTPRINT_WIDTHS, OBSTACLE_QUANTITY, farm_dropoff, finished_dropoffs, footprint_bounds
+from .building_space import FOOD_BUILDINGS, FOOTPRINT_WIDTHS, OBSTACLE_QUANTITY, farm_dropoff, finished_dropoffs
+from .building_space import existing_delivery, footprint_bounds, footprint_relation
 from ..bridge.xs_bridge import RESOURCES
 from .action_protocol import entity_reference, parse_decision
 from ..observation.game_observation import RESOURCE_QUANTITY, map_point_visible
@@ -111,7 +112,8 @@ def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(
         return None
     building, site, anchor_id = (answer.get(key) for key in ("building", "site", "resource_id"))
     if answer.get("point") is not None:
-        if site is not None or "search_radius" in answer or "allow_farther_resource_site" in answer:
+        if site is not None or any(key in answer for key in
+                                   ("search_radius", "allow_farther_resource_site", "preserve_farm_space")):
             raise ValueError("自选落点请给 point，与委托选址参数二选一")
         return None
     if site is None and anchor_id is None:
@@ -168,10 +170,17 @@ def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(
     allow_farther = answer.get("allow_farther_resource_site", False)
     if type(allow_farther) is not bool:
         raise ValueError("allow_farther_resource_site 需为布尔值")
+    preserve_farm_space = answer.get("preserve_farm_space", False)
+    if "preserve_farm_space" in answer and (type(preserve_farm_space) is not bool or not builder):
+        raise ValueError("preserve_farm_space 是住房和兵营委托选址的布尔偏好")
     prefer_near = not allow_farther
     rejected = Counter()
     farther_candidates = 0
     layout = base_layout(snapshot, size, occupied) if builder else None
+    keep_food_edge = building in BASE_BUILDINGS or building in {"lumber_camp", "mining_camp"}
+    food_footprints = [footprint_bounds(row["position"], row["kind"]) for row in snapshot.entities.values()
+                       if (keep_food_edge and row["kind"] in FOOD_BUILDINGS)
+                       or (building == "mill" and row["kind"] == "town_center")]
     for point in nearby_points(center, radius, offset):
         distance = dist(point, center)
         if site != "view" and distance > radius:
@@ -180,10 +189,13 @@ def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(
             rejected["footprint_not_clear_in_view"] += 1
             continue
         farther = False
+        bounds = footprint_bounds(point, building)
+        touches_food = any(footprint_relation(bounds, other)[0] < 1 for other in food_footprints)
         if builder:
             space = layout_for_point(point, building, layout)
-            score = (space["food_work_tiles"], space["farm_space_tiles"], space["crowded_edge_tiles"],
-                     dist(point, builder["position"][:2]), distance)
+            score = (space["food_work_tiles"], space["farm_space_tiles"] if preserve_farm_space else 0,
+                     dist(point, builder["position"][:2]), space["crowded_edge_tiles"],
+                     space["farm_space_tiles"], distance)
         elif chosen_dropoff:
             score = farm_dropoff(point, chosen_dropoff)["gap_tiles"], distance
         else:
@@ -192,7 +204,7 @@ def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(
             farther = nearest > MAX_EDGE_TILES
             farther_candidates += farther
             score = median(distances), nearest, distance
-        priority = (prefer_near and farther, tuple(map(floor, point)) in recent_failures)
+        priority = (prefer_near and farther, tuple(map(floor, point)) in recent_failures, touches_food)
         candidates.append((priority, score, point))
     if not candidates:
         raise ValueError(f"已在所选位置周围搜索 {radius} 格，{rejected['footprint_not_clear_in_view']} 个占地"
@@ -203,7 +215,7 @@ def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(
         nearby = [row for row in sources if row["kind"] != "farm" and row["id"] in targets]
         anchor_id = min(nearby, key=lambda row: (dist(point, row["position"][:2]), row["id"]))["id"] if nearby else None
         if anchor_id is None and building != "mill":
-            raise ValueError("看到了资源区域，但没有本轮可引用的同类资源编号。换镜头后重新确认。")
+            raise ValueError("当前没有可供复核的区域资源，请用新画面确认该区域。")
     resolved = parse_decision(dict(answer, point=list(point), resource_id=anchor_id), targets,
                               map_actions=True, feudal=True)
     grounding = dict(site=site, region=list(center), candidate_count=len(candidates), search_radius=radius,
@@ -213,25 +225,28 @@ def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(
         grounding["previous_attempt"] = dict(status=prior["state"], game_s=prior.get("last_sent_game_s"),
                                              observed_obstacles=prior.get("known_obstacles", []))
     if builder:
-        grounding["layout"] = dict(layout_for_point(point, building, layout), builder_tiles=round(score[3], 1))
+        grounding["preserve_farm_space"] = preserve_farm_space
+        grounding["layout"] = dict(layout_for_point(point, building, layout), builder_tiles=round(score[2], 1))
     elif chosen_dropoff:
         grounding["dropoff"] = farm_dropoff(point, chosen_dropoff)
     else:
         proposed_median, nearest, _ = score
         stock = "food" if building == "mill" else STOCKS[sources[0]["kind"]]
-        dropoffs = [row["position"][:2] for row in finished_dropoffs(snapshot, stock)]
-        existing = median(min(dist(source, dropoff) for dropoff in dropoffs) for source in source_points) if dropoffs else None
+        existing, references = existing_delivery(snapshot, stock, source_points)
         grounding.update(source_ids=sorted(row["id"] for row in sources), stock=stock,
                          near_edge_preference=prefer_near, farther_candidates=farther_candidates,
+                         remaining_resource=sum(row[RESOURCE_QUANTITY[row["kind"]]] for row in sources)
+                         if all(row["kind"] != "farm" for row in sources) else None,
                          nearest_tiles=round(nearest, 1), median_tiles=round(proposed_median, 1),
-                         existing_median_tiles=None if existing is None else round(existing, 1))
+                         existing_median_tiles=None if existing is None else round(existing, 1),
+                         existing_dropoffs=references)
     resolved["site_grounding"] = grounding
     return resolved
 
 
 def better_base_site(decision, targets, snapshot, size, placements):
     request = dict(action="build", building=decision["building"], actors=decision["actors"],
-                   site=decision["point"], reassign=decision["reassign"])
+                   site=decision["point"], reassign=decision["reassign"], preserve_farm_space=True)
     try:
         alternative = resolve_build_site(request, targets, snapshot, size, {}, placements)
     except ValueError:

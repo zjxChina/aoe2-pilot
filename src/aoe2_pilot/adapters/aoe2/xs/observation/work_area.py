@@ -6,9 +6,11 @@ from math import dist
 
 from ..trials.build_evidence import DROP_OFFS, STOCKS, complete, deposit
 from ..bridge.xs_bridge import available_worker
+from .game_observation import RESOURCE_QUANTITY
 
 
 WORK_AREA_TILES = 6
+MIN_FOREST_TREES = 5
 WORK_TARGET_MEMORY_GAME_S = 35
 DELIVERY_HISTORY_GAME_S = 100
 CAMERA_REACH_TILES = 17
@@ -92,10 +94,17 @@ def resource_work_area(snapshot, samples, actionable, previous=None, *, resource
                       if (evidence := deposit(recent, building, resource, recent[0].game_s, worker_ids=workers,
                                               source_ids=local_sources, newest_first=True)) is not None]
         delivery = max(deliveries, key=lambda row: row["game_s"], default=None)
+        visible = sorted(ident for ident in local_sources & actionable if ident in snapshot.entities)
+        remaining = Counter()
+        for ident in visible:
+            row = snapshot.entities[ident]
+            quantity = RESOURCE_QUANTITY.get(row["kind"])
+            if quantity is not None:
+                remaining[row["kind"]] += row[quantity]
         area = dict(site=site_id, resource=resource, tile=point, worker_ids=sorted(workers),
                     work_sources=dict(sorted(Counter(workers.values()).items())),
                     last_seen_game_s=max(sources[ident][0] for ident in group),
-                    current_resource_ids=sorted(ident for ident in local_sources & actionable if ident in snapshot.entities),
+                    current_resource_ids=visible, current_resource_remaining=dict(remaining),
                     dropoff_building=building, dropoff_wood_cost=cost, can_afford_dropoff=snapshot.wood >= cost,
                     camera_reachable=all(abs(a - b) <= CAMERA_REACH_TILES for a, b in zip(point, snapshot.camera)))
         if resource in ("gold", "stone"):
@@ -110,7 +119,9 @@ def resource_work_area(snapshot, samples, actionable, previous=None, *, resource
             area["nearest_dropoff"] = dict(id=closest["id"], kind=closest["kind"],
                                           straight_tiles=round(dist(point, closest["position"][:2]), 1))
         if delivery is not None:
-            area["confirmed_delivery"] = dict(id=delivery["building_id"], worker_id=delivery["worker_id"],
+            area["confirmed_delivery"] = dict(id=delivery["building_id"],
+                                              kind=snapshot.entities[delivery["building_id"]]["kind"],
+                                              worker_id=delivery["worker_id"],
                                               game_s=delivery["game_s"],
                                               straight_tiles=round(dist(point, delivery["building_position"][:2]), 1))
         if not area["camera_reachable"] and camera_steps:
@@ -135,4 +146,28 @@ def resource_work_area(snapshot, samples, actionable, previous=None, *, resource
         area["other_area"] = describe_area(secondary_site, secondary, groups[secondary] & other_targets)
     if previous is not None and dist(area["tile"], previous["tile"]) > WORK_AREA_TILES:
         area["previous_tile"] = previous["tile"]
+        area["last_relocation"] = dict(game_s=snapshot.game_s, from_tile=previous["tile"],
+                                       from_nearest_dropoff=previous.get("nearest_dropoff"))
+    elif previous and previous.get("last_relocation"):
+        area["last_relocation"] = previous["last_relocation"]
     return area
+
+
+def summarize_work_areas(work_areas):
+    """Put the current harvesting and delivery evidence together for each known work area."""
+    summary = {}
+    for resource, main in work_areas.items():
+        summary[resource] = []
+        for area in (main, main.get("other_area")):
+            if area is None:
+                continue
+            row = dict(site=area["site"], workers=len(area["worker_ids"]),
+                       visible_sources=len(area["current_resource_ids"]),
+                       nearest_dropoff=area.get("nearest_dropoff"),
+                       last_confirmed_delivery=area.get("confirmed_delivery"),
+                       dropoff_building=area["dropoff_building"], wood_cost=area["dropoff_wood_cost"],
+                       affordable=area["can_afford_dropoff"])
+            if area.get("last_relocation"):
+                row["last_relocation"] = area["last_relocation"]
+            summary[resource].append(row)
+    return summary

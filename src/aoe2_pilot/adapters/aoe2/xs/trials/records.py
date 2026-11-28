@@ -7,6 +7,7 @@ from ..bridge.installer import OPENING_SCENES
 from ..bridge.xs_bridge import ACCEPTED_CODES, INBOX, MAGIC, PACKET, Snapshot
 from .smoke_trial import evaluate
 from ..observation.work_area import WORK_AREAS
+from ..observation.economy_knowledge import knowledge_choice
 
 
 def append(path, fields):
@@ -52,8 +53,12 @@ def resume_history(args):
     previous_work_areas = {resource: next((event[f"{resource}_area"] for event in reversed(events)
                                           if event.get(f"{resource}_area")), None)
                            for resource in WORK_AREAS}
-    last_model_choice = next((event["answer"] for event in reversed(events)
-                              if isinstance(event.get("answer"), dict) and "action" in event["answer"]), None)
+    last_answer = next((event for event in reversed(events) if isinstance(event.get("answer"), dict)), None)
+    last_model_choice = None
+    if last_answer:
+        changed = any(event.get("event") == "food_plan" and event.get("turn") == last_answer["turn"]
+                      and event["plan"] is not None for event in events)
+        last_model_choice = knowledge_choice(last_answer["answer"], last_answer.get("decision"), food_plan_changed=changed)
     return (token, confirmed, history, next_turn, commands, last_model_choice,
             auto_scout_result, resource_views, search_intent, food_plan, previous_work_areas)
 

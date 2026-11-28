@@ -223,15 +223,15 @@ def build_observation(snapshot, image, initial, *, map_actions=False, farms=None
             continue
         x, y = view_point(entity["position"], snapshot.camera, snapshot.zoom, image.size)
         on_map = _on_playfield(x, y, image.size)
+        show_label = on_map
         if kind in kept:
-            if not on_map:
+            if not on_map or entity[RESOURCE_QUANTITY[kind]] <= 0:
                 continue
-            if kept[kind] >= (14 if map_actions and kind == "wood" else 8) or entity[RESOURCE_QUANTITY[kind]] <= 0:
-                continue
-            if any(abs(x - old_x) + abs(y - old_y) < 42 for old_x, old_y in occupied):
-                continue
-            kept[kind] += 1
-            occupied.append((x, y))
+            show_label = (kept[kind] < (14 if map_actions and kind == "wood" else 8)
+                          and all(abs(x - old_x) + abs(y - old_y) >= 42 for old_x, old_y in occupied))
+            if show_label:
+                kept[kind] += 1
+                occupied.append((x, y))
         tag = f"{LABELS[kind]}{ident}"
         details = {}
         if kind == "worker":
@@ -241,7 +241,8 @@ def build_observation(snapshot, image, initial, *, map_actions=False, farms=None
             details = dict(on_screen=on_map, auto_scouting=auto_scouting(entity),
                            distance_from_camera=round(dist(entity["position"][:2], snapshot.camera[:2]), 1))
         if kind == "hunt":
-            details.update(predator=entity["predator"], food_remaining=entity["food"])
+            details.update(predator=entity["predator"], life_state=entity.get("life_state", "unknown"),
+                           food_remaining=entity["food"])
         if map_actions:
             details["tile"] = [round(value, 1) for value in entity["position"][:2]]
             if kind in RESOURCE_QUANTITY:
@@ -259,14 +260,15 @@ def build_observation(snapshot, image, initial, *, map_actions=False, farms=None
                                hp=entity["hit_points"], max_hp=entity["max_hit_points"])
             if kind == "farm":
                 farm = farms[ident]
-                details.update(completed=complete(entity), assigned_workers=farm["workers"],
+                details.update(completed=complete(entity), on_screen=on_map, assigned_workers=farm["workers"],
                                work_state=farm["state"])
                 if farm["possible_workers"]:
                     details["possible_workers"] = farm["possible_workers"]
-        if on_map:
+        if show_label:
             shade = COLORS[tag[0]]
             draw.ellipse((x - 3, y - 3, x + 3, y + 3), fill=shade, outline="black")
             draw.text((x + 4, y - 13), tag, fill=shade, stroke_width=2, stroke_fill="black")
+        if on_map:
             details["approx_screen"] = [x, y]
         targets[ident] = entity
         descriptions.append(dict(id=ident, tag=tag, kind=kind, **details))

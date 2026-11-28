@@ -1,6 +1,8 @@
 """Approximate ground footprints from already observed buildings and resources."""
 
+from collections import Counter
 from math import dist, floor, hypot
+from statistics import median
 
 from ..trials.build_evidence import DROP_OFFS, complete
 
@@ -27,6 +29,21 @@ def footprint_relation(first, second):
 def finished_dropoffs(snapshot, stock):
     return [row for row in snapshot.entities.values()
             if row["kind"] in DROP_OFFS[stock] and (row["kind"] == "town_center" or complete(row))]
+
+
+def existing_delivery(snapshot, stock, sources):
+    """Measure each source against the closest compatible, completed drop-off."""
+    dropoffs = finished_dropoffs(snapshot, stock)
+    if not dropoffs:
+        return None, []
+    distances, counts = [], Counter()
+    by_id = {row["id"]: row for row in dropoffs}
+    for point in sources:
+        distance, ident = min((dist(point, row["position"][:2]), row["id"]) for row in dropoffs)
+        distances.append(distance)
+        counts[ident] += 1
+    return median(distances), [dict(id=ident, kind=by_id[ident]["kind"], nearest_for_sources=count)
+                               for ident, count in counts.most_common()]
 
 
 def farm_dropoff(point, building):

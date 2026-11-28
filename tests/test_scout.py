@@ -124,7 +124,7 @@ class ScoutTests(unittest.TestCase):
             with self.subTest(answer=answer), self.assertRaisesRegex(ValueError, error):
                 parse_decision(dict(action="camera", **answer), {}, map_actions=True, camera_steps={"left": [4, 4]})
 
-    def test_plugin_scout_sighting_is_a_camera_site_until_a_fresh_view_checks_it(self):
+    def test_plugin_scout_sighting_remains_a_camera_site_after_an_inconclusive_view(self):
         head = ROW.pack(MAGIC, 42, 18, 1, 2, 1000, 4, 1, 200, 200, 99000, 175000, -1000, 3, END)
         berry = ROW.pack(MAGIC, 42, 18, 21, 77, 59, 0, -1, 0, 125, 89500, 164500, 0, 0, END)
         tail = ROW.pack(MAGIC, 42, 18, 8, 2, 0, 1, *([0] * 7), END)
@@ -134,7 +134,8 @@ class ScoutTests(unittest.TestCase):
         current = replace(sighting, game_s=21, view_scope="full", scout_berries={})
         food = food_context(current, [sighting, current], [], current.entities)
         sites = food["scout_berry_sites"]
-        self.assertEqual(sites, [dict(site="S1", tile=(89.5, 164.5), last_seen_game_s=18, bushes_seen=1)])
+        self.assertEqual(sites, [dict(site="S1", tile=(89.5, 164.5), last_seen_game_s=18, bushes_seen=1,
+                                      camera_reachable=True, state="unreviewed")])
         self.assertEqual(food["actionable_wild_food"]["berries"]["targets"], 0)
         swapped = parse_decision({"action": "camera", "site": "S1"}, {}, map_actions=True,
                                  feudal=True, survey_sites=sites)
@@ -147,7 +148,17 @@ class ScoutTests(unittest.TestCase):
             parse_decision({"action": "camera", "site": "S9"}, {}, map_actions=True,
                            feudal=True, survey_sites=sites)
         reviewed = replace(current, game_s=26, camera=(89.5, 164.5, 0))
-        self.assertEqual(food_context(reviewed, [sighting, current, reviewed], [], {})["scout_berry_sites"], [])
+        after_review = food_context(reviewed, [sighting, current, reviewed], [], {})["scout_berry_sites"]
+        self.assertEqual(after_review[0]["state"], "reviewed_no_current_target")
+        self.assertEqual(after_review[0]["last_checked_game_s"], 26)
+        far = replace(reviewed, game_s=27, camera=(120, 175, 0))
+        steps = {"left": [113, 168], "right": [127, 182]}
+        distant = food_context(far, [sighting, current, reviewed], [], {}, camera_steps=steps)["scout_berry_sites"]
+        self.assertFalse(distant[0]["camera_reachable"])
+        approach = parse_decision({"action": "camera", "site": "S1"}, {}, map_actions=True,
+                                  feudal=True, survey_sites=distant, camera_steps=steps)
+        self.assertEqual(approach["point"], steps["left"])
+        self.assertEqual(approach["site_destination"]["tile"], [89.5, 164.5])
 
     def test_auto_scout_exposes_active_order_without_a_manual_destination(self):
         scout = entity(51, "scout", position=(7, 5, 0))

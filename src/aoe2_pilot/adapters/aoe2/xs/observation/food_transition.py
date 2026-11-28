@@ -3,7 +3,7 @@
 from math import dist
 
 from ..trials.build_evidence import complete, deposit
-from ..bridge.xs_bridge import available_worker
+from ..bridge.xs_bridge import FEUDAL_BUILDINGS, LABELS, available_worker
 from .game_observation import scout_feedback
 
 
@@ -34,7 +34,7 @@ def berry_sites(last_seen, snapshot, actionable):
     return sites
 
 
-def scout_berry_sites(snapshot, samples, full_views, actionable):
+def scout_berry_sites(snapshot, samples, full_views, actionable, camera_steps):
     first_seen = {}
     last_seen = {}
     for view in samples:
@@ -46,15 +46,22 @@ def scout_berry_sites(snapshot, samples, full_views, actionable):
     for site in berry_sites(last_seen, snapshot, actionable):
         group = [row for _, row in last_seen.values()
                  if dist(site["tile"], row["position"][:2]) <= 5]
-        if site["currently_actionable"] or any(abs(value - center) > CAMERA_REACH_TILES
-                                                 for value, center in zip(site["tile"], snapshot.camera)):
+        if site["currently_actionable"]:
             continue
         first = min(first_seen[row["id"]] for row in group)
-        if any(view.game_s >= first and dist(site["tile"], view.camera[:2]) <= SITE_REVIEW_TILES
-               for view in full_views):
-            continue
-        sites.append(dict(site=f"S{len(sites) + 1}", tile=site["tile"],
-                          last_seen_game_s=site["last_seen_game_s"], bushes_seen=len(group)))
+        reviewed_at = next((view.game_s for view in reversed(full_views)
+                            if view.game_s >= first and dist(site["tile"], view.camera[:2]) <= SITE_REVIEW_TILES),
+                           None)
+        reachable = all(abs(value - center) <= CAMERA_REACH_TILES
+                        for value, center in zip(site["tile"], snapshot.camera))
+        entry = dict(site=f"S{len(sites) + 1}", tile=site["tile"], last_seen_game_s=site["last_seen_game_s"],
+                     bushes_seen=len(group), camera_reachable=reachable,
+                     state="unreviewed" if reviewed_at is None else "reviewed_no_current_target")
+        if reviewed_at is not None:
+            entry["last_checked_game_s"] = reviewed_at
+        if not reachable and camera_steps:
+            entry["toward"] = min(camera_steps, key=lambda direction: dist(site["tile"], camera_steps[direction]))
+        sites.append(entry)
     return sites
 
 
@@ -103,7 +110,7 @@ def scout_food_observation(snapshot, commands, full_views):
                 new_food=[dict(kind=row["kind"], tile=row["position"][:2]) for row in sightings[:4]])
 
 
-def food_context(snapshot, samples, commands, actionable):
+def food_context(snapshot, samples, commands, actionable, *, camera_steps=None):
     """Use this session's samples only. Last-seen sites never become live targets."""
     actionable = set(actionable)
     through_now = [sample for sample in samples if sample.game_s < snapshot.game_s] + [snapshot]
@@ -111,9 +118,22 @@ def food_context(snapshot, samples, commands, actionable):
     last_seen = {row["id"]: (view.game_s, row) for view in through_now if view.view_scope != "compact"
                  for row in food_rows(view)}
     wild_food = {}
+    food_choices = dict(ordinary_targets=[], hunt_with_retaliation_risk=[], confirmed_depleted=[])
     for kind in FOOD_KINDS:
-        rows = [row for row in snapshot.records(kind).values() if row["id"] in actionable and row["food"] > 0]
+        known = snapshot.records(kind).values()
+        rows = [row for row in known if row["id"] in actionable and row["food"] > 0]
         wild_food[kind] = dict(targets=len(rows), remaining=sum(row["food"] for row in rows))
+        for row in rows:
+            risky = kind == "hunt" and row.get("predator") and row.get("life_state") != "dead"
+            entry = dict(target=f"{LABELS[kind]}{row['id']}", kind=kind, remaining=row["food"])
+            if risky:
+                entry["life_state"] = row.get("life_state", "unknown")
+            food_choices["hunt_with_retaliation_risk" if risky else "ordinary_targets"].append(entry)
+        food_choices["confirmed_depleted"].extend(
+            f"{LABELS[kind]}{row['id']}" for row in known if row["food"] <= 0
+            and last_seen.get(row["id"], (None,))[0] == snapshot.game_s
+            and any(view.entities.get(row["id"], {}).get("food", 0) > 0 for view in full_views[-4:])
+        )
     food_ids = {ident for ident, (_, row) in last_seen.items() if row["food"] > 0} | set(snapshot.records("farm"))
     workers = snapshot.records("worker").values()
     recent = [sample for sample in through_now if snapshot.game_s - sample.game_s <= RECENT_GAME_SECONDS]
@@ -122,7 +142,7 @@ def food_context(snapshot, samples, commands, actionable):
                 *(entity for entity in snapshot.records("mill").values() if complete(entity))]
     delivery = next((evidence for entity in dropoffs
                      if (evidence := deposit(recent, entity, "food", recent[0].game_s)) is not None), None)
-    return dict(actionable_wild_food=wild_food,
+    return dict(actionable_wild_food=wild_food, food_choices=food_choices,
                 workers_targeting_known_food=sum(row["target"] in food_ids and available_worker(row, reassign=True)
                                                 for row in workers),
                 workers_carrying_food=sum(row["food"] > 0 for row in workers),
@@ -131,7 +151,7 @@ def food_context(snapshot, samples, commands, actionable):
                                   last_increase_game_s=gains[-1].game_s if gains else None,
                                   observed_delivery_game_s=delivery["game_s"] if delivery else None),
                 berry_sites=berry_sites(last_seen, snapshot, actionable),
-                scout_berry_sites=scout_berry_sites(snapshot, through_now, full_views, actionable),
+                scout_berry_sites=scout_berry_sites(snapshot, through_now, full_views, actionable, camera_steps),
                 scout_berry_review=scout_berry_review(snapshot, commands, actionable),
                 last_scout=scout_food_observation(snapshot, commands, full_views))
 
@@ -158,5 +178,10 @@ def update_food_plan(answer, previous):
     fields = ("purpose", "next_step", "review_when")
     if isinstance(proposed, dict) and all(isinstance(proposed.get(key), str) and proposed[key].strip()
                                           for key in fields):
-        return {key: proposed[key].strip()[:120] for key in fields}
+        plan = {key: proposed[key].strip()[:120] for key in fields}
+        buildings = proposed.get("planned_buildings")
+        if isinstance(buildings, list) and all(isinstance(kind, str) and kind in FEUDAL_BUILDINGS
+                                               for kind in buildings) and len(buildings) <= 6:
+            plan["planned_buildings"] = buildings
+        return plan
     return previous

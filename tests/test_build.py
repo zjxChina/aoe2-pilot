@@ -24,6 +24,7 @@ class BuildTests(unittest.TestCase):
         camp = dict(building="lumber_camp", resource_id=40, point=[173.5, 120.5])
         review = build_site_review(dict(camp, **site_context(camp, snapshot)))
         self.assertEqual(review["checks"], ["possible_footprint_overlap", "small_tree_group"])
+        self.assertTrue(review["requires_confirmation"])
         self.assertEqual(review["site_resource"]["count"], 2)
         self.assertEqual(review["point"], camp["point"])
         barracks = dict(building="barracks", resource_id=None, point=[166.5, 170.5])
@@ -38,6 +39,7 @@ class BuildTests(unittest.TestCase):
         house = dict(building="house", resource_id=None, point=[170.5, 118.5])
         review = build_site_review(dict(house, **site_context(house, snapshot)))
         self.assertEqual(review["checks"], ["tight_food_area_edge"])
+        self.assertFalse(review["requires_confirmation"])
         self.assertEqual(review["site_space"]["bounds"], [169, 117, 171, 119])
         self.assertEqual(review["site_space"]["neighbors"][0]["gap_tiles"], 0)
         farm = dict(house, building="farm", point=[170.5, 118.5])
@@ -54,17 +56,20 @@ class BuildTests(unittest.TestCase):
         review = build_site_review(dict(far, **site_context(far, snapshot)))
         self.assertEqual(review["checks"], ["far_from_resource_group"])
 
-    def test_farm_requires_live_unlock_but_a_mill_can_unlock_it_without_anchor(self):
+    def test_farm_requires_live_unlock_and_manual_resource_buildings_need_no_anchor(self):
         worker = entity(11)
         view = replace(sample(10, worker), farm_available=False)
         answer = {"action": "build", "building": "farm", "point": [7, 5], "actors": [11]}
         farm = parse_decision(answer, view.entities, map_actions=True, feudal=True)
-        with self.assertRaisesRegex(ValueError, "农田尚未解锁"):
+        with self.assertRaisesRegex(ValueError, "本局当前无法建造农田"):
             map_command(farm, view, view, (1280, 720))
         self.assertEqual(map_command(farm, view, replace(view, farm_available=True), (1280, 720)), 3)
-        mill = parse_decision(dict(answer, building="mill"), view.entities, map_actions=True, feudal=True)
-        self.assertIsNone(mill["resource_id"])
-        self.assertEqual(map_command(mill, view, view, (1280, 720)), 3)
+        for building in ("mill", "lumber_camp", "mining_camp"):
+            with self.subTest(building=building):
+                build = parse_decision(dict(answer, building=building), view.entities, map_actions=True, feudal=True)
+                self.assertIsNone(build["resource_id"])
+                self.assertEqual(site_context(build, view)["site_resource_status"], "not_assessed")
+                self.assertEqual(map_command(build, view, view, (1280, 720)), 3)
         with self.assertRaisesRegex(ValueError, "appropriate kind"):
             parse_decision(dict(answer, building="mill"), view.entities, map_actions=True)
 

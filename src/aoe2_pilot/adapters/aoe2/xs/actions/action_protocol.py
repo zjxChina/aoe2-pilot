@@ -38,17 +38,6 @@ def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_s
     action = require_decision_action(answer)
     if action == "observe":
         return dict(action=action)
-    if feudal and action == "assign_farm":
-        target = entity_reference(answer.get("target"), targets)
-        if not farm_targets:
-            raise ValueError("本轮没有可接手的空田")
-        if f"P{target}" not in farm_targets or targets.get(target, {}).get("kind") != "farm":
-            raise ValueError("请从本轮 farm_targets 选一块可接手的空田")
-        actor = answer.get("actor")
-        if "actors" in answer or type(actor) is not int or targets.get(actor, {}).get("kind") != "worker":
-            raise ValueError("耕田请用 actor 指定一名当前列出的村民")
-        return dict(action="gather", target=target, resource="farm", actors=[actor],
-                    reassign=answer.get("reassign") is True)
     if map_actions and action == "camera" and "direction" in answer:
         direction = answer["direction"]
         if any(answer.get(key) is not None for key in ("point", "target", "site")):
@@ -112,8 +101,8 @@ def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_s
         if not isinstance(actors, list) or len(actors) != 1 or type(actors[0]) is not int:
             raise ValueError("Construction requires exactly one worker ID")
         resource = targets.get(anchor, {}).get("kind") if type(anchor) is int else None
-        mill_without_anchor = feudal and building == "mill" and raw_anchor is None
-        if building in RESOURCES and not mill_without_anchor and resource not in RESOURCES[building]:
+        anchor_optional = feudal and raw_anchor is None
+        if building in RESOURCES and not anchor_optional and resource not in RESOURCES[building]:
             if feudal:
                 matching_ids = [ident for ident, row in targets.items() if row["kind"] in RESOURCES[building]]
                 if not matching_ids:
@@ -127,8 +116,28 @@ def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_s
                     point=point, actors=actors, resource_id=anchor if resource else None, resource=resource,
                     reassign=answer.get("reassign", not idle(actor)) is True)
     target = answer.get("target")
-    if feudal and action == "gather":
+    if action == "train" or (feudal and action == "research_feudal"):
         target = entity_reference(target, targets)
+        if targets.get(target, {}).get("kind") != "town_center":
+            raise ValueError("请指定本轮己方城镇中心的数字 ID 或 T 标号")
+        return dict(action=action, target=target, actors=[])
+    if feudal and action in ("gather", "assign_farm"):
+        target = entity_reference(target, targets)
+        kind = targets.get(target, {}).get("kind")
+        if action == "assign_farm" or kind == "farm":
+            actors = [answer.get("actor")] if action == "assign_farm" else answer.get("actors")
+            if (action == "assign_farm" and "actors" in answer
+                    or not isinstance(actors, list) or len(actors) != 1 or type(actors[0]) is not int
+                    or targets.get(actors[0], {}).get("kind") != "worker"):
+                raise ValueError("耕田请指定一名当前列出的村民")
+            if not farm_targets:
+                raise ValueError("本轮没有可接手的空田")
+            if kind != "farm" or f"P{target}" not in farm_targets:
+                raise ValueError("请从本轮 farm_targets 选一块可接手的空田")
+            if "resource" in answer and answer["resource"] not in ("food", "farm"):
+                raise ValueError("农田的 resource 可用 food 或 farm，也可省略")
+            return dict(action="gather", target=target, resource="farm", actors=actors,
+                        reassign=answer.get("reassign") is True)
     if type(target) is not int or target not in targets:
         if feudal and action == "gather":
             reference = repr(answer.get("target"))[:30]
@@ -137,18 +146,12 @@ def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_s
                              "旧侦察记录只用于回查。")
         raise ValueError("Target must be a currently listed integer ID")
     kind = targets[target]["kind"]
-    if action == "train" and kind == "town_center":
-        return dict(action=action, target=target, actors=[])
-    if feudal and action == "research_feudal" and kind == "town_center":
-        return dict(action=action, target=target, actors=[])
-    if feudal and action == "gather" and kind == "farm":
-        raise ValueError("耕田需从本轮空田候选选择一块，并指定一名村民")
     actors = answer.get("actors")
     gatherable = set(MAP_RESOURCES) if map_actions else {"wood", "berries", "livestock"}
     if action == "gather" and kind in gatherable and isinstance(actors, list):
-        if feudal and "resource" in answer and answer["resource"] != STOCK_BY_SOURCE[kind]:
+        if feudal and "resource" in answer and answer["resource"] not in (kind, STOCK_BY_SOURCE[kind]):
             raise ValueError(f"目标 {LABELS[kind]}{target} 属于 {STOCK_BY_SOURCE[kind]}，与所声明的采集资源不符。"
-                             "请在本轮调配表中重新选择对应资源的目标。")
+                             f"该目标对应类型 {kind}，也可省略 resource，由目标确定。")
         if not actors or any(type(actor) is not int for actor in actors):
             raise ValueError("Provide one to six numeric worker IDs")
         if len(set(actors)) != len(actors):

@@ -4,7 +4,7 @@ import time
 
 from ..observation.farm_work import validate_farm_gather
 from ..trials.feudal_goal import REJECTIONS as RESEARCH_REJECTIONS
-from ..observation.game_observation import mark_site
+from ..observation.game_observation import RESOURCE_QUANTITY, mark_site
 from .map_action_checks import REJECTIONS
 from ..trials.records import append
 from ..bridge.transport import publish
@@ -27,6 +27,9 @@ def partial_gather_dispatch(decision, *, sent=False, receipt_code=None):
 def record_action_failure(failures, log, turn, game_s, decision, status, reason, *, code=None):
     failure = dict(game_s=game_s, action=decision["action"], target=decision["target"],
                    status=status, reason=reason)
+    if decision["action"] == "gather":
+        failure.update(actors=decision["actors"], resource=decision["resource"],
+                       reassign=decision.get("reassign", False))
     if code is not None:
         failure["code"] = code
     if "dispatch" in decision:
@@ -52,6 +55,9 @@ def command_from(decision, observed, current):
         raise ValueError("Tree no longer has wood")
     if target["kind"] == "hunt" and target["food"] <= 0:
         raise ValueError("猎物已无可采食物")
+    quantity = RESOURCE_QUANTITY.get(target["kind"])
+    if quantity is not None and target[quantity] <= 0:
+        raise ValueError("当前目标已无可采资源")
     if target["kind"] == "farm":
         validate_farm_gather(target["id"], decision["actors"], current, observed)
     reassign = decision.get("reassign", False)

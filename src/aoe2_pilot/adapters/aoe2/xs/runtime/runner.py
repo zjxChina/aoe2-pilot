@@ -13,6 +13,7 @@ from ..actions.command_dispatch import record_action_failure, resource_to_rechec
 from ..trials.records import append, resume_history
 from ..bridge.xs_bridge import Collector, prepared_token
 from ..actions.action_protocol import parse_decision, require_decision_action
+from ..observation.economy_knowledge import knowledge_choice
 from ..trials.smoke_trial import evaluate, smoke_prompt
 
 
@@ -45,7 +46,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
     from aoe2_pilot.adapters.windows.wgc import system_dpi_context
     from ..actions.auto_scout import enable_auto_scout
     from ..trials.build_goal import build_prompt, pending_dropoffs
-    from ..actions.map_action_checks import build_site_review, map_command, site_context
+    from ..actions.map_action_checks import build_site_review, map_command, needs_site_review, site_context
     from ..actions.build_site import BASE_BUILDINGS, better_base_site, resolve_build_site
     from ..observation.economy_knowledge import load_economy_knowledge
     from ..trials.feudal_economy import evaluate_economy
@@ -152,13 +153,15 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                 if post_feudal and collector.samples()[-1].game_s >= economy_end:
                     break
                 if feudal_trial:
+                    if isinstance(answer, dict):
+                        last_model_choice = knowledge_choice(answer)
                     require_decision_action(answer)
-                    last_model_choice = answer
                     updated_plan = update_food_plan(answer, food_plan)
+                    food_plan_changed = updated_plan is not None and updated_plan != food_plan
                     if updated_plan != food_plan:
                         food_plan = updated_plan
                         append(log, dict(event="food_plan", turn=turn, game_s=observed.game_s, plan=food_plan))
-                if feudal_trial:
+                    last_model_choice["food_plan_changed"] = food_plan_changed
                     decision = resolve_build_site(answer, view.targets, observed, view.capture_size,
                                                   economy_observation.work_areas, economy_observation.placements)
                 if decision is None:
@@ -169,6 +172,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                 if decision.get("remaining_actors"):
                     decision["dispatch"] = partial_gather_dispatch(decision)
                 if feudal_trial:
+                    last_model_choice = knowledge_choice(answer, decision, food_plan_changed=food_plan_changed)
                     decision = retain_view_reason(decision, answer)
                     declared = update_resource_search_intent(answer, search_intent, observed.game_s)
                     if declared != search_intent:
@@ -215,13 +219,10 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                     decision.update(site_context(decision, observed, view.capture_size if feudal_trial else None,
                                                  economy_observation.placements if feudal_trial else ()))
                     if feudal_trial:
-                        review = build_site_review(decision)
-                        if review:
-                            same_proposal = pending_site_review and all(
-                                pending_site_review[key] == review[key] for key in ("building", "point", "resource_id", "checks")
-                            ) and ((pending_site_review.get("site_grounding") or {}).get("site")
-                                   == (review.get("site_grounding") or {}).get("site"))
-                            if not same_proposal or answer.get("accept_site_tradeoff") is not True:
+                        forest_sites = economy_observation.allocation["resource_report"]["wood"]["sites"]
+                        review = build_site_review(decision, forest_sites=forest_sites)
+                        if review and review["requires_confirmation"]:
+                            if needs_site_review(review, pending_site_review, answer.get("accept_site_tradeoff") is True):
                                 if decision["building"] in BASE_BUILDINGS and not decision.get("site_grounding"):
                                     alternative = better_base_site(decision, view.targets, observed, view.capture_size,
                                                                    economy_observation.placements)
@@ -229,10 +230,12 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                                         review["alternative"] = alternative
                                 pending_site_review = review
                                 append(log, dict(event="build_site_review", turn=turn, game_s=observed.game_s,
-                                                 answer=answer, review=review))
+                                                 answer=answer, decision=decision, review=review))
                                 previous_error = None
                                 continue
                             decision["site_review_accepted"] = review["checks"]
+                        elif review:
+                            decision["site_advice"] = review["checks"]
                 if decision["action"] == "camera":
                     decision["camera_before"] = list(observed.camera[:2])
             except (ValueError, RuntimeError, TimeoutError) as error:

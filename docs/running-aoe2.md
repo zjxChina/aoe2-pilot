@@ -59,9 +59,11 @@ aoe2-pilot --profile $profilePath run --map arena --feudal --output runs/arena-o
 
 - 模型请求改派超过六人时，`dispatch` 分别记录请求、已发、未发的人选及游戏回执。已发只表示指令写入，游戏确认接受也仍需后续观察工作结果。未发人选由模型在新一轮决定是否继续安排。
 - 封建报告用 `goal_status` 记录是否到达封建，用 `research_command_status` 记录本次命令的证据，用 `standard_checks` 核对标准费用、时长和采样。观测到的食物净扣减会受到同时入库的影响。
+- 封建研发中，`research_economy` 给出四种资源当前在岗人数、最近最多 30 游戏秒内确认的入库量和实际观察窗口。
+- 调配表的 `work_areas` 把各采集区的人数、最近一次确认的交付、交付点直线距离与最近一次转场放在一起。`site` 可供模型回查或委托选址。
 - 封建后续跑写入 `post-feudal-result.json`。`run_status` 表示是否达到指定游戏时长并保持封建或以上，宽泛的经营目标保留 `goal_status: unverified`，经济变化汇总在同份报告中。
-- `visible_resource_stats` 汇总当前画面内可见资源的数量和余量，派工仍以本轮编号为准。工作区记录主区、其他位置的人手、已观察到的转场，以及可切镜头回查的次工作区。
-- 委托选址会记录搜索范围、筛掉的占地和近期落点反馈。模型可以扩大搜索、放宽贴近资源的偏好或自己选点。曾经未见地基的位置会暂时降低优先级，后续可以复查。
+- `visible_resource_stats` 汇总当前画面内可见资源的数量和余量，`current_targets` 提供本轮可用编号，包括图上省略的标号。最近的派工拒绝作为历史反馈。侦察看到的旧资源点可用来回查，派工使用新画面的编号。
+- 委托选址会记录搜索范围、筛掉的占地和近期落点反馈。模型可以扩大搜索、放宽贴近资源的偏好或自己选点。住房和兵营可用 `preserve_farm_space:true` 优先保留潜在田区。距离和田区等取舍记入 `site_advice`，疑似占地冲突需要确认。
 
 ```powershell
 aoe2-pilot audit runs/arena-first --feudal

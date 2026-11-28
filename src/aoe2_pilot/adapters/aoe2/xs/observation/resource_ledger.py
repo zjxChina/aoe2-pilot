@@ -46,8 +46,8 @@ def observed_debit(command, pair, resource, code):
     return paid
 
 
-def resource_ledger(snapshot, samples, commands):
-    oldest = snapshot.game_s - LEDGER_GAME_SECONDS
+def resource_ledger(snapshot, samples, commands, *, window_game_s=LEDGER_GAME_SECONDS):
+    oldest = snapshot.game_s - window_game_s
     history = [sample for sample in samples if oldest <= sample.game_s < snapshot.game_s] + [snapshot]
     opening, current = stocks(history[0]), stocks(snapshot)
     incomes = {resource: Counter() for resource in SOURCES}

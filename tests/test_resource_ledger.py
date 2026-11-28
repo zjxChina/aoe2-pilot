@@ -1,16 +1,92 @@
 from dataclasses import replace
+import json
 import unittest
+
+from PIL import Image
 
 from aoe2_pilot.adapters.aoe2.xs.trials.feudal_goal import feudal_prompt
 from aoe2_pilot.adapters.aoe2.xs.bridge.xs_bridge import encode
 from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
 from aoe2_pilot.adapters.aoe2.xs.observation.resource_ledger import resource_ledger
+from aoe2_pilot.adapters.aoe2.xs.observation.turn_observation import describe_feudal_turn, observe_turn
 from aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch import command_from
 from aoe2_pilot.adapters.aoe2.xs.observation.workforce import resource_allocation, workforce_context
 from xs_fixtures import entity, sample
 
 
 class ResourceLedgerTests(unittest.TestCase):
+    def test_economy_distinguishes_old_jobs_from_confirmed_sources_and_tracks_transfer(self):
+        deer = dict(entity(51, "hunt", food=40), predator=False)
+        farm = dict(entity(52, "farm"), build_points=15, required_points=15, hit_points=480, max_hit_points=480)
+        unfinished = dict(farm, id=53, build_points=3, hit_points=96)
+        tree = entity(54, "wood", wood=100)
+        hunter = entity(21, action=609, target=51)
+        farmer = entity(22, action=609, target=52)
+        prior = sample(98, deer, farm, unfinished, tree, hunter, farmer)
+        before = sample(100, farm, unfinished, tree, hunter, farmer)
+        after = sample(102, farm, unfinished, tree, dict(hunter, target=54), farmer)
+        order = dict(action="gather", resource="wood", target=54, actors=[21], game_s=101)
+        for snap, history, commands in ((before, [prior], []), (after, [prior, before], [order])):
+            view = observe_turn(snap, Image.new("RGB", (1616, 909)), history, (), commands,
+                                feudal_trial=True, map_actions=True)
+            observation = describe_feudal_turn(view, history, commands, (), {}, None, post_feudal=False)
+            rows = observation.allocation["resources"]
+            expected = {"farm_target_confirmed": [22]}
+            if snap is before:
+                expected["source_unconfirmed"] = [21]
+            self.assertEqual(rows["food"]["worker_source_status"], expected)
+            options = observation.allocation["resource_report"]["food"]
+            self.assertEqual((options["farms_open_in_view"], options["farms_in_construction"],
+                              options["farms_occupied"]), (0, 1, 1))
+            if snap is after:
+                self.assertEqual(rows["wood"]["worker_source_status"], {"resource_target_confirmed": [21]})
+                dispatch = observation.allocation["recent_gather_order"]
+                self.assertEqual(dispatch["previous_recorded_jobs"], {"food": [21]})
+                self.assertEqual(dispatch["current_target_matches"], [21])
+
+    def test_explicit_resource_must_match_the_kind_or_its_stock(self):
+        sheep = entity(51, "livestock", food=100)
+        deer = dict(entity(52, "hunt", food=100), predator=False)
+        worker = entity(21)
+        snapshot = sample(100, sheep, deer, worker)
+        for target, kind in (("F51", "livestock"), ("D52", "hunt")):
+            answer = dict(action="gather", target=target, actors=[21])
+            for resource in ("food", kind):
+                with self.subTest(target=target, resource=resource):
+                    order = parse_decision(dict(answer, resource=resource), snapshot.entities,
+                                           map_actions=True, feudal=True)
+                    self.assertEqual(order["resource"], kind)
+                    self.assertEqual(command_from(order, snapshot, snapshot), 1)
+            unrelated = "hunt" if kind == "livestock" else "livestock"
+            with self.assertRaisesRegex(ValueError, "与所声明"):
+                parse_decision(dict(answer, resource=unrelated), snapshot.entities, map_actions=True, feudal=True)
+
+    def test_economy_prompt_surfaces_recent_observed_income_in_every_research_state(self):
+        food = entity(51, "berries", food=100)
+        gold = entity(52, "gold", wood=100)
+        worker = entity(21, action=609, target=51, food=10)
+        miner = dict(entity(22, action=609, target=52), gold=10)
+        earlier = replace(sample(50, food, gold, worker, miner, food=100), minerals={"gold": 20})
+        outside_window = replace(sample(51, food, gold, dict(worker, food=0), miner, food=110), minerals={"gold": 20})
+        before = replace(sample(99, food, gold, dict(worker, food=0), miner, food=110), minerals={"gold": 20})
+        after = replace(sample(100, food, gold, dict(worker, food=0), dict(miner, gold=0), food=110),
+                        minerals={"gold": 30}, age=0, feudal_state=2)
+        history = [earlier, outside_window, before]
+        for state in (1, 2, 4):
+            with self.subTest(state=state):
+                current = replace(after, feudal_state=state)
+                view = observe_turn(current, Image.new("RGB", (1616, 909)), history, (), (),
+                                    feudal_trial=True, map_actions=True)
+                observation = describe_feudal_turn(view, history, (), (), {}, None, post_feudal=False)
+                prompt = feudal_prompt(current, [], {}, [], None, research_queue=observation.research_queue,
+                                       allocation=observation.allocation)
+                line = next(line for line in prompt.splitlines() if line.startswith("当前调配表："))
+                economy = json.loads(line.removeprefix("当前调配表："))
+                self.assertEqual(economy["window_game_s"], 1)
+                self.assertEqual({kind: (row["workers"], row["income_seen"]) for kind, row in economy["resources"].items()},
+                                 {"food": (1, 0), "wood": (0, 0), "gold": (1, 10), "stone": (0, 0)})
+                self.assertNotIn("研发期间经济：", prompt)
+
     def test_economy_prompts_surface_observed_training_spending_in_both_phases(self):
         center = entity(61, "town_center")
         before = sample(100, center, food=420)
@@ -19,13 +95,13 @@ class ResourceLedgerTests(unittest.TestCase):
                         villager_food_cost=40)
         orders = [dict(action="train", sequence=3, game_s=101, target=61)]
         ledger = resource_ledger(after, [before], orders)
+        allocation = resource_allocation(workforce_context(after, [before]), ledger, [])
 
         self.assertEqual(command_from(dict(action="train", target=61), after, after), 2)
         for post_feudal in (False, True):
             with self.subTest(post_feudal=post_feudal):
-                prompt = feudal_prompt(after, orders, {}, [], None, economy=ledger, post_feudal=post_feudal)
-                self.assertIn("确认入库 0，确认训练支出 40，实际库存净变动 -40", prompt)
-                self.assertIn("新人可接的工作", prompt)
+                prompt = feudal_prompt(after, orders, {}, [], None, allocation=allocation, post_feudal=post_feudal)
+                self.assertIn('"net": -40, "income_seen": 0, "spending_seen": 40, "spending_by_action": {"train": 40}', prompt)
                 self.assertNotIn("再排一名村民", prompt)
 
     def test_matches_farmer_delivery_and_accounts_for_training_once(self):
@@ -44,9 +120,10 @@ class ResourceLedgerTests(unittest.TestCase):
         self.assertEqual(food["spending_by_action"], {"train": 50})
         self.assertEqual(food["unattributed_net_change"], 0)
         self.assertEqual(totals["farms_with_current_worker"], 1)
-        prompt = feudal_prompt(end, commands, {}, [], None, economy=totals)
-        self.assertIn('"resource_ledger"', prompt)
-        self.assertIn('"current_stock": 359', prompt)
+        allocation = resource_allocation(workforce_context(end, []), totals, [])
+        prompt = feudal_prompt(end, commands, {}, [], None, allocation=allocation)
+        self.assertIn('"stock": 359', prompt)
+        self.assertIn('"spending_by_action": {"train": 50}', prompt)
         self.assertNotIn("can_research_now", prompt)
         self.assertNotIn("还差", prompt)
 
@@ -77,7 +154,7 @@ class ResourceLedgerTests(unittest.TestCase):
         self.assertEqual(allocation["resources"]["stone"]["worker_ids"], [21])
         self.assertEqual(allocation["resources"]["stone"]["current_targets"], [])
         self.assertEqual(allocation["resources"]["stone"]["net"], 20)
-        prompt = feudal_prompt(after, orders, {}, descriptions, None, economy=ledger, workforce=workforce,
+        prompt = feudal_prompt(after, orders, {}, descriptions, None, workforce=workforce,
                                allocation=allocation)
         self.assertIn('"current_targets": ["B51", "P62"]', prompt)
 
@@ -90,7 +167,7 @@ class ResourceLedgerTests(unittest.TestCase):
             parse_decision(dict(proposed, target="S41"), after.entities, feudal=True, map_actions=True)
 
         rejected = resource_allocation(workforce, ledger, descriptions, rejected_targets={62})["resources"]["food"]
-        self.assertEqual(rejected["current_targets"], ["B51"])
+        self.assertEqual(rejected["current_targets"], ["B51", "P62"])
         self.assertEqual(rejected["recently_rejected_targets"], ["P62"])
 
     def test_whole_group_reassignment_keeps_the_model_order_and_xs_limit(self):

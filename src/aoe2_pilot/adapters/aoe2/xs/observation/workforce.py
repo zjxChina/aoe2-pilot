@@ -4,6 +4,8 @@ from itertools import chain
 from math import dist
 
 from ..bridge.xs_bridge import LABELS, SOURCES, STOCK_BY_SOURCE, available_worker, idle
+from ..trials.build_evidence import DROP_OFFS, complete
+from .game_observation import RESOURCE_QUANTITY
 
 
 STALL_SECONDS = 20
@@ -58,8 +60,55 @@ def workforce_context(snapshot, samples):
     groups, other = gathering_workers(snapshot, samples, workers)
     return dict(total=len(workers), gathering_by_resource={resource: len(ids) for resource, ids in groups.items()},
                 gatherer_ids_by_resource=groups, other_or_unknown=other,
+                carried_by_resource={resource: sum(row.get(resource, 0) for row in workers.values())
+                                     for resource in SOURCES},
                 idle_ids=sorted(ident for ident, worker in workers.items() if idle(worker)),
                 stalled_ids=sorted(stalled), stall_window_game_s=snapshot.game_s - recent[0].game_s)
+
+
+def work_source_status(snapshot, resource, worker_ids):
+    """Check the source separately from the worker's recorded role."""
+    status = {}
+    for ident in worker_ids:
+        worker = snapshot.entities[ident]
+        target = snapshot.entities.get(worker["target"], {})
+        secondary = snapshot.entities.get(worker.get("secondary_target"), {})
+        kind = target.get("kind")
+        quantity = RESOURCE_QUANTITY.get(kind)
+        if worker.get(resource, 0) > 0 and any(
+            row.get("kind") in DROP_OFFS[resource] and (row["kind"] == "town_center" or complete(row))
+            for row in (target, secondary)
+        ):
+            state = "returning_to_dropoff"
+        elif kind == "farm" and resource == "food" and complete(target):
+            state = "farm_target_confirmed"
+        elif kind in SOURCES[resource] and quantity and target[quantity] > 0:
+            state = "resource_target_confirmed"
+        elif kind in SOURCES[resource] and quantity:
+            state = "target_depleted"
+        else:
+            state = "source_unconfirmed"
+        status.setdefault(state, []).append(ident)
+    return status
+
+
+def recent_dispatch(snapshot, samples, commands, *, window_game_s):
+    order = next((command for command in reversed(commands) if command["action"] == "gather"
+                  and 0 <= snapshot.game_s - command["game_s"] <= window_game_s), None)
+    if order is None:
+        return None
+    actors = order["actors"]
+    before = next((view for view in reversed(samples) if view.game_s < order["game_s"]), None)
+    previous = {}
+    if before is not None and order["game_s"] - before.game_s <= 5:
+        workers = {actor: before.entities[actor] for actor in actors
+                   if before.entities.get(actor, {}).get("kind") == "worker"}
+        groups, _ = gathering_workers(before, samples, workers)
+        previous = {resource: ids for resource, ids in groups.items() if ids}
+    return dict(game_s=order["game_s"], requested_resource=order["resource"], accepted_actors=actors,
+                current_target_matches=[actor for actor in actors
+                                        if snapshot.entities.get(actor, {}).get("target") == order["target"]],
+                previous_recorded_jobs=previous)
 
 
 def resource_allocation(workforce, economy, descriptions, *, rejected_targets=()):
@@ -71,14 +120,18 @@ def resource_allocation(workforce, economy, descriptions, *, rejected_targets=()
     for row in descriptions:
         kind = row["kind"]
         resource = STOCK_BY_SOURCE.get(kind)
-        if resource is None or (kind == "farm" and row.get("work_state") != "open"):
+        if resource is None or (kind == "farm" and (row.get("work_state") != "open" or row.get("on_screen") is False)):
             continue
-        destinations = rejected if row["id"] in rejected_targets else candidates
-        destinations[resource].append(f"{LABELS[kind]}{row['id']}")
+        tag = f"{LABELS[kind]}{row['id']}"
+        candidates[resource].append(tag)
+        if row["id"] in rejected_targets:
+            rejected[resource].append(tag)
     rows = {}
     for resource, balance in economy["resources"].items():
         rows[resource] = dict(stock=balance["current_stock"], net=balance["net_change"],
                               income_seen=balance["observed_income"], spending_seen=balance["observed_spending"],
+                              spending_by_action=balance.get("spending_by_action", {}),
+                              carried_unbanked=workforce.get("carried_by_resource", {}).get(resource),
                               workers=counts.get(resource, 0), worker_ids=worker_ids.get(resource, []),
                               current_targets=candidates[resource])
         if rejected[resource]:
@@ -93,7 +146,5 @@ def dispatch_descriptions(descriptions, allocation):
     for row in descriptions:
         if row["tag"] in rejected:
             row = dict(row, dispatch_status="recently_rejected")
-            if row.get("work_state") == "open":
-                row["work_state"] = "no_worker_observed"
         rows.append(row)
     return rows

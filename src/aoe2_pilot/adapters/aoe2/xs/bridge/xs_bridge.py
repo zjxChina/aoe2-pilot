@@ -172,6 +172,7 @@ def decode(data, token):
                                   hit_points=wood / 1000, max_hit_points=food / 1000)
             if label == "hunt":
                 row_entity["predator"] = extra == PREDATOR_CLASS
+                row_entity["life_state"] = {1: "alive", 2: "dead"}.get(action, "unknown")
             entities[unit] = row_entity
         else:
             return None

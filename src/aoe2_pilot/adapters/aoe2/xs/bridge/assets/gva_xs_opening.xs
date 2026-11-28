@@ -66,6 +66,24 @@ bool openingHuntable(int unit = -1, int unitClass = -1) {
             xsGetUnitOwner(unit) == 0 && xsGetUnitAttributeHeld(unit, cAttributeFood) > 0);
 }
 
+bool openingInView(vector point = cInvalidVector, vector view = cInvalidVector) {
+    float dx = xsVectorGetX(view) - xsVectorGetX(point);
+    float dy = xsVectorGetY(view) - xsVectorGetY(point);
+    return (dx >= -18.0 && dx <= 18.0 && dy >= -18.0 && dy <= 18.0);
+}
+
+bool openingFarmTarget(int unit = -1) {
+    if (xsGetUnitOwner(unit) != 1 ||
+        openingInView(xsGetUnitPosition(unit), xsUnsyncGetViewPosition(1)) == false) {
+        return (false);
+    }
+    float required = xsGetUnitAttribute(unit, cTrainTime);
+    float maximum = xsGetUnitAttribute(unit, cHitpoints);
+    float buildPoints = xsGetUnitProperty(unit, cUnitBuildpoints, 0) + 0.01;
+    float hitPoints = xsGetUnitProperty(unit, cUnitHitpoints, 0) + 0.01;
+    return ((required > 0.0 && buildPoints >= required) || (maximum > 0.0 && hitPoints >= maximum));
+}
+
 bool openingResource(int unit = -1) {
     if (xsDoesUnitExist(unit) == false || xsUnsyncIsUnitVisible(unit, false, 1) == false) {
         return (false);
@@ -75,7 +93,7 @@ bool openingResource(int unit = -1) {
     int owner = xsGetUnitOwner(unit);
     return ((owner == 0 || owner == 1) &&
             (unitClass == cTreeClass || unitClass == cForageBushClass || unitClass == cLivestockClass ||
-             unitClass == cGoldMine || unitClass == cStoneMineClass || objectId == openingFarm ||
+             unitClass == cGoldMine || unitClass == cStoneMineClass ||
              objectId == openingGoldMine || objectId == openingStoneMine || openingHuntable(unit, unitClass)));
 }
 
@@ -217,13 +235,21 @@ void openingRead() {
     lastCommandSecond = openingSecond;
     lastCode = 3;
     if (verb == 1 || verb == 5) {
-        if (count < 1 || count > 6 || openingResource(target) == false) {
+        bool farm = (xsDoesUnitExist(target) && xsGetUnitObjectId(target) == openingFarm);
+        if (farm && (count != 1 || openingFarmTarget(target) == false)) {
+            lastCode = 14;
+            return;
+        }
+        if (farm == false && (count < 1 || count > 6 || openingResource(target) == false)) {
             return;
         }
         xsArrayResizeInt(selected, count);
         for (j = 0; < count) {
             int actor = xsArrayGetInt(requested, j);
             if (openingActor(actor, verb == 5) == false) {
+                if (farm) {
+                    lastCode = 15;
+                }
                 return;
             }
             for (k = 0; < j) {
@@ -304,19 +330,18 @@ void openingResourceRow(int unit = -1, int kind = 0, vector point = cInvalidVect
     } else if (kind == 22) {
         int unitClass = xsGetUnitClass(unit);
         if (openingHuntable(unit, unitClass)) {
-            openingRow(kind, unit, xsGetUnitObjectId(unit), 0, -1, 0,
+            int lifeState = 2;
+            float hp = xsGetUnitProperty(unit, cUnitHitpoints, 0);
+            if (hp > 0.0) {
+                lifeState = 1;
+            }
+            openingRow(kind, unit, xsGetUnitObjectId(unit), lifeState, -1, 0,
                        xsGetUnitAttributeHeld(unit, cAttributeFood), point, unitClass);
         }
     } else {
         openingRow(kind, unit, xsGetUnitObjectId(unit), 0, -1,
                    xsGetUnitAttributeHeld(unit, cAttributeWood), xsGetUnitAttributeHeld(unit, cAttributeFood), point);
     }
-}
-
-bool openingInView(vector point = cInvalidVector, vector view = cInvalidVector) {
-    float dx = xsVectorGetX(view) - xsVectorGetX(point);
-    float dy = xsVectorGetY(view) - xsVectorGetY(point);
-    return (dx >= -18.0 && dx <= 18.0 && dy >= -18.0 && dy <= 18.0);
 }
 
 void openingResources(int ids = -1, int kind = 0, vector view = cInvalidVector) {
