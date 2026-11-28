@@ -18,7 +18,8 @@ class ActionCheckError(ValueError):
 
 def record_action_feedback(recent, log, turn, frame_id, observed, request, facts_from_snapshot, *, current, stage,
                            reason_code, message, decision=None, delivery="not_sent", receipt_status="not_applicable",
-                           receipt_code=None, receipt_game_s=None, sequence=None, effect=None, details=None):
+                           receipt_code=None, receipt_game_s=None, sequence=None, effect=None, details=None,
+                           action_id=None):
     resolved = decision or {}
     result = dict(turn=turn, frame=frame_id, observation_game_s=observed.game_s, view_request=observed.view_request,
                   game_s=current.game_s, action=resolved.get("action", request["action"]), requested_target=request.get("target"),
@@ -36,6 +37,8 @@ def record_action_feedback(recent, log, turn, frame_id, observed, request, facts
         result.update(sequence=sequence, receipt_code=receipt_code, receipt_game_s=receipt_game_s)
     if effect is not None:
         result["effect"] = effect
+    if action_id is not None:
+        result["action_id"] = action_id
     if details is not None:
         result["details"] = details
     append(log, dict(event="action_feedback", **result))

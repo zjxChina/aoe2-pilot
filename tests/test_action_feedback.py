@@ -124,10 +124,11 @@ class TrainingFeedbackTests(unittest.TestCase):
     def dispatch(self, collector, commands):
         view = SimpleNamespace(snapshot=self.observed, image=Mock(), annotated=Mock())
         with patch("aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch.publish") as publish:
-            dispatch_command(self.output, self.output, collector, 1, 2, self.decision, view, turn=8, log=self.log,
-                             commands=commands, action_failures=[], feudal_trial=True,
-                             feedback=self.recorder(self.request))
+            result = dispatch_command(self.output, self.output, collector, 1, 2, self.decision, view, turn=8,
+                                      log=self.log, commands=commands, action_failures=[], feudal_trial=True,
+                                      feedback=self.recorder(self.request))
             publish.assert_called_once()
+            return result
 
     def test_accepted_receipt_and_later_birth_are_separate_observations(self):
         receipt = {"sequence": 1, "code": 2, "game_s": 103}
@@ -154,8 +155,8 @@ class TrainingFeedbackTests(unittest.TestCase):
         collector.wait.side_effect = TimeoutError("no receipt")
         collector.samples.return_value = [self.observed]
         commands = []
-        with self.assertRaises(TimeoutError):
-            self.dispatch(collector, commands)
+        result = self.dispatch(collector, commands)
+        self.assertEqual((result["delivery"], result["receipt_status"]), ("sent", "unknown"))
         feedback = self.recent[-1]
         self.assertEqual((feedback["delivery"], feedback["receipt_status"]), ("sent", "unknown"))
         self.assertEqual(feedback["reason_code"], "receipt_timeout")

@@ -1,0 +1,40 @@
+"""Normalize model replies and run a short sequence against one observation."""
+
+from ..actions.action_protocol import require_decision_action
+
+
+MAX_BATCH_ACTIONS = 3
+BATCH_ACTIONS = {"gather", "assign_farm", "build", "train", "research_feudal", "research_castle", "scout", "camera"}
+
+
+def decision_actions(answer, *, allow_batch=False):
+    action = require_decision_action(answer)
+    if action != "batch":
+        return (answer,)
+    if not allow_batch:
+        raise ValueError("当前模式不支持批次，请提交单条动作。")
+    actions = answer.get("actions")
+    if not isinstance(actions, list) or not 1 <= len(actions) <= MAX_BATCH_ACTIONS:
+        raise ValueError("actions 必须包含一到三条动作。")
+    for index, request in enumerate(actions):
+        name = require_decision_action(request)
+        if name not in BATCH_ACTIONS:
+            raise ValueError(f"第 {index + 1} 条动作 {name} 不能放在批次中，请单独提交。")
+        if name == "camera" and index != len(actions) - 1:
+            raise ValueError("camera 必须是批次最后一条。请把需要新视野的动作留在待办。")
+    return tuple(actions)
+
+
+def action_id(turn, index):
+    return f"{turn}.{index}"
+
+
+def run_batch(actions, turn, execute, skipped):
+    """Continue independent steps unless the executor requests a fresh observation or stops."""
+    boundary = None
+    for index, request in enumerate(actions, 1):
+        ident = action_id(turn, index)
+        if boundary is not None:
+            skipped(request, ident, boundary)
+        else:
+            boundary = execute(request, ident)

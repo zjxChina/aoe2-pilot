@@ -101,11 +101,14 @@ def retain_view_reason(decision, answer):
     return decision
 
 
-def remember_decision_reason(recent, answer, turn, game_s):
+def remember_decision_reason(recent, answer, turn, game_s, *, action_id=None):
     """Retain the model's words even when it chooses a different immediate action."""
     action, reason = answer.get("action"), answer.get("reason")
     if isinstance(action, str) and isinstance(reason, str) and reason.strip():
-        recent.append(dict(turn=turn, game_s=game_s, action=action, reason=reason.strip()[:VIEW_REASON_LIMIT]))
+        note = dict(turn=turn, game_s=game_s, action=action, reason=reason.strip()[:VIEW_REASON_LIMIT])
+        if action_id is not None:
+            note["action_id"] = action_id
+        recent.append(note)
 
 
 def resource_search_context(snapshot, objects, look_options, history, *, intent=None, commands=()):

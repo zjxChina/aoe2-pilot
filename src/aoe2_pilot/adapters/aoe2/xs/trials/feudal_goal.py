@@ -26,6 +26,7 @@ ECONOMY_GOAL = "你是游戏 Agent，操作《帝国时代 II：决定版》蓝�
 RESEARCH_TOOL = ('\n{"action":"research_feudal","target":城镇中心编号,"reason":"依据"}。target 从本轮 town_center_production.centers 取 tag 或 id。'
                  'research_available 为 true 时才可尝试，游戏正常扣费和计时。')
 TOOLS = """\n每轮只返回一个JSON对象，reason用一句话。工具：
+需要连续执行当前视野中已经明确的独立操作时，可提交 {"action":"batch","actions":[一到三条完整动作]}，按你给的顺序逐条发令。不同村民的派工和建造可以一起提交。同一个村民或斥候本批只分配一次。后项不能依赖前项尚未完成的施工、出生或研发。camera 只能是最后一条；需要去新视野继续的事项写入待办。observe、auto_scout 和取消村民单独提交。
 {"action":"gather","actors":[村民ID],"resource":"food","target":"B10352","reassign":true,"reason":"依据"}。用于野生食物、木材、黄金和石料。resource 可省略，也可写与目标匹配的资源大类或具体类型。target 从本轮 current_targets 选标签，标注图只画其中一部分编号，approx_screen 提供画面坐标。每次最多发6人。整组改派可列出按优先顺序排列的完整名单。dispatch 记录请求、已发送和未发送的人选以及游戏回执。未发送的人由你在新画面重新决定。reassign 表示明确改派当前工作。
 {"action":"build","building":"mill","actors":[一名村民ID],"point":[地图X,地图Y],"reason":"依据"}。建筑可选 mill、lumber_camp、mining_camp、house、barracks、farm。自选 point 时可给资源建筑附上本轮同类 resource_id，工具据此估计交付效果。省略则由你说明用途。木材费用见 costs.building_wood。用原图选空地，用标注图白色十字确认中心坐标，允许半格。build 改变施工者的工作。房屋与资源营地占2×2格，兵营和农田3×3格。
 如果你决定在某片资源旁建磨坊、伐木场或采矿场，可以省略 point，让工具在你选中的区域找空地。给 resource_id 指定本轮可用的资源，尚未派工的资源区也能这样选。状态列出了工作区时，可用 site:"F1" 给采食区建磨坊、site:"W1" 给伐木区建伐木场、site:"gold" 或 site:"stone" 给对应矿区建采矿场。resource_id 与 site 二选一。工具只在当前画面内估计占地和交付距离，实际施工看游戏反馈。
@@ -39,7 +40,7 @@ TOOLS = """\n每轮只返回一个JSON对象，reason用一句话。工具：
 派工和建造按村民实际位置选目标。直线超过34格时，先评估是否值得转场，确认后可附 allow_long_travel:true 并写明用途。
 {"action":"observe","reason":"等待什么或重新核对什么"}
 任一动作可附 "food_plan":{"purpose":"待解决的食物问题","next_step":"你打算接下来做什么","review_when":"什么变化后回来核对"}。可附 planned_buildings 列出自己计划中尚未下令的建筑，下一轮按本局费用合计。只在需要跨轮续做时填写或更新；省略保留原计划，null 表示你决定结束。临时动作可与计划并存。
-需要跨轮办一件事时，任一动作可附 "pending_item":{"status":"active","purpose":"要解决的问题","next_step":"下一步或回查条件","site":"可选的资源区编号"}。只有一个事项，省略则保留。修改原事项时附 reason，暂缓用 deferred，完成用 completed，决定结束用 closed，均附 reason。可以一边执行其他动作一边更新事项。用新观察核对效果，收到命令不等于完成。
+本轮有明确的跨轮后续安排时，把它写在顶层 "pending_items":[{"status":"active","purpose":"要解决的问题","next_step":"下一步或回查条件","site":"可选的资源区编号"}]，尤其是切镜头后才能做的事。最多保留三条。新事项省略 id，修改已有事项使用返回的 id 并附 reason。暂缓用 deferred，确认完成用 completed，放弃用 closed。省略某事项会保留它。可以一边执行其他动作一边更新待办。
 W树、B浆果、F家畜、D猎物、G金矿、S石矿、V村民、T城镇中心、L伐木场、M磨坊、C采矿场、H住房、A兵营、P农田、E斥候。可对 D 使用 gather。hunt_with_retaliation_risk 中的活猎物会反击，普通采集命令会直接接近目标。资源只能使用当前列表里的编号。根据新画面和状态区分已发送、已施工、已完成。
 workforce 的 stalled_ids 是连续约20游戏秒无目标、无携带、位置未明显改变的村民，即使游戏 idle 为 false 也值得核对，改派时用 reassign。农田的 uncertain 表示可能有人在交粮或返回。研发期间仍可继续经营。
 按用途选址。建交付点先选接下来要持续采的林区、食物区或矿区，再比较是否需要新建筑。城镇中心收四种资源，采矿营地收金和石。可以先回查成片资源。农田靠交粮点，住房和兵营可找避开采食区与通路的空地。距离为直线格数。"""
@@ -136,7 +137,7 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
                   view_activity=None, site_review=None, food_plan=None, wood_area=None, food_area=None,
                   post_feudal=False, mining_areas=None, allocation=None, resource_stats=None,
                   production=None, farm_targets=(), action_summary=(), dropoff_comparisons=None,
-                  pending_item=None, mining_survey=None, castle_trial=False):
+                  pending_items=(), pending_feedback=(), mining_survey=None, castle_trial=False):
     castle_phase = castle_trial and snapshot.age >= 1
     structures = {}
     under_construction = {}
@@ -288,8 +289,10 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
                            "recent_gather_order 给出已接受的派工、派工前记录的岗位，以及本轮目标仍对应这条命令的人。"
                            + allocation_text)
     decision_focus = ""
-    if pending_item:
-        decision_focus += "\n你提出的未完成事项：" + json.dumps(pending_item, ensure_ascii=False)
+    if pending_items:
+        decision_focus += "\n你提出的未完成事项：" + json.dumps(pending_items, ensure_ascii=False)
+    if pending_feedback:
+        decision_focus += "\n待办更新结果：" + json.dumps(pending_feedback, ensure_ascii=False)
     decision_focus += site_review_feedback(site_review)
     latest_action = next((row for row in reversed(action_summary) if "delivery" in row), {})
     camera_action = latest_action.get("camera_action")

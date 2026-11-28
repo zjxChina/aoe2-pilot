@@ -55,7 +55,12 @@ def resume_history(args):
     search_intent = next((event["intent"] for event in reversed(events)
                           if event.get("event") == "resource_search_intent"), None)
     food_plan = next((event["plan"] for event in reversed(events) if event.get("event") == "food_plan"), None)
-    pending_item = next((event["item"] for event in reversed(events) if event.get("event") == "pending_item"), None)
+    pending_event = next((event for event in reversed(events)
+                          if event.get("event") in ("pending_items", "pending_item")), {})
+    pending_items = pending_event.get("items", {})
+    legacy_item = pending_event.get("item")
+    if legacy_item and legacy_item["status"] in ("active", "deferred"):
+        pending_items = {f"P{pending_event['turn']}-1": legacy_item}
     knowledge_plan = next((event["plan"] for event in reversed(events)
                            if event.get("event") in ("knowledge_lookup", "knowledge_plan_closed")), None)
     previous_work_areas = {resource: next((event[f"{resource}_area"] for event in reversed(events)
@@ -66,16 +71,20 @@ def resume_history(args):
     if last_answer:
         changed = any(event.get("event") == "food_plan" and event.get("turn") == last_answer["turn"]
                       and event["plan"] is not None for event in events)
-        last_model_choice = knowledge_choice(last_answer["answer"], last_answer.get("decision"), food_plan_changed=changed)
+        last_model_choice = [knowledge_choice(event["answer"], event.get("decision"), food_plan_changed=changed)
+                             for event in events if event.get("turn") == last_answer["turn"]
+                             and isinstance(event.get("answer"), dict)
+                             and event.get("event") not in ("build_pending", "build_site_review")]
     action_feedback = [{key: value for key, value in event.items() if key != "event"}
-                       for event in events if event.get("event") == "action_feedback"][-3:]
+                       for event in events if event.get("event") == "action_feedback"][-6:]
     decision_reasons = deque(maxlen=VIEW_HISTORY_LIMIT)
     for event in events:
-        if isinstance(event.get("answer"), dict):
-            remember_decision_reason(decision_reasons, event["answer"], event["turn"], event["game_s"])
+        if isinstance(event.get("answer"), dict) and event.get("event") not in ("build_pending", "build_site_review"):
+            remember_decision_reason(decision_reasons, event["answer"], event["turn"], event["game_s"],
+                                     action_id=event.get("action_id"))
     return (token, confirmed, history, next_turn, commands, last_model_choice,
             auto_scout_result, resource_views, search_intent, food_plan, previous_work_areas, knowledge_plan,
-            action_feedback, decision_reasons, pending_item)
+            action_feedback, decision_reasons, pending_items, pending_event.get("feedback", ()))
 
 
 def audit(output, build_dropoffs=False, feudal=False, *, castle=False):

@@ -19,7 +19,7 @@ from ..trials.records import append
 from .production import town_center_production
 from .resource_ledger import food_budget, resource_ledger
 from .resource_report import dropoff_comparisons, dropoff_focus, mining_survey_feedback, resource_report
-from .pending_item import pending_item_view
+from .pending_item import pending_item_view, pending_sites
 from .work_area import WORK_AREAS, resource_work_area, summarize_work_areas
 from .workforce import dispatch_descriptions, recent_dispatch, resource_allocation, work_source_status, workforce_context
 from ..bridge.xs_bridge import Snapshot
@@ -167,7 +167,8 @@ def prepare_model_images(view, evidence, output, *, feudal_trial, building_trial
 def prepare_feudal_prompt(view, context, evidence, commands, previous_error, *,
                           action_failures, auto_scout_result, resource_views, search_intent,
                           pending_site_review, food_plan, last_model_choice, post_feudal, log, turn,
-                          knowledge_plan=None, action_feedback=(), decision_reasons=(), pending_item=None,
+                          knowledge_plan=None, action_feedback=(), decision_reasons=(), pending_items=None,
+                          pending_feedback=(),
                           samples=(), castle_trial=False):
     observed, capture_size = view.snapshot, view.capture_size
     descriptions, look_options, last_camera = view.descriptions, view.look_options, view.last_camera
@@ -183,8 +184,9 @@ def prepare_feudal_prompt(view, context, evidence, commands, previous_error, *,
                                  castle_not_ready=castle_trial and observed.age == 1 and observed.castle_state == 0)
     action_feedback = observed_action_feedback(view, context, commands, action_feedback, samples=samples)
     action_summary = recent_action_summary(commands, action_feedback, decision_reasons)
-    item_view = pending_item_view(pending_item, [site for row in report.values() for site in row["sites"]]
-                                  + context.survey_sites)
+    sites = pending_sites(context)
+    item_view = [dict(view, id=ident) for ident, item in (pending_items or {}).items()
+                 if (view := pending_item_view(item, sites)) is not None]
     recent_failures = list(action_failures)
     descriptions = dispatch_descriptions(descriptions, context.allocation)
     search = resource_search_context(observed, descriptions, look_options, resource_views,
@@ -204,7 +206,8 @@ def prepare_feudal_prompt(view, context, evidence, commands, previous_error, *,
                            mining_areas={resource: context.work_areas[resource] for resource in ("gold", "stone")
                                          if resource in context.work_areas},
                            post_feudal=post_feudal, allocation=context.allocation, resource_stats=resource_stats,
-                           dropoff_comparisons=comparisons, pending_item=item_view, mining_survey=mine_review,
+                           dropoff_comparisons=comparisons, pending_items=item_view, pending_feedback=pending_feedback,
+                           mining_survey=mine_review,
                            castle_trial=castle_trial)
     append(log, dict(event="food_observation", turn=turn, game_s=observed.game_s,
                      knowledge_cards=cards_for_context(cards, knowledge_plan), knowledge_plan=knowledge_plan,
@@ -214,7 +217,8 @@ def prepare_feudal_prompt(view, context, evidence, commands, previous_error, *,
                      resource_allocation=context.allocation, visible_resource_stats=resource_stats,
                      costs=observed.cost_context(),
                      recent_build_sites=context.placements, recent_action_failures=recent_failures,
-                     recent_action_feedback=action_feedback, action_summary=action_summary, pending_item=item_view,
+                     recent_action_feedback=action_feedback, action_summary=action_summary, pending_items=item_view,
+                     pending_feedback=pending_feedback,
                      workforce=context.workforce,
                      auto_scout_result=auto_scout_result, camera_steps=look_options, last_camera=last_camera,
                      resource_search=search, research_queue=context.research_queue,

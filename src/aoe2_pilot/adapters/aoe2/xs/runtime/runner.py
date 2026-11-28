@@ -9,15 +9,16 @@ import time
 from ..bridge.installer import OPENING_SCENES
 from ..trials.build_evidence import evaluate_build
 from ..actions.action_feedback import ActionCheckError, TRACKED_ACTIONS, record_action_feedback
-from ..actions.command_dispatch import command_from, dispatch_command, partial_gather_dispatch
-from ..actions.command_dispatch import record_action_failure, resource_to_recheck
+from ..actions.command_dispatch import dispatch_command, partial_gather_dispatch, record_action_failure
+from ..actions.action_preflight import check_batch_conflicts, require_current_view, validate_action
 from ..trials.records import append, resume_history
 from ..bridge.xs_bridge import Collector, prepared_token
-from ..actions.action_protocol import parse_decision, require_decision_action
+from ..actions.action_protocol import parse_decision
 from ..observation.economy_knowledge import knowledge_choice
 from ..observation.action_evidence import action_facts
 from ..trials.smoke_trial import evaluate, smoke_prompt
 from .knowledge_decision import KnowledgeDecision
+from .action_batch import decision_actions, run_batch
 
 
 def window_matches(first, current):
@@ -41,7 +42,7 @@ def starting_workers(snapshot, *, feudal, expected_civ=None):
 def play(args, collector, model, initial_snapshot, deadline, *,
          initial, sequence=0, first_turn=1, commands=None, last_model_choice=None, auto_scout_result=None,
          resource_views=(), search_intent=None, food_plan=None, previous_work_areas=None, economy_start=None,
-         knowledge_plan=None, recent_action_feedback=(), recent_decision_reasons=(), pending_item=None):
+         knowledge_plan=None, recent_action_feedback=(), recent_decision_reasons=(), pending_items=None, pending_feedback=()):
     from aoe2_pilot.adapters.aoe2.live_capture import capture_window
     from aoe2_pilot.core.clock import SystemClock
     from aoe2_pilot.core.model import ModelImage
@@ -50,8 +51,8 @@ def play(args, collector, model, initial_snapshot, deadline, *,
     from aoe2_pilot.adapters.windows.wgc import system_dpi_context
     from ..actions.auto_scout import enable_auto_scout
     from ..trials.build_goal import build_prompt, pending_dropoffs
-    from ..actions.map_action_checks import build_site_review, map_command, needs_site_review, site_context
-    from ..actions.build_site import BASE_BUILDINGS, EXTRA_OCCUPANCY_BUILDINGS, better_base_site, resolve_build_site
+    from ..actions.map_action_checks import build_site_review, needs_site_review, site_context
+    from ..actions.build_site import BASE_BUILDINGS, better_base_site, resolve_build_site
     from ..actions.train_queue import cancel_villager
     from ..observation.economy_knowledge import load_economy_knowledge
     from ..trials.feudal_economy import evaluate_economy
@@ -60,8 +61,8 @@ def play(args, collector, model, initial_snapshot, deadline, *,
     from ..observation.food_transition import update_food_plan
     from ..observation.game_observation import VIEW_HISTORY_LIMIT, remember_decision_reason, retain_view_reason
     from ..observation.game_observation import update_resource_search_intent
-    from ..observation.pending_item import update_pending_item
-    from ..trials.placement_feedback import pending_duplicate
+    from ..observation.pending_item import pending_sites, update_pending_items
+    from ..trials.placement_feedback import pending_duplicate, recent_placements
     from ..observation.turn_observation import describe_feudal_turn, observe_turn, prepare_feudal_prompt, prepare_model_images
 
     clock = SystemClock()
@@ -75,7 +76,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
     game_window = None
     previous_error = None
     action_failures = deque(maxlen=3)
-    action_feedback = deque(recent_action_feedback, maxlen=3)
+    action_feedback = deque(recent_action_feedback, maxlen=6)
     decision_reasons = deque(recent_decision_reasons, maxlen=VIEW_HISTORY_LIMIT)
     commands = [] if commands is None else list(commands)
     uncertain_cancel = next((item.get("game_s") for item in reversed(action_feedback)
@@ -90,7 +91,8 @@ def play(args, collector, model, initial_snapshot, deadline, *,
         knowledge_decision = KnowledgeDecision(load_economy_knowledge(), knowledge_plan)
     assessments = None
     model_timeouts = 0
-    pending_site_review = None
+    site_reviews = {}
+    pending_items = dict(pending_items or {})
     resolver = WindowCapture(Win32CaptureBackend(), clock)
     stop = "time_budget"
 
@@ -98,6 +100,173 @@ def play(args, collector, model, initial_snapshot, deadline, *,
         return dict(target=target, **enable_auto_scout(
             collector, target, frame_capture, clock=clock, deadline=deadline,
             recapture=partial(capture_window, args, clock), clicker=DpiClicker()))
+
+    def recorder(request, ident):
+        return partial(record_action_feedback, action_feedback, log, turn, frame.frame_id,
+                       observed, request, partial(action_facts, request), action_id=ident)
+
+    def skip_step(request, ident, boundary):
+        recorder(request, ident)(current=collector.samples()[-1], stage="batch", reason_code=boundary,
+                                 message="本批已停止，未尝试该动作。", delivery="not_attempted")
+
+    def check_window():
+        with system_dpi_context():
+            window = resolver.resolve(WindowSpec(handle=game_window.handle))
+        if not window_matches(game_window, window):
+            raise ActionCheckError("window_changed", "游戏窗口或客户区发生变化，请求未发送。")
+
+    def execute_step(request, ident):
+        nonlocal sequence, previous_error, auto_scout_result, uncertain_cancel, search_intent, assessments, stop, end_run
+        name = request["action"]
+        tracked = name in TRACKED_ACTIONS or (feudal_trial and name == "scout")
+        feedback = recorder(request, ident) if tracked else None
+        decision = None
+        current = collector.samples()[-1]
+        metadata = dict(turn=turn, action_id=ident, frame=frame.frame_id, game_s=observed.game_s,
+                        elapsed_s=round(time.monotonic() - requested, 3), answer=request)
+        if feudal_trial:
+            remember_decision_reason(decision_reasons, request, turn, observed.game_s, action_id=ident)
+            choices.append(knowledge_choice(request, food_plan_changed=food_plan_changed))
+        try:
+            require_current_view(observed, current)
+            if time.monotonic() >= deadline or (post_feudal and current.game_s >= economy_end):
+                raise ActionCheckError("time_budget", "本局执行预算已用完。")
+            placements = economy_observation.placements if feudal_trial else ()
+            if name == "build" and sent:
+                placements = recent_placements(current, collector.samples(), commands)
+            if feudal_trial:
+                decision = resolve_build_site(request, view.targets, observed, view.capture_size,
+                                              economy_observation.work_areas, placements, samples=samples)
+            if decision is None:
+                decision = parse_decision(request, view.targets, map_actions=map_actions, feudal=feudal_trial,
+                                          castle=castle_trial,
+                                          survey_sites=economy_observation.survey_sites if feudal_trial else (),
+                                          farm_targets=economy_observation.farm_targets if feudal_trial else (),
+                                          camera_steps=view.look_options)
+            decision["action_id"] = ident
+            if decision.get("remaining_actors"):
+                decision["dispatch"] = partial_gather_dispatch(decision)
+            if feudal_trial:
+                choices[-1] = knowledge_choice(request, decision, food_plan_changed=food_plan_changed)
+                decision = retain_view_reason(decision, request)
+                declared = update_resource_search_intent(request, search_intent, observed.game_s)
+                if declared != search_intent:
+                    search_intent = declared
+                    append(log, dict(event="resource_search_intent", turn=turn, game_s=observed.game_s, intent=search_intent))
+            if name == "observe":
+                append(log, dict(metadata, decision=decision))
+                time.sleep(1)
+                return None
+            if name == "auto_scout":
+                if not (auto_scout_result and auto_scout_result["status"] == "sent_unconfirmed"
+                        and auto_scout_result["target"] == decision["target"]):
+                    auto_scout_result = enable_scout(decision["target"], captured)
+                append(log, dict(metadata, event="auto_scout", source="model", decision=decision, result=auto_scout_result))
+                return None
+            if name == "finish":
+                if not evidence["verified"]:
+                    raise ValueError("伐木场的交付还未核实")
+                pending = pending_dropoffs(evidence, observed.game_s)
+                if pending:
+                    raise ValueError("已开工建筑尚待施工或交付反馈：" + "、".join(pending))
+                assessments = decision["assessments"]
+                append(log, dict(metadata, decision=decision))
+                stop, end_run = "extensions_assessed", True
+                return stop
+            if name == "cancel_villager":
+                target = decision["target"]
+                if target != economy_observation.production.get("cancel_villager_target"):
+                    raise ActionCheckError("villager_queue_unconfirmed", "本轮没有可确认的村民取消项。")
+                outcome = cancel_villager(collector, target, observed, captured, clock=clock, deadline=deadline,
+                                          recapture=partial(capture_window, args, clock), clicker=DpiClicker())
+                current = collector.samples()[-1]
+                status = outcome["status"]
+                if status == "confirmed":
+                    confirmed = dict(decision, game_s=outcome["game_s"], turn=turn)
+                    commands.append(confirmed)
+                    append(log, dict(event="cancel_villager_confirmed", turn=turn, command=confirmed))
+                elif status == "sent_unconfirmed":
+                    uncertain_cancel = current.game_s
+                append(log, dict(metadata, event="cancel_villager", decision=decision, result=outcome))
+                feedback(current=current, stage="receipt", decision=decision, reason_code=outcome["reason"],
+                         message={"confirmed": "已观察到一个村民训练项消失并退回食物。",
+                                  "not_sent": "村民队列项无法复核，未发送取消。",
+                                  "sent_unconfirmed": "已尝试取消，结果未确认，先复查队列。"}[status],
+                         delivery=outcome.get("delivery", "sent" if status == "confirmed" else "not_sent"),
+                         receipt_status={"confirmed": "accepted", "not_sent": "not_applicable",
+                                         "sent_unconfirmed": "unknown"}[status])
+                return None
+            check_batch_conflicts(decision, sent)
+            if feudal_trial and name == "build":
+                pending = pending_duplicate(current, collector.samples(), commands, decision)
+                if pending is not None:
+                    append(log, dict(metadata, event="build_pending", decision=decision, placement=pending))
+                    raise ActionCheckError("placement_pending", f"该村民的同点建造仍等地基（上次发送于游戏 {pending['last_sent_game_s']} 秒）")
+            check_window()
+            verb, current = validate_action(decision, view, collector, deadline)
+            if name == "build":
+                site_key = (decision["building"], tuple(decision["point"]))
+                previous_review = site_reviews.get(site_key)
+                report = economy_observation.allocation["resource_report"] if feudal_trial else None
+                decision.update(site_context(decision, observed, view.capture_size, placements, previous_review=previous_review))
+                review = build_site_review(decision, resource_report=report)
+                if review and review["requires_confirmation"]:
+                    if needs_site_review(review, previous_review, request.get("accept_site_tradeoff") is True):
+                        if decision["building"] in BASE_BUILDINGS and not decision.get("site_grounding"):
+                            alternative = better_base_site(decision, view.targets, observed, view.capture_size, placements)
+                            if alternative is not None:
+                                review["alternative"] = alternative
+                        site_reviews.pop(site_key, None)
+                        site_reviews[site_key] = review
+                        append(log, dict(metadata, event="build_site_review", decision=decision, review=review))
+                        blocked_by = review.get("blocked_by")
+                        raise ActionCheckError(blocked_by or "site_review_required",
+                                               ("当前只确认到少量散树，城镇中心已能就近交木。请先沿用城镇中心，"
+                                                "确认成片树林后再考虑建伐木场。" if blocked_by
+                                                else "建造待复核，指令未发送。"), stage="review",
+                                               details={"checks": review["checks"]})
+                    decision["site_review_accepted"] = review["checks"]
+                elif review:
+                    decision["site_advice"] = review["checks"]
+            require_current_view(observed, collector.samples()[-1])
+            check_window()
+            if time.monotonic() >= deadline or (post_feudal and collector.samples()[-1].game_s >= economy_end):
+                raise ActionCheckError("time_budget", "本局执行预算已用完。")
+            if name == "camera":
+                decision["camera_before"] = list(observed.camera[:2])
+            elif name == "scout":
+                decision["start"] = list(current.entities[decision["target"]]["position"][:2])
+        except (ValueError, TimeoutError) as error:
+            reason = getattr(error, "reason_code", "invalid_parameters" if decision is None else "action_check_failed")
+            previous_error = None if feedback else str(error)
+            if feedback:
+                feedback(current=getattr(error, "snapshot", current), decision=decision,
+                         stage=getattr(error, "stage", None) or ("parse" if decision is None else "preflight"),
+                         reason_code=reason, message=str(error), details=getattr(error, "details", None))
+            elif feudal_trial and decision is not None and "target" in decision:
+                record_action_failure(action_failures, log, turn, current.game_s, decision, "not_sent", str(error))
+            append(log, dict(metadata, error=f"{type(error).__name__}: {error}"))
+            if reason in ("window_changed", "time_budget"):
+                stop, end_run = reason, True
+            if end_run or reason in ("view_changed", "game_clock_stalled", "action_view_timeout"):
+                return reason
+            return None
+        append(log, dict(metadata, decision=decision))
+        sequence += 1
+        result = dispatch_command(args.profile, output, collector, sequence, verb, decision, view,
+                                  turn=turn, log=log, commands=commands, action_failures=action_failures,
+                                  feudal_trial=feudal_trial, feedback=feedback, deadline=deadline)
+        previous_error = result["previous_error"]
+        if result["receipt_status"] == "unknown":
+            stop, end_run = previous_error, True
+            return "receipt_unknown"
+        if result["receipt_status"] == "accepted":
+            sent.append(commands[-1])
+            if name == "build":
+                site_reviews.pop(site_key, None)
+        if name == "camera":
+            return "camera_requires_new_view"
+        return None
 
     try:
         for turn in range(first_turn, first_turn + args.turns):
@@ -126,6 +295,8 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                 previous_error = "Camera moved between observation and capture; requesting a new view"
                 continue
             samples = collector.samples() if map_actions else ()
+            pending_site_review = next(reversed(site_reviews.values()), None)
+            economy_observation = None
             view = observe_turn(observed, image, samples, initial, commands,
                                 feudal_trial=feudal_trial, map_actions=map_actions)
             if feudal_trial:
@@ -154,7 +325,8 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                     search_intent=search_intent, pending_site_review=pending_site_review, food_plan=food_plan,
                     last_model_choice=last_model_choice, post_feudal=post_feudal, castle_trial=castle_trial, log=log, turn=turn,
                     knowledge_plan=knowledge_decision.plan, action_feedback=list(action_feedback),
-                    decision_reasons=list(decision_reasons), pending_item=pending_item, samples=samples)
+                    decision_reasons=list(decision_reasons), pending_items=pending_items,
+                    pending_feedback=pending_feedback, samples=samples)
                 last_model_choice = None
             elif building_trial:
                 prompt = build_prompt(observed, commands, evidence, view.descriptions, previous_error,
@@ -168,8 +340,6 @@ def play(args, collector, model, initial_snapshot, deadline, *,
             if model_budget <= 0:
                 break
             answer = None
-            decision = None
-            feedback = None
             try:
                 images = (ModelImage("arena.png", "image/png", raw_image),
                           ModelImage("arena-ids.png", "image/png", id_image))
@@ -180,154 +350,13 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                 else:
                     answer = model.ask(images=images, prompt=prompt, timeout_seconds=model_budget)
                 model_timeouts = 0
-                if isinstance(answer, dict) and answer.get("action") in TRACKED_ACTIONS:
-                    feedback = partial(record_action_feedback, action_feedback, log, turn, frame.frame_id,
-                                       observed, answer, partial(action_facts, answer))
-                if post_feudal and collector.samples()[-1].game_s >= economy_end:
-                    break
-                if feudal_trial:
-                    if isinstance(answer, dict):
-                        last_model_choice = knowledge_choice(answer)
-                    require_decision_action(answer)
-                    remember_decision_reason(decision_reasons, answer, turn, observed.game_s)
-                    item_update = update_pending_item(answer, pending_item, economy_observation.survey_sites)
-                    if item_update is not None:
-                        pending_item = item_update
-                        append(log, dict(event="pending_item", turn=turn, game_s=observed.game_s, item=pending_item))
-                    updated_plan = update_food_plan(answer, food_plan)
-                    food_plan_changed = updated_plan is not None and updated_plan != food_plan
-                    if updated_plan != food_plan:
-                        food_plan = updated_plan
-                        append(log, dict(event="food_plan", turn=turn, game_s=observed.game_s, plan=food_plan))
-                    last_model_choice["food_plan_changed"] = food_plan_changed
-                    decision = resolve_build_site(answer, view.targets, observed, view.capture_size,
-                                                  economy_observation.work_areas, economy_observation.placements,
-                                                  samples=samples)
-                if decision is None:
-                    decision = parse_decision(answer, view.targets, map_actions=map_actions, feudal=feudal_trial,
-                                              castle=castle_trial,
-                                              survey_sites=economy_observation.survey_sites if feudal_trial else (),
-                                              farm_targets=economy_observation.farm_targets if feudal_trial else (),
-                                              camera_steps=view.look_options)
-                if decision.get("remaining_actors"):
-                    decision["dispatch"] = partial_gather_dispatch(decision)
-                if feudal_trial:
-                    last_model_choice = knowledge_choice(answer, decision, food_plan_changed=food_plan_changed)
-                    decision = retain_view_reason(decision, answer)
-                    declared = update_resource_search_intent(answer, search_intent, observed.game_s)
-                    if declared != search_intent:
-                        search_intent = declared
-                        append(log, dict(event="resource_search_intent", turn=turn, game_s=observed.game_s,
-                                         intent=search_intent))
-                if decision["action"] == "auto_scout":
-                    if not (auto_scout_result and auto_scout_result["status"] == "sent_unconfirmed"
-                            and auto_scout_result["target"] == decision["target"]):
-                        auto_scout_result = enable_scout(decision["target"], captured)
-                    append(log, dict(event="auto_scout", source="model", turn=turn, game_s=observed.game_s, answer=answer,
-                                     decision=decision, result=auto_scout_result))
-                    previous_error = None
-                    continue
-                if decision["action"] == "finish":
-                    if not evidence["verified"]:
-                        raise ValueError("伐木场的交付还未核实")
-                    pending = pending_dropoffs(evidence, observed.game_s)
-                    if pending:
-                        raise ValueError("已开工建筑尚待施工或交付反馈：" + "、".join(pending))
-                    assessments = decision["assessments"]
-                    append(log, dict(turn=turn, game_s=observed.game_s, answer=answer, decision=decision))
-                    stop = "extensions_assessed"
-                    break
-                if decision["action"] == "cancel_villager":
-                    target = decision["target"]
-                    if target != economy_observation.production.get("cancel_villager_target"):
-                        raise ActionCheckError("villager_queue_unconfirmed", "本轮没有可确认的村民取消项。")
-                    outcome = cancel_villager(collector, target, observed, captured, clock=clock, deadline=deadline,
-                                              recapture=partial(capture_window, args, clock), clicker=DpiClicker())
-                    current = collector.samples()[-1]
-                    status = outcome["status"]
-                    if status == "confirmed":
-                        confirmed = dict(decision, game_s=outcome["game_s"], turn=turn)
-                        commands.append(confirmed)
-                        append(log, dict(event="cancel_villager_confirmed", turn=turn, command=confirmed))
-                    elif status == "sent_unconfirmed":
-                        uncertain_cancel = current.game_s
-                    append(log, dict(turn=turn, game_s=observed.game_s, answer=answer, decision=decision,
-                                     event="cancel_villager", result=outcome))
-                    feedback(current=current, stage="receipt", decision=decision,
-                             reason_code=outcome["reason"],
-                             message={"confirmed": "已观察到一个村民训练项消失并退回食物。",
-                                      "not_sent": "村民队列项无法复核，未发送取消。",
-                                      "sent_unconfirmed": "已尝试取消，结果未确认，先复查队列。"}[status],
-                             delivery=outcome.get("delivery", "sent" if status == "confirmed" else "not_sent"),
-                             receipt_status={"confirmed": "accepted", "not_sent": "not_applicable",
-                                             "sent_unconfirmed": "unknown"}[status])
-                    continue
-                current = collector.samples()[-1]
-                if feudal_trial and decision["action"] == "build":
-                    pending = pending_duplicate(current, collector.samples(), commands, decision)
-                    if pending is not None:
-                        append(log, dict(event="build_pending", turn=turn, game_s=current.game_s,
-                                         decision=decision, placement=pending))
-                        raise ActionCheckError("placement_pending", f"该村民的同点建造仍等地基（上次发送于游戏 {pending['last_sent_game_s']} 秒）")
-                if decision["action"] in ("build", "camera", "scout"):
-                    validate = lambda sample: map_command(decision, observed, sample, view.capture_size, samples=samples)
-                else:
-                    validate = lambda sample: command_from(decision, observed, sample)
-                resource = resource_to_recheck(decision, observed)
-                check_camp_footprint = decision["action"] == "build" and decision["building"] in EXTRA_OCCUPANCY_BUILDINGS
-                if resource is not None or check_camp_footprint:
-                    left = deadline - time.monotonic()
-                    if left <= 0:
-                        break
-                    current = collector.request_view(timeout=min(3, left), target=None if check_camp_footprint else resource)
-                verb = validate(current)
-                if decision["action"] == "build":
-                    placements = economy_observation.placements if feudal_trial else ()
-                    report = economy_observation.allocation["resource_report"] if feudal_trial else None
-                    decision.update(site_context(decision, observed, view.capture_size, placements,
-                                                 previous_review=pending_site_review))
-                    review = build_site_review(decision, resource_report=report)
-                    if review and review["requires_confirmation"]:
-                        if needs_site_review(review, pending_site_review, answer.get("accept_site_tradeoff") is True):
-                            if decision["building"] in BASE_BUILDINGS and not decision.get("site_grounding"):
-                                alternative = better_base_site(decision, view.targets, observed, view.capture_size, placements)
-                                if alternative is not None:
-                                    review["alternative"] = alternative
-                            pending_site_review = review
-                            append(log, dict(event="build_site_review", turn=turn, game_s=observed.game_s,
-                                             answer=answer, decision=decision, review=review))
-                            blocked_by = review.get("blocked_by")
-                            feedback(current=observed, stage="review", decision=decision,
-                                     reason_code=blocked_by or "site_review_required",
-                                     message=("当前只确认到少量散树，城镇中心已能就近交木。请先沿用城镇中心，"
-                                              "确认成片树林后再考虑建伐木场。" if blocked_by
-                                              else "建造待复核，指令未发送。"),
-                                     details={"checks": review["checks"]})
-                            previous_error = None
-                            continue
-                        decision["site_review_accepted"] = review["checks"]
-                    elif review:
-                        decision["site_advice"] = review["checks"]
-                if decision["action"] == "camera":
-                    decision["camera_before"] = list(observed.camera[:2])
+                actions = decision_actions(answer, allow_batch=feudal_trial)
             except (ValueError, RuntimeError, TimeoutError) as error:
-                error_message = f"{type(error).__name__}: {error}"
-                previous_error = error_message
-                if feedback is not None:
-                    stage = getattr(error, "stage", None) or ("parse" if decision is None else "preflight")
-                    feedback(current=observed if decision is None else current,
-                             stage=stage, decision=decision,
-                             reason_code=getattr(error, "reason_code", "invalid_parameters" if decision is None
-                                                 else "action_check_failed"), message=str(error),
-                             details=getattr(error, "details", None))
-                    previous_error = None
-                elif feudal_trial and decision is not None:
-                    record_action_failure(action_failures, log, turn, current.game_s, decision, "not_sent", str(error))
-                    previous_error = None
+                previous_error = f"{type(error).__name__}: {error}"
                 append(log, dict(turn=turn, frame=frame.frame_id, game_s=observed.game_s, answer=answer,
-                                 elapsed_s=round(time.monotonic() - requested, 3), error=error_message))
+                                 elapsed_s=round(time.monotonic() - requested, 3), error=previous_error))
                 if getattr(error, "code", None) == "api_rejected":
-                    stop = error_message
+                    stop = previous_error
                     break
                 if getattr(error, "code", None) == "model_timeout":
                     model_timeouts += 1
@@ -335,74 +364,39 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                         stop = "model_timeout"
                         break
                 continue
-            append(log, dict(turn=turn, frame=frame.frame_id, game_s=observed.game_s, answer=answer,
-                             elapsed_s=round(time.monotonic() - requested, 3), decision=decision))
-            if verb is None:
-                previous_error = None
-                time.sleep(1)
-                continue
-            if time.monotonic() >= deadline:
-                break
-            with system_dpi_context():
-                window = resolver.resolve(WindowSpec(handle=game_window.handle))
-            if not window_matches(game_window, window):
-                if feedback is not None:
-                    feedback(current=current, stage="preflight", decision=decision, reason_code="window_changed",
-                             message="游戏窗口状态发生变化，请求未发送。")
-                raise RuntimeError(f"Game window changed before dispatch: "
-                                   f"{game_window.client_origin}/{game_window.client_size} → "
-                                   f"{window.client_origin}/{window.client_size}")
-            farm_command = decision["action"] == "gather" and decision.get("resource") == "farm"
-            check_again = farm_command or decision["action"] in ("train", "research_feudal", "research_castle")
-            if check_again:
-                current = collector.samples()[-1]
-            if check_again or current.game_s <= observed.game_s or (current.camera, current.zoom) != (observed.camera, observed.zoom):
-                # Game-time liveness matters more than elapsed wall time for ID-based actions.
-                if current.game_s == observed.game_s:
-                    try:
-                        current = collector.wait(lambda sample: sample.game_s > observed.game_s, timeout=2)
-                    except TimeoutError:
-                        if feedback is not None:
-                            feedback(current=current, stage="preflight", decision=decision, reason_code="game_clock_stalled",
-                                     message="游戏时钟未推进，请求未发送。")
-                            previous_error = None
-                        else:
-                            previous_error = "Game clock did not advance; no command sent"
-                        continue
-                if current.camera != observed.camera or current.zoom != observed.zoom:
-                    if feedback is not None:
-                        feedback(current=current, stage="preflight", decision=decision, reason_code="view_changed",
-                                 message="推理期间镜头已变化，请求未发送。")
-                        previous_error = None
-                    else:
-                        previous_error = "Camera moved during inference; no command sent"
-                    continue
-                try:
-                    validate(current)
-                except ValueError as error:
-                    if feedback is not None:
-                        feedback(current=current, stage="preflight", decision=decision,
-                                 reason_code=getattr(error, "reason_code", "action_check_failed"), message=str(error),
-                                 details=getattr(error, "details", None))
-                        previous_error = None
-                    elif feudal_trial:
-                        record_action_failure(action_failures, log, turn, current.game_s, decision, "not_sent", str(error))
-                        previous_error = None
-                    else:
-                        previous_error = str(error)
-                    continue
-            if time.monotonic() >= deadline:
-                break
             if post_feudal and collector.samples()[-1].game_s >= economy_end:
                 break
-            if decision["action"] == "scout":
-                decision["start"] = list(current.entities[decision["target"]]["position"][:2])
-            sequence += 1
-            previous_error = dispatch_command(args.profile, output, collector, sequence, verb, decision, view,
-                                              turn=turn, log=log, commands=commands, action_failures=action_failures,
-                                              feudal_trial=feudal_trial, feedback=feedback)
-            if decision["action"] == "build":
-                pending_site_review = None
+            if feudal_trial:
+                pending_items, pending_feedback = update_pending_items(
+                    answer, pending_items, pending_sites(economy_observation), turn)
+                if pending_feedback:
+                    append(log, dict(event="pending_items", turn=turn, game_s=observed.game_s,
+                                     items=pending_items, feedback=pending_feedback))
+                updated_plan = update_food_plan(answer, food_plan)
+                food_plan_changed = updated_plan is not None and updated_plan != food_plan
+                if updated_plan != food_plan:
+                    food_plan = updated_plan
+                    append(log, dict(event="food_plan", turn=turn, game_s=observed.game_s, plan=food_plan))
+            else:
+                food_plan_changed = False
+            previous_error = None
+            end_run = False
+            sent = []
+            choices = [knowledge_choice(answer, food_plan_changed=food_plan_changed)] if (
+                feudal_trial and answer["action"] == "batch") else []
+            if answer["action"] == "batch":
+                declared = update_resource_search_intent(answer, search_intent, observed.game_s)
+                if declared != search_intent:
+                    search_intent = declared
+                    append(log, dict(event="resource_search_intent", turn=turn, game_s=observed.game_s,
+                                     intent=search_intent))
+                append(log, dict(event="batch_decision", turn=turn, frame=frame.frame_id, game_s=observed.game_s,
+                                 batch=answer, elapsed_s=round(time.monotonic() - requested, 3)))
+            run_batch(actions, turn, execute_step, skip_step)
+            if feudal_trial and choices:
+                last_model_choice = choices
+            if end_run:
+                break
         else:
             stop = "turn_budget"
     except Exception as error:
@@ -446,7 +440,7 @@ def run(args, *, model_factory=None):
     if args.resume:
         (token, confirmed, history, first_turn, commands, last_model_choice,
          auto_scout_result, resource_views, search_intent, food_plan, previous_work_areas,
-         knowledge_plan, recent_action_feedback, recent_decision_reasons, pending_item) = resume_history(args)
+         knowledge_plan, recent_action_feedback, recent_decision_reasons, pending_items, pending_feedback) = resume_history(args)
         if continue_economy and history[-1].age < 1:
             raise ValueError("The recorded match has not reached Feudal Age yet")
     else:
@@ -461,7 +455,7 @@ def run(args, *, model_factory=None):
         previous_work_areas = None
         recent_action_feedback = ()
         recent_decision_reasons = ()
-        pending_item = None
+        pending_items, pending_feedback = {}, ()
 
     try:
         model.prepare()
@@ -494,7 +488,8 @@ def run(args, *, model_factory=None):
                           resource_views=resource_views, search_intent=search_intent, food_plan=food_plan,
                           previous_work_areas=previous_work_areas, economy_start=economy_start,
                           knowledge_plan=knowledge_plan, recent_action_feedback=recent_action_feedback,
-                          recent_decision_reasons=recent_decision_reasons, pending_item=pending_item)
+                          recent_decision_reasons=recent_decision_reasons, pending_items=pending_items,
+                          pending_feedback=pending_feedback)
     except Exception as error:
         evidence = (dict(run_status="incomplete", goal_status="unverified") if continue_economy
                     else {"verified": False})

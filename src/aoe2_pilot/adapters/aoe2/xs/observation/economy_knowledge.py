@@ -72,6 +72,14 @@ def knowledge_choice(answer, decision=None, *, food_plan_changed=False):
 
 
 def select_economy_cards(last_choice=None, *, search_intent=None, dropoff_resources=(), research_not_ready=False, castle_not_ready=False):
+    if isinstance(last_choice, list):
+        selected = {card for choice in last_choice
+                    for card in select_economy_cards(choice, search_intent=search_intent,
+                                                     dropoff_resources=dropoff_resources,
+                                                     research_not_ready=research_not_ready,
+                                                     castle_not_ready=castle_not_ready)}
+        if selected:
+            return tuple(card for card in ECONOMY_CARDS if card in selected)
     choice = last_choice or {}
     selected = {"economy-allocation"}
     requested = choice.get("knowledge_card")

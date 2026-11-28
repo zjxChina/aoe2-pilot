@@ -15,7 +15,7 @@ from aoe2_pilot.core.model import ModelError
 DECISION_PROMPT = (
     '你是游戏 Agent。根据当前画面和可用动作，作出一个决定并返回一个 JSON 对象。'
     '顶层必须有字符串字段 "action"，值是你选定的动作名。'
-    '该动作的参数和 "reason" 放在同一层。'
+    '按本轮动作协议提供参数和理由。若协议允许 batch，子动作放在 actions 中。'
 )
 
 

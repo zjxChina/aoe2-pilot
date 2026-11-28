@@ -26,7 +26,7 @@ class KnowledgeDecision:
             self.plan, status, note = consult_knowledge(answer, self.plan)
             record(dict(event="knowledge_lookup", request=answer, status=status, plan=self.plan,
                         elapsed_s=round(clock() - started, 3)))
-            answer = ask(f"\n{note} 本轮查阅已结束，请返回一个游戏动作，或用 observe 等待新观察。")
+            answer = ask(f"\n{note} 本轮查阅已结束，请提交游戏动作、短批次或 observe。")
             if isinstance(answer, dict) and answer.get("action") == "consult_knowledge":
                 raise ValueError("本轮的策略查阅次数已用完，请选择游戏动作或 observe。")
         if self.plan is not None and isinstance(answer, dict) and answer.get("knowledge_plan", False) is None:

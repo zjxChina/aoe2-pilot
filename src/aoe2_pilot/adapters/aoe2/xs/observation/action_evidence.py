@@ -17,23 +17,29 @@ def recent_action_summary(commands, feedback, reasons=(), *, limit=6):
     by_turn = {}
     for order in commands[-limit:]:
         sequence, turn = order.get("sequence"), order.get("turn")
-        key = ("sequence", sequence) if sequence is not None else ("turn", turn)
-        row = {key: order[key] for key in ("turn", "sequence", "game_s", "action", "target", "actors",
+        action_id = order.get("action_id")
+        key = ("action", action_id) if action_id else ("sequence", sequence) if sequence is not None else ("turn", turn)
+        row = {key: order[key] for key in ("turn", "sequence", "action_id", "game_s", "action", "target", "actors",
                                           "resource", "resource_id", "building", "point", "site", "site_advice")
                if key in order and order[key] not in (None, [])}
         rows[key] = dict(row, delivery="sent", receipt_status="accepted")
-        if turn is not None:
+        if turn is not None and not action_id:
             by_turn[turn] = key
     for entry in feedback:
         turn = entry["turn"]
         sequence = entry.get("sequence")
-        key = ("sequence", sequence) if sequence is not None else by_turn.get(turn, ("turn", turn))
+        action_id = entry.get("action_id")
+        key = ("action", action_id) if action_id else (
+            ("sequence", sequence) if sequence is not None else by_turn.get(turn, ("turn", turn)))
         if key[0] == "sequence":
             older = rows.pop(("turn", turn), {})
             row = rows.setdefault(key, older)
         else:
             row = rows.setdefault(key, {})
-        by_turn[turn] = key
+        if action_id:
+            row["action_id"] = action_id
+        else:
+            by_turn[turn] = key
         row.update(turn=turn, game_s=entry["game_s"], action=entry["action"],
                    delivery=entry["delivery"], receipt_status=entry["receipt_status"])
         if sequence is not None:
@@ -63,8 +69,10 @@ def recent_action_summary(commands, feedback, reasons=(), *, limit=6):
         elif entry.get("effect"):
             row["observed"] = {"state": entry["effect"]}
     for note in reasons:
-        key = by_turn.get(note["turn"], ("turn", note["turn"]))
+        key = ("action", note["action_id"]) if note.get("action_id") else by_turn.get(note["turn"], ("turn", note["turn"]))
         row = rows.setdefault(key, {key: note[key] for key in ("turn", "game_s", "action")})
+        if note.get("action_id"):
+            row["action_id"] = note["action_id"]
         row["reason"] = note["reason"]
     return sorted(rows.values(), key=lambda row: (row["game_s"], row.get("turn", 0)))[-limit:]
 
