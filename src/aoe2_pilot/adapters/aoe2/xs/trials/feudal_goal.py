@@ -4,6 +4,7 @@ from collections import Counter
 import json
 
 from .build_evidence import complete
+from .castle_goal import CASTLE_GOAL, CASTLE_TOOL, castle_research_blocker
 from ..actions.action_feedback import ActionCheckError
 from ..bridge.xs_bridge import FEUDAL_BUILDINGS, MAP_RESOURCES, STANDARD_FEUDAL_FOOD, STANDARD_FEUDAL_SECONDS
 from ..observation.economy_knowledge import KNOWLEDGE_DIRECTORY
@@ -32,9 +33,10 @@ TOOLS = """\n每轮只返回一个JSON对象，reason用一句话。工具：
 农田也可以省略 point，用 {"action":"build","building":"farm","actors":[村民ID],"site":已完工的城镇中心或磨坊ID}，工具在该交粮点旁找空地。自选坐标时省略 site。建造和镜头可用当前实体的 id 或 tag。
 住房和兵营可以省略 point，用 site:"view" 在当前视野找空地，或用 site:[地图X,地图Y] 指定大致区域。工具先比较对已观察到的采食活动的影响，再比较施工距离与周边空间。要优先保留潜在田区，可设置 preserve_farm_space:true。也可自行指定 point。
 {"action":"train","target":城镇中心编号,"reason":"依据"}。target 从本轮 town_center_production.centers 取 tag 或 id。preflight_blockers 列出当前人口或食物限制，空列表表示这两项已满足。accepted_pending_birth_at_least 是已接受但尚未核对到出生的订单下界，0 表示目前没有这类证据，null 表示采样不足。player_births_since_last_training_receipt 是收到该城镇中心最近一条训练回执后，己方全局观察到的出生数量。
-{"action":"camera","target":本轮实体ID,"reason":"依据"}。己方城镇中心 T 和斥候 E 可从远处直接回看。也可用 point 选地图白十字，或从 camera_steps 选 direction。回查可用 {"action":"camera","site":"S1","reason":"回看浆果"}，site 也接受本轮实体 ID。W1 是当前伐木区，F1 是当前采食区。远处工作区会先接近一段，last_camera 记录原目的地。换过去后用新画面判断能做什么。
-{"action":"auto_scout","target":己方开局斥候ID,"reason":"依据"}。开局有斥候时优先开启一次游戏自带的自动侦察，之后可同时经营经济。已开启时继续等它探图，无需重复发送。斥候离开当前画面后，可用 camera 查看它附近新打开的区域。
-{"action":"scout","target":己方斥候ID,"point":[地图X,地图Y],"reason":"想探的方向"}。E 是斥候。在当前白色网格选一处可行走地面，可以朝相邻未探明区域前进。camera 的 target 也可指定 E，镜头会移到斥候当前位置。
+{"action":"camera","target":本轮实体ID,"reason":"依据"}。己方城镇中心 T 可从远处直接回看。也可用 point 选地图白十字，或从 camera_steps 选 direction。回查可用 {"action":"camera","site":"S1","reason":"回看浆果"}，site 也接受本轮实体 ID。W1 是当前伐木区，F1 是当前采食区。远处工作区会先接近一段，last_camera 记录原目的地。换过去后用新画面判断能做什么。
+{"action":"auto_scout","target":己方开局斥候ID,"reason":"依据"}。开局有斥候时优先开启一次游戏自带的自动侦察，之后经营基地。已开启时让它独立探路，无需重复发送。
+{"action":"scout","target":己方斥候ID,"point":[地图X,地图Y],"reason":"想探的方向"}。E 是斥候。在当前白色网格选一处可行走地面，可以朝相邻未探明区域前进。切镜头时按基地、固定资源区或地图方向查看，斥候单独行动。
+派工和建造按村民实际位置选目标。直线超过34格时，先评估是否值得转场，确认后可附 allow_long_travel:true 并写明用途。
 {"action":"observe","reason":"等待什么或重新核对什么"}
 任一动作可附 "food_plan":{"purpose":"待解决的食物问题","next_step":"你打算接下来做什么","review_when":"什么变化后回来核对"}。可附 planned_buildings 列出自己计划中尚未下令的建筑，下一轮按本局费用合计。只在需要跨轮续做时填写或更新；省略保留原计划，null 表示你决定结束。临时动作可与计划并存。
 需要跨轮办一件事时，任一动作可附 "pending_item":{"status":"active","purpose":"要解决的问题","next_step":"下一步或回查条件","site":"可选的资源区编号"}。只有一个事项，省略则保留。修改原事项时附 reason，暂缓用 deferred，完成用 completed，决定结束用 closed，均附 reason。可以一边执行其他动作一边更新事项。用新观察核对效果，收到命令不等于完成。
@@ -95,16 +97,18 @@ def evaluate_feudal(samples, commands):
     return result
 
 
-def feudal_queue_feedback(snapshot, samples, commands):
-    if snapshot.feudal_state == 2:
+def feudal_queue_feedback(snapshot, samples, commands, *, castle=False):
+    state = snapshot.castle_state if castle else snapshot.feudal_state
+    research_action = "research_castle" if castle else "research_feudal"
+    if state == 2:
         return {"state": "researching"}
-    if snapshot.feudal_state != 4:
+    if state != 4:
         return None
 
     room = max(0, snapshot.cap - snapshot.population)
     result = dict(state="queued", population_room=room, queue_head="unknown")
     upgrade = next((order for order in reversed(commands)
-                    if order["action"] == "research_feudal" and order["game_s"] <= snapshot.game_s), None)
+                    if order["action"] == research_action and order["game_s"] <= snapshot.game_s), None)
     if upgrade is None:
         return result
     result.update(town_center=upgrade["target"], queued_game_seconds=snapshot.game_s - upgrade["game_s"])
@@ -112,6 +116,12 @@ def feudal_queue_feedback(snapshot, samples, commands):
                 and order["target"] == upgrade["target"] and order["sequence"] < upgrade["sequence"]]
     if not training:
         return result
+    last_queue_entry = max(order["game_s"] for order in training)
+    for order in commands:
+        if order["action"] == "cancel_villager" and order["target"] == upgrade["target"]:
+            if order["game_s"] >= last_queue_entry:
+                # A global cancellation can't identify which accepted order was removed.
+                return result
     pending = pending_villager_births(snapshot, samples, training)
     if pending:
         result.update(queue_head="earlier_villager_likely", earlier_villagers_pending_at_least=pending)
@@ -126,7 +136,8 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
                   view_activity=None, site_review=None, food_plan=None, wood_area=None, food_area=None,
                   post_feudal=False, mining_areas=None, allocation=None, resource_stats=None,
                   production=None, farm_targets=(), action_summary=(), dropoff_comparisons=None,
-                  pending_item=None):
+                  pending_item=None, mining_survey=None, castle_trial=False):
+    castle_phase = castle_trial and snapshot.age >= 1
     structures = {}
     under_construction = {}
     for building in FEUDAL_BUILDINGS:
@@ -148,6 +159,11 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
                    camera=snapshot.camera[:2],
                    camera_steps=look_options or {}, last_camera=last_camera,
                    recent_build_sites=placements, last_error=previous_error)
+    if castle_trial:
+        context["castle"] = TECH_STATES.get(snapshot.castle_state, "unknown")
+        context["castle_research_available"] = castle_research_blocker(snapshot) is None
+        context["buildable_feudal_buildings"] = [kind for kind, available in snapshot.buildable_castle_buildings.items()
+                                                if available]
     economy = {key: value for key, value in (allocation or {}).items() if key != "work_areas"}
     economy["costs"] = snapshot.cost_context()
     economy["town_center_production"] = (
@@ -197,13 +213,14 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
                                                       additional_wood=max(0, sum(prices) - snapshot.wood))
     knowledge = "\n本轮参考知识（请结合实际局势选择）:\n" + "\n\n".join(references) if references else ""
     feedback = ""
+    age_name = "城堡" if castle_phase else "封建"
     if research_queue and research_queue["state"] == "queued":
-        feedback += "\n封建已入队，研发计时尚未开始。请用队列反馈判断是否需要先处理前面的项目。"
+        feedback += f"\n{age_name}已入队，研发计时尚未开始。请用队列反馈判断是否需要先处理前面的项目。"
         if research_queue.get("likely_blocker") == "population_full":
-            feedback += (" 早于封建下达的村民训练还有未出生记录，且当前人口已满；"
+            feedback += (f" 早于{age_name}下达的村民训练还有未出生记录，且当前人口已满；"
                          "队首村民很可能卡在人口上限。你可以根据现场自行决定如何腾出人口。")
     elif research_queue and research_queue["state"] == "researching":
-        feedback += "\n游戏已确认封建开始研发，计时正在推进。"
+        feedback += f"\n游戏已确认{age_name}开始研发，计时正在推进。"
     if snapshot.farm_available is False:
         feedback += "\n游戏报告本局当前无法建造农田。"
     if placements:
@@ -225,7 +242,8 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
         feedback += ("\nview_activity 是当前镜头离最近城镇中心的格数及附近工作村民数。"
                      "换镜头只改变视野。需要在基地活动区施工时，可以按 town_center 的编号切回。")
     if wood_area is not None or food_area is not None or mining_areas:
-        feedback += ("\n工作区根据村民实际工作目标汇总。assigned_count 是能定位的在岗人数，"
+        feedback += ("\n工作区根据村民的目标汇总。assigned_count 包含已分派、目标可定位的人数，"
+                     "on_site_worker_ids 是已到目标资源附近的人；off_site_worker_ids 包含仍在路上或外出交付的人。"
                      "outside_main_worker_ids 是主区以外的人手，moved_workers 记录本轮确认位置明显变化的人。"
                      "other_area 是主区外人数最多的一组，可用其本轮 site 切镜头或委托选址。"
                      "current_resource_ids 和 current_resource_remaining 给出区内本轮确认的对象和剩余量。"
@@ -246,6 +264,12 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
         feedback += ("\n近期失败是当时的回执。not_sent 表示命令未发送，game_rejected 表示游戏已收到但拒绝执行。"
                      "重新尝试前，请根据当前观察核对失败条件是否已经改变。")
     instructions = ECONOMY_GOAL + TOOLS if post_feudal else GOAL + TOOLS + RESEARCH_TOOL
+    if castle_trial:
+        instructions = CASTLE_GOAL + TOOLS + (CASTLE_TOOL if castle_phase else RESEARCH_TOOL)
+    if production and production.get("cancel_villager_target") is not None:
+        instructions += ('\n{"action":"cancel_villager","target":城镇中心编号,"reason":"依据"}。'
+                         '只可用 town_center_production.cancel_villager_target，尝试取消一个已识别的村民训练项。'
+                         '游戏复核可能未确认。结果不明时先重新观察。')
     if farm_targets:
         instructions += ('\n派村民耕田也用 gather，例如 {"action":"gather","actors":[村民ID],"target":"P10352","reason":"依据"}。'
                          '从 farm_targets 选一块空田，每块一次只安排一名村民。正在做别的工作时用 reassign:true。')
@@ -276,15 +300,27 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
     if review and review["state"] == "no_current_target":
         decision_focus += (f"\n镜头已到达浆果回查点 {review['site']}，这一帧该处没有可派工的浆果 ID。"
                            "再次选择同一位置不会扩大视野。可以等斥候带来新信息、换地点或回基地。")
+    if mining_survey:
+        when = "镜头已到达矿区，这一帧" if mining_survey["currently_centered"] else "最近一次到达矿区时"
+        resource = "金矿" if mining_survey["resource"] == "gold" else "石矿"
+        decision_focus += f"\n{when}没有可派工的{resource}编号。再次把镜头移到同一点不会增加单位视野。"
+        if "scout_action" in mining_survey:
+            decision_focus += ("可选择用 scout_action 派斥候靠近，按新观察核对矿点。"
+                               "scout_waypoint 为 true 表示先朝矿区走一段。")
+        decision_focus += "也可以另找一处。\n" + json.dumps(mining_survey, ensure_ascii=False)
     if dropoff_comparisons:
         decision_focus += ("\n可回查的资源区。这里列出本轮能调用的镜头动作。"
                            "历史规模和余量只提供回查线索。先比较能持续采哪一片、打算安排多少人，"
                            "选定资源区后再用交付距离比较落点。若现场信息不足，可用对应 camera_action"
-                           "切过去取新观察，或暂缓投资。\n"
+                           "切过去取新观察，或暂缓投资。"
+                           "long_delivery 列出有村民已到场且离交付点较远的工作区，nearby_resource_site 对应该工作区附近。"
+                           "若正等另一项资源入库，可以考虑在维持当前关键分工的同时改善长途交付。\n"
                            + json.dumps(dropoff_comparisons, ensure_ascii=False))
     if action_summary:
         decision_focus += ("\n近期行动简报。receipt_status 是游戏回执，observed 是后续观察。"
-                           "结果未知时先看现场。camera_action 可用于回看视野外的拟建区域。\n"
+                           "结果未知时先看现场。采集请求因旧编号未发送、并附 camera_action 时，"
+                           "可选择回查该矿区，再从新画面的 current_targets 选编号。"
+                           "建造反馈中的 camera_action 可用于回看视野外的拟建区域。\n"
                            + json.dumps(action_summary, ensure_ascii=False))
     return (instructions + decision_focus + allocation_text + knowledge + feedback
             + "\n当前状态：" + json.dumps(context, ensure_ascii=False)

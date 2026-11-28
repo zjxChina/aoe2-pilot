@@ -21,8 +21,10 @@ PACKET = struct.Struct("<13i")
 VIEW_PACKET = struct.Struct("<5i")
 ROW = struct.Struct("<15i")
 BUILDINGS = {"lumber_camp": 562, "mill": 68, "mining_camp": 584}
-FEUDAL_BUILDINGS = {**BUILDINGS, "house": 70, "barracks": 12, "farm": 50}
-WOOD_COSTS = {**dict.fromkeys(BUILDINGS, 100), "house": 25, "barracks": 175, "farm": 60}
+CASTLE_BUILDINGS = {"market": 84, "blacksmith": 103, "archery_range": 87, "stable": 101}
+FEUDAL_BUILDINGS = {**BUILDINGS, "house": 70, "barracks": 12, "farm": 50, **CASTLE_BUILDINGS}
+WOOD_COSTS = {**dict.fromkeys(BUILDINGS, 100), "house": 25, "barracks": 175, "farm": 60,
+              "market": 175, "blacksmith": 150, "archery_range": 175, "stable": 175}
 STANDARD_VILLAGER_FOOD = 50
 STANDARD_FEUDAL_FOOD = 500
 STANDARD_FEUDAL_SECONDS = 130
@@ -32,13 +34,15 @@ SOURCES = {"food": RESOURCES["mill"] | {"farm"}, "wood": {"wood"}, "gold": {"gol
 STOCK_BY_SOURCE = {kind: resource for resource, kinds in SOURCES.items() for kind in kinds}
 LABELS = {"wood": "W", "berries": "B", "livestock": "F", "hunt": "D", "worker": "V", "town_center": "T",
           "gold": "G", "stone": "S", "lumber_camp": "L", "mill": "M", "mining_camp": "C",
-          "house": "H", "barracks": "A", "farm": "P", "scout": "E"}
+          "house": "H", "barracks": "A", "farm": "P", "scout": "E",
+          "market": "K", "blacksmith": "J", "archery_range": "Q", "stable": "U"}
 VIEW_SCOPES = {0: "legacy", 1: "compact", 2: "full", 3: "focused"}
 SCOUT_MOVE = 9
 AUTO_SCOUT_ACTION, AUTO_SCOUT_ORDER = 701, 801
 KINDS = {2: "worker", 3: "wood", 4: "berries", 5: "livestock", 6: "town_center",
          9: "lumber_camp", 10: "mill", 11: "mining_camp", 12: "gold", 13: "stone",
-         17: "house", 18: "barracks", 19: "farm", 20: "scout", 22: "hunt"}
+         17: "house", 18: "barracks", 19: "farm", 20: "scout", 22: "hunt", 27: "market", 28: "blacksmith",
+         29: "archery_range", 30: "stable"}
 PREDATOR_CLASS = 910
 ACCEPTED_CODES = {1, 2, 4, 7, 9, 13}
 MAX_GATHER_ACTORS = 6
@@ -93,6 +97,11 @@ class Snapshot:
     villager_food_cost: float | None = None
     feudal_food_cost: int | None = None
     feudal_research_seconds: int | None = None
+    castle_state: int | None = None
+    castle_food_cost: int | None = None
+    castle_gold_cost: int | None = None
+    castle_research_seconds: int | None = None
+    buildable_castle_buildings: dict = field(default_factory=dict)
 
     def records(self, kind):
         return {unit: value for unit, value in self.entities.items() if value["kind"] == kind}
@@ -109,12 +118,16 @@ class Snapshot:
         return self.feudal_food_cost if self.feudal_food_cost is not None else STANDARD_FEUDAL_FOOD
 
     def cost_context(self):
-        return dict(building_wood={kind: self.building_cost(kind) for kind in FEUDAL_BUILDINGS},
+        costs = dict(building_wood={kind: self.building_cost(kind) for kind in FEUDAL_BUILDINGS},
                     villager_food=self.training_food, feudal_food=self.upgrade_food,
                     feudal_research_seconds=self.feudal_research_seconds,
                     live_buildings=sorted(self.building_wood_costs),
                     live_villager=self.villager_food_cost is not None,
                     live_feudal=self.feudal_food_cost is not None)
+        if self.castle_state is not None:
+            costs.update(castle_food=self.castle_food_cost, castle_gold=self.castle_gold_cost,
+                         castle_research_seconds=self.castle_research_seconds)
+        return costs
 
 
 def decode(data, token):
@@ -136,12 +149,16 @@ def decode(data, token):
     farm_available = None
     building_wood_costs = {}
     villager_food_cost, feudal_food_cost, feudal_research_seconds = None, None, None
+    castle_state = castle_food = castle_gold = castle_seconds = None
+    buildable = {}
     for row in records[1:-1]:
         _, _, _, kind, unit, master, action, target, wood, food, x, y, z, extra, _ = row
         if kind == 7:
             receipt = dict(sequence=unit, verb=master, code=action, target=target, game_s=wood, food_before=food)
             if master in (3, 6):
                 receipt["wood_before"] = x // 1000
+            elif master == 10:
+                receipt["gold_before"] = y // 1000
         elif kind == 14:
             minerals = {"gold": wood, "stone": food}
         elif kind == 15 and unit in entities:
@@ -159,10 +176,16 @@ def decode(data, token):
                 return None
             if wood >= 0:
                 building_wood_costs[KINDS[unit]] = wood / 1000
+            if KINDS[unit] in CASTLE_BUILDINGS:
+                buildable[KINDS[unit]] = action == 1 and target == 0
         elif kind == 25:
             villager_food_cost = food / 1000 if food >= 0 else None
             feudal_food_cost = wood if wood >= 0 else None
             feudal_research_seconds = action if action > 0 else None
+        elif kind == 26:
+            castle_state = master
+            castle_food, castle_gold = (value if value >= 0 else None for value in (wood, food))
+            castle_seconds = action if action > 0 else None
         elif kind in KINDS:
             label = KINDS[kind]
             row_entity = dict(id=unit, kind=label, master=master, action=action, target=target,
@@ -181,7 +204,7 @@ def decode(data, token):
                     tuple(component / 1000 for component in head[10:13]), head[5] / 1000,
                     head[13], entities, receipt, minerals, age, feudal_state, view_request, VIEW_SCOPES[scope],
                     scout_berries, farm_available, building_wood_costs, villager_food_cost, feudal_food_cost,
-                    feudal_research_seconds)
+                    feudal_research_seconds, castle_state, castle_food, castle_gold, castle_seconds, buildable)
 
 
 def idle(unit):

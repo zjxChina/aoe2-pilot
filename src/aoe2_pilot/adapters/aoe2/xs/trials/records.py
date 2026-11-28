@@ -26,7 +26,8 @@ def trial_records(output):
         samples.append(Snapshot(**record))
     events = [json.loads(line) for line in (output / "actions.jsonl").read_text(encoding="utf-8").splitlines()]
     commands = [dict(event["command"], turn=event["turn"]) for event in events
-                if event.get("receipt", {}).get("code") in ACCEPTED_CODES]
+                if (event.get("receipt", {}).get("code") in ACCEPTED_CODES
+                    or event.get("event") == "cancel_villager_confirmed")]
     return samples, events, commands
 
 
@@ -39,7 +40,8 @@ def resume_history(args):
         raise ValueError("Cannot resume: last recorded receipt does not match the current command")
     result_path = args.output / "result.json"
     recorded = json.loads(result_path.read_text(encoding="utf-8"))
-    if (recorded.get("trial") != ("feudal" if args.feudal else "build_dropoffs")
+    expected_trial = "castle" if getattr(args, "castle", False) else "feudal" if args.feudal else "build_dropoffs"
+    if (recorded.get("trial") != expected_trial
             or recorded.get("token", token) != token
             or recorded.get("scene", OPENING_SCENES["arena"]) != OPENING_SCENES[args.map]):
         raise ValueError("Cannot resume a different trial, map or token")
@@ -76,9 +78,12 @@ def resume_history(args):
             action_feedback, decision_reasons, pending_item)
 
 
-def audit(output, build_dropoffs=False, feudal=False):
+def audit(output, build_dropoffs=False, feudal=False, *, castle=False):
     samples, _, commands = trial_records(output)
-    if feudal:
+    if castle:
+        from .castle_goal import evaluate_castle
+        evidence = evaluate_castle(samples, commands)
+    elif feudal:
         from .feudal_goal import evaluate_feudal
         evidence = evaluate_feudal(samples, commands)
     elif build_dropoffs:

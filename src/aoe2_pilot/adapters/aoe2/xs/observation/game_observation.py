@@ -272,7 +272,7 @@ def build_observation(snapshot, image, initial, *, map_actions=False, farms=None
                 if farm["possible_workers"]:
                     details["possible_workers"] = farm["possible_workers"]
         if show_label:
-            shade = COLORS[tag[0]]
+            shade = COLORS.get(tag[0], COLORS["T"])
             draw.ellipse((x - 3, y - 3, x + 3, y + 3), fill=shade, outline="black")
             draw.text((x + 4, y - 13), tag, fill=shade, stroke_width=2, stroke_fill="black")
         if on_map:

@@ -4,11 +4,50 @@ import unittest
 from aoe2_pilot.adapters.aoe2.xs.actions.map_action_checks import map_command
 from aoe2_pilot.adapters.aoe2.xs.actions.build_site import resolve_build_site
 from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
+from aoe2_pilot.adapters.aoe2.xs.actions.action_feedback import ActionCheckError
+from aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch import command_from
+from aoe2_pilot.adapters.aoe2.xs.observation.resource_report import dropoff_comparisons, dropoff_focus
 from aoe2_pilot.adapters.aoe2.xs.observation.work_area import resource_work_area, summarize_work_areas
 from xs_fixtures import entity, sample
 
 
 class WorkAreaTests(unittest.TestCase):
+    def test_distant_assigned_worker_does_not_make_a_delivery_opportunity(self):
+        center = entity(10, "town_center", position=(40, 135, 0))
+        worker = entity(11, position=(44, 141, 0), target=52, action=610)
+        tree = entity(52, "wood", wood=100, position=(155.5, 158.5, 0))
+        view = replace(sample(20, center, worker, tree), camera=(151, 155, 0))
+        area = resource_work_area(view, [], {52}, resource="wood")
+        self.assertEqual(area["worker_ids"], [11])
+        self.assertEqual(area["on_site_worker_ids"], [])
+        self.assertEqual(area["off_site_worker_ids"], [11])
+        report = {"wood": {"sites": []}}
+        self.assertEqual(dropoff_focus(report, {"wood": area}), set())
+        self.assertEqual(dropoff_comparisons(report, {"wood": area}, {"wood"}), {})
+
+    def test_long_trip_is_explicit_for_gathering_and_building(self):
+        worker = entity(11, position=(40, 135, 0))
+        distant = entity(52, "wood", wood=100, position=(155.5, 158.5, 0))
+        nearby = entity(53, "wood", wood=100, position=(58.5, 136.5, 0))
+        view = replace(sample(20, worker, distant, nearby), camera=(154, 155, 0))
+        request = dict(action="gather", target="W52", actors=[11], reassign=True)
+        blocked = parse_decision(request, view.entities, map_actions=True, feudal=True)
+        with self.assertRaises(ActionCheckError) as error:
+            command_from(blocked, view, view)
+        self.assertEqual(error.exception.reason_code, "long_villager_travel")
+        self.assertGreater(error.exception.details["worker_travel_tiles"][11], 100)
+        allowed = parse_decision(dict(request, allow_long_travel=True), view.entities, map_actions=True, feudal=True)
+        self.assertEqual(command_from(allowed, view, view), 5)
+        close = parse_decision(dict(request, target="W53"), view.entities, map_actions=True, feudal=True)
+        self.assertEqual(command_from(close, view, view), 5)
+        build = dict(action="build", point=[154, 156], building="lumber_camp", actors=[11])
+        proposal = parse_decision(build, view.entities, map_actions=True, feudal=True)
+        with self.assertRaises(ActionCheckError) as error:
+            map_command(proposal, view, view, (1616, 909))
+        self.assertEqual(error.exception.reason_code, "long_villager_travel")
+        proposal = parse_decision(dict(build, allow_long_travel=True), view.entities, map_actions=True, feudal=True)
+        self.assertEqual(map_command(proposal, view, view, (1616, 909)), 3)
+
     def test_mine_area_keeps_stone_delivery_separate_from_gold(self):
         center = entity(10, "town_center", position=(20, 20, 0))
         stone = entity(41, "stone", food=350, position=(28.5, 21.5, 0))

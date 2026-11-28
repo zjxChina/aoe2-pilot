@@ -12,6 +12,7 @@ CHECKS = {
     "mill_tight_to_town_center": "磨坊几乎贴着城镇中心",
     "small_tree_group": "当前资源区确认到的可采树较少",
     "small_wood_group_with_nearby_dropoff": "这批散树已有可用交付点",
+    "sparse_wood_near_town_center": "当前只确认到少量散树，已有城镇中心就近收木",
     "small_wood_group_at_food_edge": "给少量树建场会挤到采食区边缘",
     "far_from_resource_group": "拟建点离该资源区较远",
     "does_not_shorten_dropoff": "对这片资源没有交付距离收益",
@@ -24,7 +25,7 @@ def resource_area_text(group):
     remaining = group.get("remaining")
     amount = "余量未确认" if remaining is None else f"剩余 {remaining:g}"
     workers = group.get("workers_on_sources")
-    work = f"，有 {workers} 名村民的当前目标在这片资源" if workers is not None else ""
+    work = f"，有 {workers} 名村民已到目标资源附近" if workers is not None else ""
     return f"拟服务区本次确认 {group['count']} 个资源对象，{amount}{work}。"
 
 
@@ -103,7 +104,12 @@ def site_review_feedback(review):
         lines.append(f"占地涉及 {layout['food_work_tiles']} 格采食活动区域、{layout['farm_space_tiles']} 格潜在田位。")
     if alternative := review.get("alternative"):
         lines.append(f"可比较同一活动区域内的空地 {alternative['point']}。")
-    if building in RESOURCES:
+    if building in {"lumber_camp", "mining_camp"}:
+        lines.append("说明这座营地服务哪片接下来会持续采的资源。若只是缺封建前置，请先比较其他建筑。")
+    elif building in RESOURCES:
         lines.append("先说明这座建筑服务哪片接下来会持续采的资源。若只作短期周转或补前置，说明这一用途及采完后打算去哪。")
-    lines.append('可以换落点、回查其他资源区或暂缓。若保留相同提案，附 "accept_site_tradeoff":true，并在 reason 说明这笔建造的用途。')
+    if review.get("blocked_by") == "sparse_wood_near_town_center":
+        lines.append("这片散木先向城镇中心交付。请回查成片树林、改选资源区或暂缓伐木场。")
+    else:
+        lines.append('可以换落点、回查其他资源区或暂缓。若保留相同提案，附 "accept_site_tradeoff":true，并在 reason 说明这笔建造的用途。')
     return "\n" + "\n".join(lines)

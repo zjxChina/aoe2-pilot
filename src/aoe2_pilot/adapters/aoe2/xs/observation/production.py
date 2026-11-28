@@ -43,7 +43,7 @@ def pending_villager_births(snapshot, samples, training):
             return None
         if previous_births is not None:
             pending = max(0, pending - (births - previous_births))
-        pending += 1
+        pending = max(0, pending + (-1 if order["action"] == "cancel_villager" else 1))
         previous_births = births
     return max(0, pending - (snapshot.created - previous_births))
 
@@ -58,7 +58,11 @@ def town_center_production(snapshot, samples, commands):
         births_since_receipt = None
         if created_at_receipt is not None and 0 <= created_at_receipt <= snapshot.created:
             births_since_receipt = snapshot.created - created_at_receipt
-        center.update(accepted_pending_birth_at_least=pending_villager_births(snapshot, samples, training),
+        changes = [order for order in commands if order["target"] == center["id"]
+                   and order["game_s"] <= snapshot.game_s
+                   and (order["action"] == "cancel_villager"
+                        or (order["action"] == "train" and order.get("code") == 2))]
+        center.update(accepted_pending_birth_at_least=pending_villager_births(snapshot, samples, changes),
                       last_training_game_s=latest.get("game_s"),
                       player_births_since_last_training_receipt=births_since_receipt)
     return production

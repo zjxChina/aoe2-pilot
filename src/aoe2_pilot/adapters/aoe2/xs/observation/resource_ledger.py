@@ -8,7 +8,8 @@ from ..trials.placement_feedback import tile
 
 
 LEDGER_GAME_SECONDS = 180
-DEBITS = {"train": ("food", 2), "research_feudal": ("food", 9), "build": ("wood", 4)}
+DEBITS = {"train": (("food",), 2), "research_feudal": (("food",), 9),
+          "research_castle": (("food", "gold"), 9), "build": (("wood",), 4)}
 
 
 def stocks(snapshot):
@@ -84,13 +85,14 @@ def resource_ledger(snapshot, samples, commands, *, window_game_s=LEDGER_GAME_SE
         action, second = command["action"], command["game_s"]
         if action not in DEBITS or not history[0].game_s < second <= snapshot.game_s:
             continue
-        resource, code = DEBITS[action]
+        resources, code = DEBITS[action]
         category = f"build_{command['building']}" if action == "build" else action
-        paid = observed_debit(command, pairs.get(second), resource, code)
-        if paid is None:
-            unconfirmed[resource][category] += 1
-        else:
-            costs[resource][category] += paid
+        for resource in resources:
+            paid = observed_debit(command, pairs.get(second), resource, code)
+            if paid is None:
+                unconfirmed[resource][category] += 1
+            else:
+                costs[resource][category] += paid
 
     rows = {}
     for resource in SOURCES:

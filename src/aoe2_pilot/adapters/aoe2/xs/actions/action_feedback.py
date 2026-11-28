@@ -3,7 +3,8 @@
 from ..trials.records import append
 
 
-TRACKED_ACTIONS = ("train", "gather", "assign_farm", "build", "research_feudal", "camera")
+TRACKED_ACTIONS = ("train", "cancel_villager", "gather", "assign_farm", "build",
+                   "research_feudal", "research_castle", "camera")
 ACTION_PARAMETERS = ("actors", "resource", "resource_id", "building", "point", "site", "direction", "reassign")
 
 

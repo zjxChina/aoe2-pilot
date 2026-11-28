@@ -8,6 +8,7 @@ from ..trials.build_evidence import DROP_OFFS, complete
 
 
 FOOTPRINT_WIDTHS = {"town_center": 4, "farm": 3, "barracks": 3, "house": 2, "mill": 2,
+                    "market": 4, "blacksmith": 3, "archery_range": 3, "stable": 3,
                     "lumber_camp": 2, "mining_camp": 2}
 FOOD_BUILDINGS = {"town_center", "mill", "farm"}
 OBSTACLE_QUANTITY = {"wood": "wood", "berries": "food", "gold": "wood", "stone": "food",

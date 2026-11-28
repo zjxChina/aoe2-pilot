@@ -19,6 +19,29 @@ from xs_fixtures import entity, sample
 
 
 class DecisionContinuityTests(unittest.TestCase):
+    def test_stale_mine_feedback_points_to_its_own_camera_site_without_sending(self):
+        mine = entity(9916, "gold", wood=800, position=(18, 12, 0))
+        old = replace(sample(56, mine), view_scope="full")
+        current = replace(sample(70), view_scope="full")
+        camera = {"action": "camera", "site": "gold-9920"}
+        site = dict(site=camera["site"], tile=[20, 12], camera_reachable=True, camera_action=camera)
+        farther = dict(site="gold-77", tile=[9, 9], camera_action={"action": "camera", "site": "gold-77"})
+        report = dict(gold={"sites": [farther, site]})
+        context = SimpleNamespace(allocation={"resource_report": report})
+        view = SimpleNamespace(snapshot=current, targets={})
+        entry = dict(turn=108, game_s=69, action="gather", requested_target="G9916",
+                     requested_parameters={"resource": "gold"}, reason_code="invalid_target",
+                     message="旧编号", receipt_status="not_applicable", delivery="not_sent")
+        feedback = observed_action_feedback(view, context, [], [entry], samples=[old])
+        summary = recent_action_summary([], feedback)
+        self.assertEqual(summary[0]["camera_action"], camera)
+        self.assertEqual(summary[0]["delivery"], "not_sent")
+        self.assertNotIn("details", entry)
+        for prior in ([replace(old, game_s=71)], [replace(old, entities={9916: dict(mine, wood=0)})]):
+            self.assertEqual(observed_action_feedback(view, context, [], [entry], samples=prior), [entry])
+        view.targets = {9916: mine}
+        self.assertEqual(observed_action_feedback(view, context, [], [entry], samples=[old]), [entry])
+
     def test_one_item_survives_other_actions_and_can_be_deferred_or_closed(self):
         plan = dict(status="active", purpose="核对林区", next_step="先看成片林", site="forest-42")
         saved = update_pending_item({"action": "train", "pending_item": plan}, None)

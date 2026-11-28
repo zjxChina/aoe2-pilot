@@ -28,6 +28,12 @@ $env:DEEPSEEK_API_KEY = [Net.NetworkCredential]::new('', (Read-Host 'DeepSeek AP
 aoe2-pilot --profile $profilePath run --map arena --civ-id 2 --feudal --output runs/arena-first --confirm-offline-single-player
 ```
 
+测试升城堡时，使用已更新的定制地图，将任务选为 `--castle`。可从封建时代开局单独验证升城堡，也可从黑暗时代开局。模型自行决定经济和建设，游戏负责判定研发条件。
+
+```powershell
+aoe2-pilot --profile $profilePath run --map arabia --civ-id 2 --castle --output runs/arabia-castle --confirm-offline-single-player
+```
+
 在等待时间内开始新局，并保持窗口化游戏在前台。每局先执行 `prepare`，并使用新的输出目录。没有将命令加入 `PATH` 时，可以用 `python -m aoe2_pilot.adapters.aoe2.xs` 运行同一入口。
 
 `run` 需要明确选择任务。以下默认值可用对应参数覆盖。`--seconds` 是连接对局后用于运行的现实秒数，`--post-feudal-game-seconds` 才是游戏内秒数。预算用尽时，报告区分运行时长用尽和决策轮数用尽。
@@ -35,6 +41,7 @@ aoe2-pilot --profile $profilePath run --map arena --civ-id 2 --feudal --output r
 | 模式 | `--seconds` | `--turns` | `--model-seconds` | `--listen-wait` |
 | --- | ---: | ---: | ---: | ---: |
 | `--feudal` | 780 | 150 | 24 | 120 |
+| `--castle` | 1320 | 220 | 24 | 120 |
 | `--feudal --resume --post-feudal-game-seconds N` | 600 | 120 | 24 | 120 |
 | `--build-dropoffs` | 600 | 100 | 24 | 120 |
 | `--xs-smoke-test` | 360 | 38 | 18 | 30 |
@@ -59,10 +66,13 @@ aoe2-pilot --profile $profilePath run --map arena --feudal --output runs/arena-o
 
 - 模型请求改派超过六人时，`dispatch` 分别记录请求、已发、未发的人选及游戏回执。已发只表示指令写入，游戏确认接受也仍需后续观察工作结果。未发人选由模型在新一轮决定是否继续安排。
 - 封建报告用 `goal_status` 记录是否到达封建，用 `research_command_status` 记录本次命令的证据，用 `standard_checks` 核对标准费用、时长和采样。观测到的食物净扣减会受到同时入库的影响。
+- 城堡报告沿用 `goal_status` 和 `research_command_status`。验收需要匹配本次 XS 研发回执，随后从游戏观测到城堡时代及研发完成。报告中的末次封建和首次城堡采样给出升级时间范围。
 - 训练从 `town_center_production.centers` 选择本轮可用的城镇中心。生产摘要与执行检查共用食物、实时费用、人口和余量。`action_feedback` 记录模型原始目标、实际目标、检查阶段、发送状态、回执和当时的事实。已接受训练后，生产摘要还记录待核对出生的订单下界及随后观察到的己方出生数量。
+- 实验性 `cancel_villager` 仅在 `1616×909` 客户区、单座城镇中心、记录显示一笔待出生订单且队首识别为村民时提供。运行器用游戏原生的 Ctrl 加左键取消一项，并在新帧核对队列、退款和出生记录。证据不足时保留未确认状态。
 - 派工、建造、封建研发和换镜头也写入 `action_feedback`。`review` 表示落点等待确认，`receipt` 表示 XS 回执阶段，`sent` 加 `unknown` 表示已发送但尚无可核对的回执。后续采样的 `observed_effect` 按原命令序号补上村民目标、施工、研发或镜头证据。
 - 封建研发中，`research_economy` 给出四种资源当前在岗人数、最近最多 30 游戏秒内确认的入库量和实际观察窗口。
 - 调配表的 `work_areas` 把各采集区的人数、最近一次确认的交付、交付点直线距离与最近一次转场放在一起。`site` 可供模型回查或委托选址。
+- 斥候独立探路。镜头按基地、固定资源区或方向移动。派工或派建造者的直线距离超过 34 格时，须明确附 `allow_long_travel:true` 才会下令。工作区把已到资源附近的人和仍在外面的人分开计数。
 - 封建后续跑写入 `post-feudal-result.json`。`run_status` 表示是否达到指定游戏时长并保持封建或以上，宽泛的经营目标保留 `goal_status: unverified`，经济变化汇总在同份报告中。
 - `visible_resource_stats` 汇总当前画面内可见资源的数量和余量，`current_targets` 提供本轮可用编号，包括图上省略的标号。最近的派工拒绝作为历史反馈。侦察看到的旧资源点可用来回查，派工使用新画面的编号。
 - 委托选址会记录搜索范围、筛掉的占地和近期落点反馈。建造共用同一套选址复核，提供本局造价、估计占地、按建筑用途计算的交付或布局证据，以及可回查的替代资源区。已知区域的历史数量带观察时间。一般取舍记入 `site_advice`。出现待复核落点时，模型可以换点、回查或暂缓。如选择继续同一提案，须显式附 `accept_site_tradeoff:true`，仍须通过游戏动作校验。

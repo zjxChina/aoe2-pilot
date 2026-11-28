@@ -6,7 +6,7 @@ from ..bridge.xs_bridge import RESOURCES, SOURCES, STOCK_BY_SOURCE
 
 ECONOMY_CARDS = ("economy-allocation", "food-income", "wood-income", "gold-income",
                  "stone-income", "resource-dropoff", "building-layout", "find-food-xs", "villager-production",
-                 "feudal-prerequisites")
+                 "feudal-prerequisites", "castle-prerequisites")
 
 CARD_TOPICS = (
     "按现有收入、库存和近期支出调整各资源分工",
@@ -19,6 +19,7 @@ CARD_TOPICS = (
     "通过现有视野、侦察和镜头查找新的食物来源",
     "比较村民训练、待出生队列、新人上岗与近期食物支出",
     "哪些建筑可用于升封建，如何根据建筑用途选择",
+    "升城堡的资源、封建建筑前置和城镇中心研发条件",
 )
 
 KNOWLEDGE_DIRECTORY = (
@@ -70,7 +71,7 @@ def knowledge_choice(answer, decision=None, *, food_plan_changed=False):
                 food_plan_changed=food_plan_changed)
 
 
-def select_economy_cards(last_choice=None, *, search_intent=None, dropoff_resources=(), research_not_ready=False):
+def select_economy_cards(last_choice=None, *, search_intent=None, dropoff_resources=(), research_not_ready=False, castle_not_ready=False):
     choice = last_choice or {}
     selected = {"economy-allocation"}
     requested = choice.get("knowledge_card")
@@ -78,6 +79,8 @@ def select_economy_cards(last_choice=None, *, search_intent=None, dropoff_resour
         selected.add(requested)
     if research_not_ready:
         selected.add("feudal-prerequisites")
+    if castle_not_ready:
+        selected.add("castle-prerequisites")
 
     action = choice.get("action")
     if action == "train":

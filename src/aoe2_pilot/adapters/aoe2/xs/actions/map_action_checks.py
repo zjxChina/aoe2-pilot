@@ -5,7 +5,8 @@ from statistics import median
 
 from ..trials.build_evidence import STOCKS
 from .building_space import existing_delivery, farm_dropoff, finished_dropoffs, site_space
-from .build_site import BASE_BUILDINGS, base_layout, farm_view_error, footprint_clear, layout_for_point, occupied_tiles
+from .build_site import BASE_BUILDINGS, EXTRA_OCCUPANCY_BUILDINGS, base_layout, farm_view_error, footprint_clear
+from .build_site import layout_for_point, occupied_tiles, overlaps_resource_tiles, recent_resource_obstacles
 from .action_feedback import ActionCheckError
 from ..bridge.xs_bridge import RESOURCES, SCOUT_MOVE, available_worker
 from ..observation.game_observation import RESOURCE_QUANTITY, map_point_visible
@@ -21,8 +22,24 @@ REJECTIONS = {
     15: "XS 未确认农田派工的村民属于己方且当前可调动。",
 }
 
+LOCAL_VILLAGER_TRAVEL_TILES = 34
 
-def map_command(decision, observed, current, size):
+
+def check_villager_travel(decision, snapshot, point):
+    if decision.get("allow_long_travel") is True:
+        return
+    travel = {worker: round(dist(snapshot.entities[worker]["position"][:2], point[:2]), 1)
+              for worker in decision["actors"]}
+    distant = {worker: tiles for worker, tiles in travel.items() if tiles > LOCAL_VILLAGER_TRAVEL_TILES}
+    if distant:
+        body = "、".join(f"{worker} 距目标 {tiles:g} 格" for worker, tiles in distant.items())
+        raise ActionCheckError("long_villager_travel",
+                               f"{body}（直线估计）。请核对村民实际位置并考虑附近目标。"
+                               "若确实要远距离转场，说明用途并附 allow_long_travel:true。",
+                               details={"worker_travel_tiles": distant})
+
+
+def map_command(decision, observed, current, size, *, samples=()):
     if decision["action"] == "scout":
         scout = current.records("scout").get(decision["target"])
         if scout is None:
@@ -39,7 +56,9 @@ def map_command(decision, observed, current, size):
     if decision["action"] == "camera" and decision["target"] >= 0:
         target = current.entities.get(decision["target"])
         original = observed.entities.get(decision["target"])
-        if target and original and target["kind"] == original["kind"] and target["kind"] in ("scout", "town_center"):
+        if original and original["kind"] == "scout":
+            raise ActionCheckError("scout_camera_disabled", "斥候独立探路。请使用固定地点切镜头。")
+        if target and original and target["kind"] == original["kind"] == "town_center":
             return 4
         if not target or any(abs(value - center) > 17 for value, center in zip(decision["point"], current.camera)):
             raise ValueError("目标离当前镜头太远，请先向它所在方向移一段")
@@ -61,6 +80,7 @@ def map_command(decision, observed, current, size):
     if not all(actor in frame.entities and available_worker(frame.entities[actor], reassign)
                for frame in (observed, current)):
         raise ActionCheckError("worker_unavailable", "建造者当前不是空闲村民，或仍在施工。改派已有工作请显式设置 reassign。")
+    check_villager_travel(decision, current, decision["point"])
     if decision["resource_id"] is not None:
         anchor = current.entities.get(decision["resource_id"])
         if not anchor or anchor["kind"] != decision["resource"]:
@@ -68,11 +88,18 @@ def map_command(decision, observed, current, size):
         if anchor[RESOURCE_QUANTITY[anchor["kind"]]] <= 0:
             raise ActionCheckError("resource_depleted", "选址依赖的资源已耗尽，请重新观察该区域")
     grounding = decision.get("site_grounding")
+    building = decision["building"]
+    if building in EXTRA_OCCUPANCY_BUILDINGS:
+        if (current.camera, current.zoom) != (observed.camera, observed.zoom):
+            raise ActionCheckError("view_changed", "镜头已变化，请用新画面重新选营地落点。")
+        if overlaps_resource_tiles(decision["point"], building, recent_resource_obstacles(current, samples)):
+            raise ActionCheckError("recently_observed_resource_occupancy",
+                                   "落点与最近看见的树木或矿物重叠，请另选空地或回查。")
     if grounding:
         if grounding.get("dropoff") and all(row["id"] != grounding["dropoff"]["id"]
                                             for row in finished_dropoffs(current, "food")):
             raise ValueError("农田指定的交粮点已不可用，请重选")
-        if not footprint_clear(decision["point"], decision["building"], current, size, occupied_tiles(current)):
+        if not footprint_clear(decision["point"], building, current, size, occupied_tiles(current)):
             raise ValueError("工具找到的占地已不再可确认，请重新观察该区域")
     cost = current.building_cost(decision["building"])
     if current.wood < cost:
@@ -95,8 +122,10 @@ def same_site(decision, previous):
 
 
 def workers_targeting(snapshot, source_ids):
-    sources = set(source_ids)
-    return sum(worker["target"] in sources for worker in snapshot.records("worker").values())
+    sources = {ident: snapshot.entities[ident]["position"] for ident in source_ids if ident in snapshot.entities}
+    return sum(worker["target"] in sources
+               and dist(worker["position"][:2], sources[worker["target"]][:2]) <= WORK_AREA_TILES
+               for worker in snapshot.records("worker").values())
 
 
 def site_context(decision, snapshot, size=None, placements=(), *, previous_review=None):
@@ -176,12 +205,13 @@ def resource_options(decision, report):
 
 
 def build_site_review(decision, *, resource_report=None):
-    """Flag placement tradeoffs once so the model can choose whether to keep its proposal."""
+    """Evaluate placement constraints and flag tradeoffs for review."""
     group = decision.get("site_resource")
     activity = decision["site_activity"]
     space = decision["site_space"]
     farm_delivery = decision.get("site_dropoff")
     checks = []
+    blocked_by = None
     if space["resources"] or any(row["overlaps"] for row in space["neighbors"]):
         checks.append("possible_footprint_overlap")
     if decision["building"] in (*BASE_BUILDINGS, "lumber_camp", "mining_camp") and space["tight_food_edge"]:
@@ -203,6 +233,12 @@ def build_site_review(decision, *, resource_report=None):
         if (old_distance is not None and old_distance <= WORK_AREA_TILES) or space["tight_food_edge"]:
             checks.append("small_wood_group_with_nearby_dropoff" if old_distance is not None
                           and old_distance <= WORK_AREA_TILES else "small_wood_group_at_food_edge")
+        if old_distance is not None and old_distance <= WORK_AREA_TILES:
+            town_center_sources = sum(row["nearest_for_sources"] for row in group.get("existing_dropoffs", ())
+                                      if row["kind"] == "town_center")
+            if town_center_sources >= group["count"]:
+                blocked_by = "sparse_wood_near_town_center"
+                checks.append(blocked_by)
     if group and group["nearest_tiles"] > 4.5:
         checks.append("far_from_resource_group")
     if group and group["existing_median_tiles"] is not None and group["median_tiles"] >= group["existing_median_tiles"]:
@@ -216,6 +252,7 @@ def build_site_review(decision, *, resource_report=None):
         return None
     review = dict(building=decision["building"], point=decision["point"], resource_id=decision["resource_id"],
                   wood_cost=decision.get("site_wood_cost"), observed_game_s=decision.get("site_observed_game_s"),
+                  blocked_by=blocked_by,
                   checks=checks, requires_confirmation=any(check in checks for check in (
                       "possible_footprint_overlap", "small_wood_group_with_nearby_dropoff",
                       "small_wood_group_at_food_edge", "mill_tight_to_town_center", "no_confirmed_wood_at_site",
@@ -227,7 +264,7 @@ def build_site_review(decision, *, resource_report=None):
 
 
 def needs_site_review(review, previous, accept_tradeoff):
-    if not accept_tradeoff or not same_site(review, previous):
+    if review.get("blocked_by") or not accept_tradeoff or not same_site(review, previous):
         return True
     if set(review["checks"]) - set(previous["checks"]):
         return True

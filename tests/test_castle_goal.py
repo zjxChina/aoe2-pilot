@@ -1,0 +1,40 @@
+import unittest
+from dataclasses import replace
+
+from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
+from aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch import command_from
+from aoe2_pilot.adapters.aoe2.xs.trials.castle_goal import castle_research_blocker, evaluate_castle
+from xs_fixtures import entity, sample
+
+
+class CastleGoalTests(unittest.TestCase):
+    def setUp(self):
+        self.center = entity(42, "town_center")
+        self.ready = replace(sample(100, self.center, food=810), age=1, castle_state=1,
+                             castle_food_cost=800, castle_gold_cost=200, castle_research_seconds=160,
+                             minerals={"gold": 205})
+
+    def test_dispatch_checks_live_costs_and_readiness(self):
+        decision = parse_decision({"action": "research_castle", "target": "T42"}, self.ready.entities,
+                                  map_actions=True, feudal=True, castle=True)
+        self.assertEqual(command_from(decision, self.ready, self.ready), 10)
+        for overrides, code in [
+            ({"age": 0}, "research_wrong_age"), ({"castle_state": 0}, "research_not_ready"),
+            ({"castle_state": 4}, "research_not_ready"), ({"castle_food_cost": 820}, "insufficient_food"),
+            ({"castle_gold_cost": 210}, "insufficient_gold"), ({"minerals": {}}, "research_cost_unknown"),
+        ]:
+            with self.subTest(code=code):
+                self.assertEqual(castle_research_blocker(replace(self.ready, **overrides)).reason_code, code)
+
+    def test_acceptance_and_progress_are_distinct_from_age_transition(self):
+        order = dict(action="research_castle", target=42, sequence=2, game_s=101)
+        receipt = dict(sequence=2, verb=10, code=9, target=42, game_s=101,
+                       food_before=810, gold_before=205)
+        researching = replace(self.ready, game_s=101, castle_state=2, receipt=receipt)
+        castle = replace(researching, game_s=261, age=2, castle_state=3)
+        self.assertFalse(evaluate_castle([self.ready, researching], [order])["verified"])
+        self.assertFalse(evaluate_castle([self.ready, castle], [dict(order, sequence=3)])["verified"])
+        result = evaluate_castle([self.ready, researching, castle], [order])
+        self.assertTrue(result["verified"])
+        self.assertEqual(result["last_feudal_observed_s"], 101)
+        self.assertEqual(result["first_castle_observed_s"], 261)

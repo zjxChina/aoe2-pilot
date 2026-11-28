@@ -14,7 +14,8 @@ GOAL = """你是游戏 Agent，操作《帝国时代 II：决定版》蓝方。�
 building 也可为 mill（磨坊，对应浆果、家畜或猎物）或 mining_camp（采矿场，对应黄金或石料）。只选一名施工者，木材费用见 costs.building_wood。用原图找完整的2×2空地，用第二张图白色十字读建筑中心X/Y，精确到半格。避开树、矿、墙和建筑。W树、B浆果、F家畜、D猎物、G黄金、S石料、V村民、T城镇中心、L伐木场、M磨坊、C采矿场。
 {"action":"gather","actors":[数字村民ID],"target":数字资源ID,"reason":"依据"}（可派多名空闲村民）
 {"action":"camera","target":数字资源或建筑ID,"reason":"想看哪里"}（己方城镇中心和斥候可从远处直接回看；也可用 "point":[地图X,地图Y] 选画面白色十字，或用 "direction":"left" 从 camera_steps 选一个画面方向）
-{"action":"scout","target":己方斥候ID,"point":[地图X,地图Y],"reason":"想探哪一段"}（E 是斥候。在白色网格选一个方向的可达点，镜头可用 camera 跟到斥候当前的位置）
+{"action":"scout","target":己方斥候ID,"point":[地图X,地图Y],"reason":"想探哪一段"}（E 是斥候。在白色网格选一个方向的可达点，斥候独立探路）
+派工和建造按村民实际位置选目标；直线超过34格时，确认值得转场可附 allow_long_travel:true 并写明用途。
 {"action":"train","target":数字城镇中心ID,"reason":"依据"}（费用见 costs.villager_food）
 {"action":"observe","reason":"等待什么或重看什么"}
 build 会让你指定的村民转去建造，即使他现在正在采集，施工中的村民除外。放置已发送后先观察地基和施工。超过十几游戏秒仍无扣费、地基或施工，则重新看图选点。完工后村民可能自行采集，也可以派工。gather 想改派已有工作的村民须附 "reassign":true。新交付点由实际交付确认。"""

@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from PIL import Image
 
+from aoe2_pilot.adapters.aoe2.xs.actions.action_feedback import ActionCheckError
 from aoe2_pilot.adapters.aoe2.xs.actions.map_action_checks import map_command
 from aoe2_pilot.adapters.aoe2.xs.trials.feudal_goal import feudal_prompt
 from aoe2_pilot.adapters.aoe2.xs.observation.food_transition import food_context
@@ -15,12 +16,39 @@ from aoe2_pilot.adapters.aoe2.xs.observation.game_observation import resource_se
 from aoe2_pilot.adapters.aoe2.xs.observation.game_observation import remember_decision_reason
 from aoe2_pilot.adapters.aoe2.xs.observation.action_evidence import recent_action_summary
 from aoe2_pilot.adapters.aoe2.xs.observation.game_observation import retain_view_reason, update_resource_search_intent
-from aoe2_pilot.adapters.aoe2.xs.observation.resource_report import resource_report
+from aoe2_pilot.adapters.aoe2.xs.observation.resource_report import mining_survey_feedback, resource_report
 from xs_fixtures import entity, sample
 from aoe2_pilot.adapters.aoe2.xs.actions.auto_scout import enable_auto_scout
 
 
 class ScoutTests(unittest.TestCase):
+    def test_empty_mine_recheck_provides_a_valid_optional_scout_move(self):
+        scout = entity(51, "scout", position=(97, 52, 0))
+        snapshot = replace(sample(41, scout), camera=(60, 52, 0), view_scope="full")
+        view = SimpleNamespace(snapshot=snapshot, last_camera={"sequence": 4}, capture_size=(1280, 728),
+                               look_options=camera_steps(snapshot, (1280, 728)))
+        order = dict(action="camera", site="gold-77", point=[60.5, 52.5], game_s=35, sequence=4)
+        site = dict(site="gold-77", tile=[60.5, 52.5], state="centered_without_confirmed_site",
+                    current_target_count=0)
+        report = {"gold": {"sites": [site]}, "stone": {"sites": []}}
+        review = mining_survey_feedback(view, report, [order])
+        self.assertEqual(review["state"], "no_current_target")
+        self.assertTrue(review["currently_centered"])
+        decision = parse_decision(review["scout_action"], snapshot.entities, map_actions=True, feudal=True)
+        self.assertEqual(map_command(decision, snapshot, snapshot, view.capture_size), SCOUT_MOVE)
+        self.assertFalse(review["scout_waypoint"])
+        prompt = feudal_prompt(snapshot, [], {}, [], None, mining_survey=review)
+        self.assertIn("没有可派工的金矿编号", prompt)
+        self.assertIn('"scout_action"', prompt)
+        site["current_target_count"] = 1
+        self.assertIsNone(mining_survey_feedback(view, report, [order]))
+        site["current_target_count"] = 0
+        site.update(state="reviewed_no_current_target", last_checked_game_s=40)
+        view.last_camera = {"sequence": 5}
+        review = mining_survey_feedback(view, report, [order])
+        self.assertFalse(review["currently_centered"])
+        self.assertEqual(review["checked_game_s"], 40)
+
     def test_an_ordinary_action_can_carry_the_models_own_search_plan(self):
         recent = []
         reason = "先砍散树，等确认成片林区后再决定是否建伐木场"
@@ -230,13 +258,17 @@ class ScoutTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "己方斥候"):
             parse_decision(answer, {51: entity(51)}, map_actions=True)
 
-    def test_can_center_camera_on_current_owned_scout_outside_the_view(self):
+    def test_scout_cannot_be_used_as_a_camera_anchor(self):
         scout = entity(51, "scout", position=(60, 65, 0))
         snapshot = sample(2, scout)
-        decision = parse_decision({"action": "camera", "target": 51}, snapshot.entities, map_actions=True)
-        self.assertEqual(map_command(decision, snapshot, snapshot, (1280, 720)), 4)
-        with self.assertRaisesRegex(ValueError, "目标离当前镜头"):
-            map_command(decision, snapshot, sample(4), (1280, 720))
+        for field, value in (("target", 51), ("target", "E51"), ("site", "E51")):
+            with self.subTest(field=field, value=value), self.assertRaises(ActionCheckError) as blocked:
+                parse_decision({"action": "camera", field: value}, snapshot.entities, map_actions=True, feudal=True)
+            self.assertEqual(blocked.exception.reason_code, "scout_camera_disabled")
+        replayed = dict(action="camera", target=51, point=[60, 65], actors=[])
+        with self.assertRaises(ActionCheckError) as blocked:
+            map_command(replayed, snapshot, snapshot, (1280, 720))
+        self.assertEqual(blocked.exception.reason_code, "scout_camera_disabled")
 
     def test_can_return_to_own_town_center_from_distant_scout_view(self):
         center = entity(10, "town_center", position=(97, 174, 0))

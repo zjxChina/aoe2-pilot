@@ -94,6 +94,10 @@ class DpiClicker:
         with system_dpi_context():
             return self.backend.left_click(request)
 
+    def ctrl_left_click(self, request):
+        with system_dpi_context():
+            return self.backend.ctrl_left_click(request)
+
     def right_click(self, request):
         with system_dpi_context():
             return self.backend.right_click(request)
@@ -119,6 +123,37 @@ class Win32ClickBackend:
 
     def right_click(self, request: ClickRequest) -> ClickReceipt:
         return self._click(request, "right")
+
+    def ctrl_left_click(self, request: ClickRequest) -> ClickReceipt:
+        try:
+            platform = self._platform or _Win32Platform()
+        except Exception as error:
+            return ClickReceipt("rejected", code="input_backend_unavailable", detail=str(error))
+        rejection = self._move_to_target(request, platform)
+        if rejection is not None:
+            return rejection
+        failure = self._pre_send_check(request, platform)
+        if failure or platform.keys_down():
+            return ClickReceipt("rejected", code=failure or "modifier_or_button_held")
+        try:
+            count = int(platform.send_ctrl_left_click())
+        except Exception:
+            count = -1
+        if count == 4:
+            return ClickReceipt("sent", code="sent", sent_count=4, down_sent=True, up_sent=True)
+        if count == 0:
+            return ClickReceipt("rejected", code="sendinput_failed")
+        # Never repeat the click after a partial or unknown send.
+        if count in (-1, 2):
+            try:
+                platform.send_left_up()
+            except Exception:
+                pass
+        try:
+            platform.send_key_up(VK_CONTROL)
+        except Exception:
+            pass
+        return ClickReceipt("uncertain", code="partial_input", sent_count=max(0, count))
 
     def move_cursor(self, request: ClickRequest) -> ClickReceipt:
         try:
@@ -411,6 +446,15 @@ class _Win32Platform:
         events[1].type = 0
         events[1].mi.dwFlags = MOUSEEVENTF_LEFTUP
         return int(self._user32.SendInput(2, events, ctypes.sizeof(_Input)))
+
+    def send_ctrl_left_click(self) -> int:
+        events = (_Input * 4)()
+        events[0].type = events[3].type = INPUT_KEYBOARD
+        events[0].ki.wVk = events[3].ki.wVk = VK_CONTROL
+        events[1].mi.dwFlags = MOUSEEVENTF_LEFTDOWN
+        events[2].mi.dwFlags = MOUSEEVENTF_LEFTUP
+        events[3].ki.dwFlags = KEYEVENTF_KEYUP
+        return int(self._user32.SendInput(4, events, ctypes.sizeof(_Input)))
 
     def send_left_up(self) -> int:
         event = (_Input * 1)()

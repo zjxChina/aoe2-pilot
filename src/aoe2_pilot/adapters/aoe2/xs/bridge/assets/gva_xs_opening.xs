@@ -12,6 +12,11 @@ const int openingHouse = 70;
 const int openingBarracks = 12;
 const int openingFarm = 50;
 const int openingFeudalTech = 101;
+const int openingCastleTech = 102;
+const int openingMarket = 84;
+const int openingBlacksmith = 103;
+const int openingArcheryRange = 87;
+const int openingStable = 101;
 int openingToken = 0;
 int openingSecond = 0;
 int frameRows = 0;
@@ -20,6 +25,7 @@ int lastVerb = 0;
 int lastCode = 0;
 int lastTarget = -1;
 int lastFood = 0;
+int lastGold = 0;
 int lastWood = 0;
 int lastCommandSecond = 0;
 int wantedView = 0;
@@ -46,6 +52,10 @@ int miningCamps = -1;
 int houses = -1;
 int barracks = -1;
 int farms = -1;
+int markets = -1;
+int blacksmiths = -1;
+int archeryRanges = -1;
+int stables = -1;
 
 bool openingActor(int unit = -1, bool reassign = false) {
     if (xsDoesUnitExist(unit) == false) {
@@ -104,6 +114,10 @@ int openingBuildingKind(int objectId = -1) {
     if (objectId == openingHouse) { return (17); }
     if (objectId == openingBarracks) { return (18); }
     if (objectId == openingFarm) { return (19); }
+    if (objectId == openingMarket) { return (27); }
+    if (objectId == openingBlacksmith) { return (28); }
+    if (objectId == openingArcheryRange) { return (29); }
+    if (objectId == openingStable) { return (30); }
     return (0);
 }
 
@@ -165,6 +179,12 @@ void openingMapOrder(int verb = 0, int target = 0, int count = 0) {
     if (count != 1 || openingBuildingKind(target) == 0) {
         return;
     }
+    if (openingBuildingKind(target) >= 27 &&
+        (xsGetObjectAttribute(1, target, cAvailableFlag) == 0 ||
+         xsGetObjectAttribute(1, target, cDisabledFlag) != 0)) {
+        lastCode = 15;
+        return;
+    }
     int actor = xsArrayGetInt(requested, 0);
     if (openingActor(actor, verb == 6) == false) {
         return;
@@ -180,23 +200,31 @@ void openingMapOrder(int verb = 0, int target = 0, int count = 0) {
     lastCode = 4;
 }
 
-void openingResearch(int center = -1) {
+void openingResearch(int center = -1, int tech = 101) {
     lastCode = 10;
     if (xsDoesUnitExist(center) == false || xsGetUnitOwner(center) != 1 ||
         xsGetUnitObjectId(center) != townCenterObject) {
         return;
     }
-    if (xsPlayerAttribute(1, cAttributeCurrentAge) != cDarkAge ||
-        xsGetTechState(openingFeudalTech, 1) != cTechStateReady) {
+    int requiredAge = cDarkAge;
+    if (tech == openingCastleTech) {
+        requiredAge = cFeudalAge;
+    }
+    if (xsPlayerAttribute(1, cAttributeCurrentAge) != requiredAge ||
+        xsGetTechState(tech, 1) != cTechStateReady) {
         lastCode = 11;
         return;
     }
-    int foodCost = xsGetTechAttribute(1, openingFeudalTech, cTechCost, cAttributeFood);
+    int foodCost = xsGetTechAttribute(1, tech, cTechCost, cAttributeFood);
     if (foodCost >= 0 && lastFood < foodCost) {
         lastCode = 12;
         return;
     }
-    if (xsInitiateResearch(center, openingFeudalTech)) {
+    if (tech == openingCastleTech && lastGold < xsGetTechAttribute(1, tech, cTechCost, cAttributeGold)) {
+        lastCode = 14;
+        return;
+    }
+    if (xsInitiateResearch(center, tech)) {
         lastCode = 9;
     }
 }
@@ -231,6 +259,7 @@ void openingRead() {
     lastVerb = verb;
     lastTarget = target;
     lastFood = xsPlayerAttribute(1, cAttributeFood);
+    lastGold = xsPlayerAttribute(1, cAttributeGold);
     lastWood = xsPlayerAttribute(1, cAttributeWood);
     lastCommandSecond = openingSecond;
     lastCode = 3;
@@ -275,7 +304,9 @@ void openingRead() {
     } else if (verb == 3 || verb == 4 || verb == 6 || verb == 9) {
         openingMapOrder(verb, target, count);
     } else if (verb == 8 && count == 0) {
-        openingResearch(target);
+        openingResearch(target, openingFeudalTech);
+    } else if (verb == 10 && count == 0) {
+        openingResearch(target, openingCastleTech);
     }
 }
 
@@ -440,7 +471,8 @@ void openingFoundation(int worker = -1) {
 }
 
 void openingCost(int kind = 0, int objectId = 0) {
-    openingRow(24, kind, objectId, 0, 0, xsGetObjectAttribute(1, objectId, cWoodCost) * 1000.0);
+    openingRow(24, kind, objectId, xsGetObjectAttribute(1, objectId, cAvailableFlag),
+               xsGetObjectAttribute(1, objectId, cDisabledFlag), xsGetObjectAttribute(1, objectId, cWoodCost) * 1000.0);
 }
 
 void openingSnapshot() {
@@ -466,6 +498,14 @@ void openingSnapshot() {
     openingCost(17, openingHouse);
     openingCost(18, openingBarracks);
     openingCost(19, openingFarm);
+    openingCost(27, openingMarket);
+    openingCost(28, openingBlacksmith);
+    openingCost(29, openingArcheryRange);
+    openingCost(30, openingStable);
+    openingRow(26, openingCastleTech, xsGetTechState(openingCastleTech, 1),
+               xsGetTechAttribute(1, openingCastleTech, cTechResearchTime, 0), 0,
+               xsGetTechAttribute(1, openingCastleTech, cTechCost, cAttributeFood),
+               xsGetTechAttribute(1, openingCastleTech, cTechCost, cAttributeGold));
     openingRow(25, openingFeudalTech, villagerObject, xsGetTechAttribute(1, openingFeudalTech, cTechResearchTime, 0),
                0, xsGetTechAttribute(1, openingFeudalTech, cTechCost, cAttributeFood),
                xsGetObjectAttribute(1, villagerObject, cFoodCost) * 1000.0);
@@ -477,6 +517,10 @@ void openingSnapshot() {
     houses = xsGetPlayerUnitIds(1, openingHouse, houses);
     barracks = xsGetPlayerUnitIds(1, openingBarracks, barracks);
     farms = xsGetPlayerUnitIds(1, openingFarm, farms);
+    markets = xsGetPlayerUnitIds(1, openingMarket, markets);
+    blacksmiths = xsGetPlayerUnitIds(1, openingBlacksmith, blacksmiths);
+    archeryRanges = xsGetPlayerUnitIds(1, openingArcheryRange, archeryRanges);
+    stables = xsGetPlayerUnitIds(1, openingStable, stables);
     if (workerIds >= 0) {
         int workers = xsArrayGetSize(workerIds);
         for (i = 0; < workers) {
@@ -528,9 +572,13 @@ void openingSnapshot() {
     openingBuildings(houses, 17);
     openingBuildings(barracks, 18);
     openingBuildings(farms, 19);
+    openingBuildings(markets, 27);
+    openingBuildings(blacksmiths, 28);
+    openingBuildings(archeryRanges, 29);
+    openingBuildings(stables, 30);
     if (lastSequence > 0) {
         openingRow(7, lastSequence, lastVerb, lastCode, lastTarget, lastCommandSecond, lastFood,
-                   xsVectorSet(lastWood, 0, 0));
+                   xsVectorSet(lastWood, lastGold, 0));
     }
     openingRow(8, frameRows, viewRequest, viewScope);
     xsCloseFile();

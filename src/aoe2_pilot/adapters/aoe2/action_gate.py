@@ -128,6 +128,8 @@ def send_request(clicker, request, *, action="left_click", reasons=None) -> Clic
             return clicker.move_cursor(request)
         if action == "right_click":
             return clicker.right_click(request)
+        if action == "ctrl_left_click":
+            return clicker.ctrl_left_click(request)
         return clicker.left_click(request)
     except Exception as error:  # a backend bug must not look like "sent"
         return ClickReceipt(

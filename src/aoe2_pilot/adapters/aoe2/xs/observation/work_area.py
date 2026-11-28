@@ -77,7 +77,11 @@ def resource_work_area(snapshot, samples, actionable, previous=None, *, resource
     groups = {ident: {other for other, position in points.items() if dist(anchor, position) <= WORK_AREA_TILES}
               for ident, anchor in points.items()}
     counts = Counter(assignments.values())
-    anchor = max(groups, key=lambda ident: (sum(counts[target] for target in groups[ident]),
+    on_site = {worker for worker, target in assignments.items()
+               if dist(snapshot.entities[worker]["position"][:2], points[target]) <= WORK_AREA_TILES}
+    on_site_counts = Counter(assignments[worker] for worker in on_site)
+    anchor = max(groups, key=lambda ident: (sum(on_site_counts[target] for target in groups[ident]),
+                                           sum(counts[target] for target in groups[ident]),
                                            len(groups[ident]), sources[ident][0]))
     dropoffs = [row for row in snapshot.entities.values() if row["kind"] in DROP_OFFS[resource]
                 and (row["kind"] == "town_center" or complete(row))]
@@ -87,6 +91,7 @@ def resource_work_area(snapshot, samples, actionable, previous=None, *, resource
     def describe_area(site_id, area_anchor, group):
         point = list(points[area_anchor])
         workers = {worker: sources[ident][1]["kind"] for worker, ident in assignments.items() if ident in group}
+        local_workers = workers.keys() & on_site
         local_sources = {ident for ident, (_, row) in sources.items()
                          if dist(point, row["position"][:2]) <= WORK_AREA_TILES}
         closest = min(dropoffs, key=lambda row: dist(point, row["position"][:2]), default=None)
@@ -102,6 +107,7 @@ def resource_work_area(snapshot, samples, actionable, previous=None, *, resource
             if quantity is not None:
                 remaining[row["kind"]] += row[quantity]
         area = dict(site=site_id, resource=resource, tile=point, worker_ids=sorted(workers),
+                    on_site_worker_ids=sorted(local_workers), off_site_worker_ids=sorted(workers.keys() - local_workers),
                     work_sources=dict(sorted(Counter(workers.values()).items())),
                     last_seen_game_s=max(sources[ident][0] for ident in group),
                     current_resource_ids=visible, current_resource_remaining=dict(remaining),
@@ -140,7 +146,8 @@ def resource_work_area(snapshot, samples, actionable, previous=None, *, resource
     other_targets = points.keys() - group
     if other_targets:
         secondary = max(sorted(other_targets),
-                        key=lambda ident: (sum(counts[target] for target in groups[ident] & other_targets),
+                        key=lambda ident: (sum(on_site_counts[target] for target in groups[ident] & other_targets),
+                                           sum(counts[target] for target in groups[ident] & other_targets),
                                            sources[ident][0]))
         secondary_site = site[:-1] + "2" if site.endswith("1") else site + "2"
         area["other_area"] = describe_area(secondary_site, secondary, groups[secondary] & other_targets)
@@ -162,6 +169,7 @@ def summarize_work_areas(work_areas):
             if area is None:
                 continue
             row = dict(site=area["site"], workers=len(area["worker_ids"]),
+                       workers_on_site=len(area.get("on_site_worker_ids", area["worker_ids"])),
                        visible_sources=len(area["current_resource_ids"]),
                        nearest_dropoff=area.get("nearest_dropoff"),
                        last_confirmed_delivery=area.get("confirmed_delivery"),

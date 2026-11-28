@@ -183,6 +183,30 @@ class FoodTransitionTests(unittest.TestCase):
         self.assertIn("两种不同类型", card)
         self.assertIn("磨坊、伐木场、采矿场和兵营", card)
 
+    def test_long_delivery_keeps_the_area_currently_being_worked(self):
+        camera = {"action": "camera", "site": "forest-4536"}
+        forest = dict(site="forest-4536", tile=[58.5, 136.5], camera_action=camera, known_resources=42,
+                      last_seen_remaining=3879, sighting_game_s=[1164, 1716])
+        delivery = dict(id=11164, kind="lumber_camp", straight_tiles=15.9, game_s=1740)
+        area = dict(site="W1", tile=[57.5, 133.5], worker_ids=list(range(10)),
+                    current_resource_ids=[], current_resource_remaining={}, confirmed_delivery=delivery)
+        report = {"wood": {"sites": [forest]}}
+        comparisons = dropoff_comparisons(report, {"wood": area}, dropoff_focus(report, {"wood": area}))
+        work = comparisons["wood"]["long_delivery"][0]
+        self.assertEqual(work["workers"], 10)
+        self.assertEqual(work["dropoff"], delivery)
+        self.assertEqual(work["distance_basis"], "observed_delivery")
+        self.assertEqual(work["nearby_resource_site"]["camera_action"], camera)
+        self.assertEqual(comparisons["wood"]["can_recheck"], [])
+
+    def test_nearby_town_center_is_not_a_long_wood_delivery(self):
+        area = dict(site="W1", tile=[42.5, 140.5], worker_ids=[11, 12], current_resource_ids=[13, 14],
+                    current_resource_remaining={"wood": 199},
+                    nearest_dropoff={"id": 10, "kind": "town_center", "straight_tiles": 6.0})
+        report = {"wood": {"sites": []}}
+        self.assertEqual(dropoff_focus(report, {"wood": area}), set())
+        self.assertEqual(dropoff_comparisons(report, {"wood": area}, {"wood"}), {})
+
     def test_remote_active_mines_get_their_own_income_cards_before_any_build(self):
         report = {stock: {"sites": []} for stock in ("gold", "stone", "food")}
         close = dict(worker_ids=[1], current_resource_ids=[11], nearest_dropoff={"straight_tiles": 2})

@@ -13,11 +13,12 @@ from .game_observation import build_observation, camera_result, camera_steps, en
 from .game_observation import map_point_visible, mark_failed_placements, mark_site, resource_search_context
 from .game_observation import visible_resource_stats
 from ..actions.map_action_checks import local_activity
+from ..actions.train_queue import cancellation_target
 from ..trials.placement_feedback import recent_placements
 from ..trials.records import append
 from .production import town_center_production
 from .resource_ledger import food_budget, resource_ledger
-from .resource_report import dropoff_comparisons, dropoff_focus, resource_report
+from .resource_report import dropoff_comparisons, dropoff_focus, mining_survey_feedback, resource_report
 from .pending_item import pending_item_view
 from .work_area import WORK_AREAS, resource_work_area, summarize_work_areas
 from .workforce import dispatch_descriptions, recent_dispatch, resource_allocation, work_source_status, workforce_context
@@ -69,7 +70,7 @@ def observe_turn(observed, image, samples, initial, commands, *, feudal_trial, m
 
 
 def describe_feudal_turn(view, samples, commands, action_failures, previous_work_areas,
-                         pending_site_review, *, post_feudal, action_feedback=()):
+                         pending_site_review, *, post_feudal, action_feedback=(), castle_trial=False):
     observed = view.snapshot
     descriptions = view.descriptions
     annotated, capture_size = view.annotated, view.capture_size
@@ -98,9 +99,12 @@ def describe_feudal_turn(view, samples, commands, action_failures, previous_work
     dispatch = recent_dispatch(observed, samples, commands, window_game_s=ECONOMY_WINDOW_GAME_S)
     if dispatch is not None:
         allocation["recent_gather_order"] = dispatch
-    budget = None if post_feudal else food_budget(observed, economy, observed.upgrade_food)
-    research_queue = None if post_feudal else feudal_queue_feedback(observed, samples, commands)
+    castle_phase = castle_trial and observed.age >= 1
+    budget = None if post_feudal or castle_phase else food_budget(observed, economy, observed.upgrade_food)
+    research_queue = None if post_feudal else feudal_queue_feedback(observed, samples, commands, castle=castle_phase)
     production = town_center_production(observed, samples, commands)
+    if (target := cancellation_target(view.image, production)) is not None:
+        production["cancel_villager_target"] = target
     placements = recent_placements(observed, samples, commands)
     view_activity = local_activity(observed, observed.camera[:2])
     mark_failed_placements(annotated, observed, placements)
@@ -163,7 +167,8 @@ def prepare_model_images(view, evidence, output, *, feudal_trial, building_trial
 def prepare_feudal_prompt(view, context, evidence, commands, previous_error, *,
                           action_failures, auto_scout_result, resource_views, search_intent,
                           pending_site_review, food_plan, last_model_choice, post_feudal, log, turn,
-                          knowledge_plan=None, action_feedback=(), decision_reasons=(), pending_item=None):
+                          knowledge_plan=None, action_feedback=(), decision_reasons=(), pending_item=None,
+                          samples=(), castle_trial=False):
     observed, capture_size = view.snapshot, view.capture_size
     descriptions, look_options, last_camera = view.descriptions, view.look_options, view.last_camera
 
@@ -171,10 +176,12 @@ def prepare_feudal_prompt(view, context, evidence, commands, previous_error, *,
     report = context.allocation["resource_report"]
     dropoff_resources = dropoff_focus(report, context.work_areas, pending_site_review)
     comparisons = dropoff_comparisons(report, context.work_areas, dropoff_resources)
+    mine_review = mining_survey_feedback(view, report, commands)
     cards = select_economy_cards(last_model_choice, search_intent=search_intent,
                                  dropoff_resources=dropoff_resources,
-                                 research_not_ready=not post_feudal and observed.feudal_state == 0)
-    action_feedback = observed_action_feedback(view, context, commands, action_feedback)
+                                 research_not_ready=not post_feudal and observed.age == 0 and observed.feudal_state == 0,
+                                 castle_not_ready=castle_trial and observed.age == 1 and observed.castle_state == 0)
+    action_feedback = observed_action_feedback(view, context, commands, action_feedback, samples=samples)
     action_summary = recent_action_summary(commands, action_feedback, decision_reasons)
     item_view = pending_item_view(pending_item, [site for row in report.values() for site in row["sites"]]
                                   + context.survey_sites)
@@ -197,10 +204,12 @@ def prepare_feudal_prompt(view, context, evidence, commands, previous_error, *,
                            mining_areas={resource: context.work_areas[resource] for resource in ("gold", "stone")
                                          if resource in context.work_areas},
                            post_feudal=post_feudal, allocation=context.allocation, resource_stats=resource_stats,
-                           dropoff_comparisons=comparisons, pending_item=item_view)
+                           dropoff_comparisons=comparisons, pending_item=item_view, mining_survey=mine_review,
+                           castle_trial=castle_trial)
     append(log, dict(event="food_observation", turn=turn, game_s=observed.game_s,
                      knowledge_cards=cards_for_context(cards, knowledge_plan), knowledge_plan=knowledge_plan,
                      dropoff_resources=sorted(dropoff_resources), dropoff_comparisons=comparisons,
+                     mining_survey=mine_review,
                      food_transition=context.food, resource_ledger=context.economy, food_budget=context.budget,
                      resource_allocation=context.allocation, visible_resource_stats=resource_stats,
                      costs=observed.cost_context(),

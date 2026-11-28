@@ -7,7 +7,7 @@ from ..trials.feudal_goal import REJECTIONS as RESEARCH_REJECTIONS
 from ..observation.game_observation import RESOURCE_QUANTITY, mark_site
 from ..observation.production import town_center_targets, training_conditions
 from .action_feedback import ActionCheckError
-from .map_action_checks import REJECTIONS
+from .map_action_checks import REJECTIONS, check_villager_travel
 from ..trials.records import append
 from ..bridge.transport import publish
 from ..bridge.xs_bridge import ACCEPTED_CODES, INBOX, MAP_RESOURCES, available_worker, encode
@@ -18,6 +18,7 @@ ACCEPTED_FEEDBACK = {
     "gather": ("gather_accepted", "awaiting_gather_observation", "XS 接受派工，等待核对村民当前目标。"),
     "build": ("build_accepted", "awaiting_foundation_observation", "游戏接受建造请求，等待地基证据。"),
     "research_feudal": ("research_accepted", "awaiting_research_observation", "游戏接受研发请求，等待队列和研发进度。"),
+    "research_castle": ("research_accepted", "awaiting_research_observation", "游戏接受城堡研发请求，等待队列和研发进度。"),
     "camera": ("camera_accepted", "awaiting_camera_observation", "游戏接受换镜头请求，等待新视野核对。"),
 }
 
@@ -72,6 +73,9 @@ def command_from(decision, observed, current):
     if decision["action"] == "research_feudal":
         from ..trials.feudal_goal import validate_research
         return validate_research(current)
+    if decision["action"] == "research_castle":
+        from ..trials.castle_goal import validate_castle_research
+        return validate_castle_research(current)
     if target["kind"] == "wood" and target["wood"] <= 0:
         raise ActionCheckError("resource_depleted", "Tree no longer has wood")
     if target["kind"] == "hunt" and target["food"] <= 0:
@@ -87,6 +91,7 @@ def command_from(decision, observed, current):
         latest = current.entities.get(actor)
         if not old or not latest or not all(available_worker(row, reassign) for row in (old, latest)):
             raise ActionCheckError("worker_unavailable", f"Worker {actor} is not confirmed idle")
+    check_villager_travel(decision, current, target["position"])
     return 5 if reassign else 1
 
 
@@ -148,6 +153,13 @@ def dispatch_command(profile, output, collector, sequence, verb, decision, view,
         command["player_villagers_created_at_receipt"] = receipt_frame.created
     append(log, dict(turn=turn, receipt=receipt, command=command))
     rejected_reason = RESEARCH_REJECTIONS.get(receipt["code"], REJECTIONS.get(receipt["code"], "XS 未接受请求。"))
+    if not accepted and action == "research_castle":
+        rejected_reason = {10: "游戏没有接受城堡时代研发，请核对队列和状态。",
+                           11: "游戏当前未允许研发城堡时代，或已在研发队列。",
+                           12: "下令时食物不足以研发城堡时代。",
+                           14: "下令时黄金不足以研发城堡时代。"}.get(receipt["code"], rejected_reason)
+    if receipt["code"] == 15 and action == "build":
+        rejected_reason = "游戏报告这种建筑当前不可建，请核对时代和建筑前置。"
     if not accepted and action == "train":
         rejected_reason = "XS 回执未接受训练，具体原因未区分。"
     if receipt["code"] == 3 and action == "gather":

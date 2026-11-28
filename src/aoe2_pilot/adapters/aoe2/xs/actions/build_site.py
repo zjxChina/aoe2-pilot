@@ -7,7 +7,7 @@ from statistics import median
 from ..trials.build_evidence import STOCKS, complete
 from .building_space import FOOD_BUILDINGS, FOOTPRINT_WIDTHS, OBSTACLE_QUANTITY, farm_dropoff, finished_dropoffs
 from .building_space import existing_delivery, footprint_bounds, footprint_relation
-from ..bridge.xs_bridge import RESOURCES
+from ..bridge.xs_bridge import CASTLE_BUILDINGS, RESOURCES
 from .action_protocol import entity_reference, parse_decision
 from .action_feedback import ActionCheckError
 from ..observation.game_observation import RESOURCE_QUANTITY, map_point_visible
@@ -15,10 +15,13 @@ from ..observation.work_area import WORK_AREAS, WORK_AREA_TILES
 
 
 AREA_BUILDINGS = {site: building for site, building in WORK_AREAS.values()}
-BASE_BUILDINGS = {"house", "barracks"}
+BASE_BUILDINGS = {"house", "barracks", *CASTLE_BUILDINGS}
 MAX_EDGE_TILES = 4.5
 VIEW_REACH_TILES = 17
 FAILED_SITE_REVIEW_GAME_S = 45
+EXTRA_OCCUPANCY_BUILDINGS = {"lumber_camp", "mining_camp"}
+RECENT_RESOURCE_OBSTACLE_GAME_S = 30
+STATIC_RESOURCE_OBSTACLES = {"wood", "gold", "stone"}
 
 
 def occupied_tiles(snapshot, placements=()):
@@ -39,6 +42,26 @@ def footprint_clear(point, building, snapshot, size, occupied):
     tiles = [(x, y) for x in range(left, right) for y in range(top, bottom)]
     return all(x >= 1 and y >= 1 and (x, y) not in occupied
                and map_point_visible((x + 0.5, y + 0.5), snapshot, size) for x, y in tiles)
+
+
+def recent_resource_obstacles(snapshot, samples):
+    """Remember stationary obstacles that were visible recently, even after LOS changes."""
+    latest = {}
+    for sample in reversed(samples):
+        if sample.game_s > snapshot.game_s:
+            continue
+        if snapshot.game_s - sample.game_s > RECENT_RESOURCE_OBSTACLE_GAME_S:
+            break
+        for ident, row in sample.entities.items():
+            if row["kind"] in STATIC_RESOURCE_OBSTACLES and ident not in snapshot.entities:
+                latest.setdefault(ident, row)
+    return {tuple(map(floor, row["position"][:2])) for row in latest.values()
+            if row[OBSTACLE_QUANTITY[row["kind"]]] > 0}
+
+
+def overlaps_resource_tiles(point, building, tiles):
+    left, top, right, bottom = footprint_bounds(point, building)
+    return any((x, y) in tiles for x in range(left, right) for y in range(top, bottom))
 
 
 def nearby_points(center, radius, offset):
@@ -123,7 +146,7 @@ def farm_view_error(snapshot, point, *, dropoff=None, stage=None):
     return ActionCheckError("farm_site_outside_view", message, stage=stage, details=details)
 
 
-def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=()):
+def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(), *, samples=()):
     """Resolve the selected site and pass the resulting coordinates through the regular parser."""
     if not isinstance(answer, dict) or answer.get("action") != "build":
         return None
@@ -174,6 +197,7 @@ def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(
         center, sources = resource_area(building, site, anchor_id, targets, snapshot, size, work_areas)
 
     occupied = occupied_tiles(snapshot, placements)
+    recent_obstacles = recent_resource_obstacles(snapshot, samples) if building in EXTRA_OCCUPANCY_BUILDINGS else ()
     failed_sites = {tuple(row["tile"]): row for row in placements
                     if row["building"] == building and row["state"] == "no_foundation_seen"}
     recent_failures = {tile for tile, row in failed_sites.items()
@@ -202,6 +226,9 @@ def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(
         distance = dist(point, center)
         if site != "view" and distance > radius:
             continue
+        if recent_obstacles and overlaps_resource_tiles(point, building, recent_obstacles):
+            rejected["recently_observed_resource_occupancy"] += 1
+            continue
         if not footprint_clear(point, building, snapshot, size, occupied):
             rejected["footprint_not_clear_in_view"] += 1
             continue
@@ -228,7 +255,9 @@ def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(
             raise farm_view_error(snapshot, center, dropoff=chosen_dropoff, stage="site_resolution")
         raise ActionCheckError("no_clear_site",
                                f"已在所选位置周围搜索 {radius} 格，{rejected['footprint_not_clear_in_view']} 个占地"
-                               "不在当前画面内或与已知物体重叠。可扩大搜索范围、移动视野或另选区域。",
+                               "不在当前画面内或与已知物体重叠，"
+                               f"{rejected['recently_observed_resource_occupancy']} 个占地有近期观察到的树木或矿物。"
+                               "可扩大搜索范围、移动视野或另选区域。",
                                stage="site_resolution")
 
     _, score, point = min(candidates)

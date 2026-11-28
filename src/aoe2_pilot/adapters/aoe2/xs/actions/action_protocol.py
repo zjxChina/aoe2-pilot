@@ -36,7 +36,7 @@ def require_decision_action(answer):
 
 
 def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_sites=(), camera_steps=None,
-                   farm_targets=()):
+                   farm_targets=(), castle=False):
     action = require_decision_action(answer)
     if action == "observe":
         return dict(action=action)
@@ -60,6 +60,8 @@ def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_s
         if site is None:
             ident = entity_reference(reference, targets)
             if ident in targets:
+                if targets[ident]["kind"] == "scout":
+                    raise ActionCheckError("scout_camera_disabled", "斥候独立探路。请按城镇中心、已知资源区或地图方向切镜头。")
                 return dict(action=action, point=list(targets[ident]["position"][:2]), target=ident, actors=[])
             raise ActionCheckError("invalid_target", "请使用本轮给出的侦察点或工作区域编号")
         if site.get("camera_reachable") is False:
@@ -79,6 +81,8 @@ def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_s
         target = answer["target"]
         if type(target) is not int or target not in targets:
             raise ValueError("镜头目标请用当前列出的资源或建筑 ID")
+        if targets[target]["kind"] == "scout":
+            raise ActionCheckError("scout_camera_disabled", "斥候独立探路。请按城镇中心、已知资源区或地图方向切镜头。")
         return dict(action=action, point=list(targets[target]["position"][:2]), target=target, actors=[])
     if map_actions and action in ("build", "camera", "scout"):
         point = answer.get("point")
@@ -116,9 +120,12 @@ def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_s
             raise ValueError("请指定当前列出的己方村民 ID")
         return dict(action=action, target=kinds[building], building=building,
                     point=point, actors=actors, resource_id=anchor if resource else None, resource=resource,
-                    reassign=answer.get("reassign", not idle(actor)) is True)
+                    reassign=answer.get("reassign", not idle(actor)) is True,
+                    **({"allow_long_travel": True} if answer.get("allow_long_travel") is True else {}))
     target = answer.get("target")
-    if action == "train" or (feudal and action == "research_feudal"):
+    if action == "train" or (feudal and action in ("research_feudal", "cancel_villager")) or (
+        castle and action == "research_castle"
+    ):
         if target is None:
             raise ActionCheckError("missing_target", "请从 town_center_production.centers 选择本轮己方城镇中心。")
         target = entity_reference(target, targets)
@@ -141,7 +148,8 @@ def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_s
             if "resource" in answer and answer["resource"] not in ("food", "farm"):
                 raise ValueError("农田的 resource 可用 food 或 farm，也可省略")
             return dict(action="gather", target=target, resource="farm", actors=actors,
-                        reassign=answer.get("reassign") is True)
+                        reassign=answer.get("reassign") is True,
+                        **({"allow_long_travel": True} if answer.get("allow_long_travel") is True else {}))
     if type(target) is not int or target not in targets:
         if feudal and action == "gather":
             reference = repr(answer.get("target"))[:30]
@@ -161,6 +169,8 @@ def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_s
         if len(set(actors)) != len(actors):
             raise ValueError("Do not repeat an actor ID")
         decision = dict(action=action, target=target, actors=actors, resource=kind)
+        if answer.get("allow_long_travel") is True:
+            decision["allow_long_travel"] = True
         if map_actions and answer.get("reassign") is True:
             decision["reassign"] = True
         if len(actors) > MAX_GATHER_ACTORS:

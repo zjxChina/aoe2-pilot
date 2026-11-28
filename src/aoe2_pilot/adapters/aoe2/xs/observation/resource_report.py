@@ -5,8 +5,63 @@ from math import dist, floor
 
 from ..actions.building_space import finished_dropoffs
 from ..bridge.xs_bridge import LABELS
-from .game_observation import RESOURCE_QUANTITY
+from .game_observation import RESOURCE_QUANTITY, map_point_visible
 from .work_area import CAMERA_REACH_TILES, MIN_FOREST_TREES, WORK_AREA_TILES
+
+
+def mining_survey_feedback(view, report, commands):
+    """Expose a mine check with no confirmed target and a playable scouting option."""
+    sites = {site["site"]: (kind, site) for kind in ("gold", "stone") for site in report[kind]["sites"]}
+    for order in reversed(commands):
+        if order["action"] != "camera":
+            continue
+        name = (order.get("site_destination") or {}).get("site", order.get("site"))
+        if name not in sites:
+            continue
+        kind, site = sites[name]
+        if site["current_target_count"]:
+            return None
+        last_camera = view.last_camera or {}
+        centered = (last_camera.get("sequence") == order["sequence"]
+                    and site["state"] == "centered_without_confirmed_site")
+        checked_at = view.snapshot.game_s if centered else site.get("last_checked_game_s")
+        if checked_at is None or checked_at <= order["game_s"]:
+            continue
+        feedback = dict(site=name, resource=kind, state="no_current_target",
+                        checked_game_s=checked_at, currently_centered=centered)
+        alternatives = [other["camera_action"] for other in report[kind]["sites"]
+                        if other["site"] != name and other.get("camera_action")]
+        if alternatives:
+            feedback["other_sites"] = alternatives
+        if option := scout_mine_view(view, site["tile"], commands):
+            feedback.update(option)
+        return feedback
+    return None
+
+
+def scout_mine_view(view, tile, commands):
+    snapshot = view.snapshot
+    scout = next(iter(snapshot.records("scout").values()), None)
+    if scout is None:
+        return None
+    x, y = (round(value * 2) / 2 for value in tile)
+    adjacent = ([x + 2, y], [x - 2, y], [x, y + 2], [x, y - 2])
+    position = scout["position"][:2]
+    candidates = [point for point in adjacent if map_point_visible(point, snapshot, view.capture_size)
+                  and min(point) >= 1 and dist(position, point) >= 1.5]
+    if not candidates:
+        candidates = [point for point in view.look_options.values()
+                      if dist(point, tile) < min(dist(position, tile), dist(snapshot.camera[:2], tile))
+                      and dist(position, point) >= 1.5]
+    if not candidates:
+        return None
+    point = min(candidates, key=lambda point: (dist(point, tile), dist(point, position)))
+    prior = next((order for order in reversed(commands) if order["action"] == "scout"
+                  and order["target"] == scout["id"]), None)
+    if prior and dist(prior["point"], point) < 2 and snapshot.game_s - prior["game_s"] < 20:
+        return dict(scout_state="recently_dispatched", scout_destination=prior["point"])
+    return dict(scout_action=dict(action="scout", target=scout["id"], point=point),
+                scout_waypoint=point not in adjacent)
 
 
 def dropoff_focus(report, work_areas, review=None):
@@ -14,10 +69,10 @@ def dropoff_focus(report, work_areas, review=None):
     focus = set()
     for stock, main in work_areas.items():
         for area in (main, main.get("other_area")):
-            if not area or not area["worker_ids"]:
+            if not area or not area.get("on_site_worker_ids", area["worker_ids"]):
                 continue
             dropoff = area.get("confirmed_delivery") or area.get("nearest_dropoff")
-            if dropoff is None or dropoff["straight_tiles"] >= WORK_AREA_TILES:
+            if dropoff is None or dropoff["straight_tiles"] > WORK_AREA_TILES:
                 focus.add(stock)
             elif (stock == "wood" and len(area["current_resource_ids"]) < MIN_FOREST_TREES
                   and any(site.get("camera_action") or site.get("build_anchor") for site in report[stock]["sites"])):
@@ -33,23 +88,48 @@ def dropoff_comparisons(report, work_areas, focus):
     comparisons = {}
     for stock in sorted(focus):
         area = work_areas.get(stock)
-        alternatives = [site for site in report[stock]["sites"] if site.get("camera_action")
+        sites = report[stock]["sites"]
+        long_delivery = []
+        for work in (area, (area or {}).get("other_area")):
+            if not work:
+                continue
+            on_site = work.get("on_site_worker_ids", work["worker_ids"])
+            if not on_site:
+                continue
+            delivery = work.get("confirmed_delivery")
+            dropoff = delivery or work.get("nearest_dropoff")
+            if not dropoff or dropoff["straight_tiles"] <= WORK_AREA_TILES:
+                continue
+            candidate = min((site for site in sites if (site.get("camera_action") or site.get("build_anchor"))
+                             and dist(site["tile"], work["tile"]) <= WORK_AREA_TILES),
+                            key=lambda site: dist(site["tile"], work["tile"]), default=None)
+            problem = dict(work_site=work["site"], workers=len(on_site), assigned_workers=len(work["worker_ids"]),
+                           dropoff=dropoff, distance_basis="observed_delivery" if delivery else "nearest_estimate")
+            if candidate is not None:
+                problem["nearby_resource_site"] = dropoff_site_option(candidate)
+            long_delivery.append(problem)
+        alternatives = [site for site in sites if site.get("camera_action")
                         and (not area or dist(site["tile"], area["tile"]) > WORK_AREA_TILES)]
-        if not alternatives:
+        if not alternatives and not long_delivery:
             continue
-        comparisons[stock] = dict(
+        comparison = dict(
             current_work=None if area is None else dict(
                 site=area["site"], workers=len(area["worker_ids"]),
                 confirmed_sources=len(area["current_resource_ids"]),
                 confirmed_remaining=area["current_resource_remaining"]),
-            can_recheck=[dict(site=site["site"],
-                              last_seen_sources=site.get("known_resources", site.get("bushes_seen")),
-                              last_seen_remaining=site.get("last_seen_remaining"),
-                              last_seen_game_s=(site.get("sighting_game_s") or [site.get("last_seen_game_s")])[-1],
-                              camera_action=site["camera_action"])
-                         for site in alternatives[:2]],
         )
+        if long_delivery:
+            comparison["long_delivery"] = long_delivery
+        comparison["can_recheck"] = [dropoff_site_option(site) for site in alternatives[:2]]
+        comparisons[stock] = comparison
     return comparisons
+
+
+def dropoff_site_option(site):
+    return dict(site=site["site"], last_seen_sources=site.get("known_resources", site.get("bushes_seen")),
+                last_seen_remaining=site.get("last_seen_remaining"),
+                last_seen_game_s=(site.get("sighting_game_s") or [site.get("last_seen_game_s")])[-1],
+                **{key: site[key] for key in ("camera_action", "build_anchor") if site.get(key)})
 
 
 def resource_report(snapshot, samples, current_targets, descriptions, food, farm_targets, work_areas, camera_steps):
@@ -80,6 +160,7 @@ def resource_report(snapshot, samples, current_targets, descriptions, food, farm
             area = work_areas[kind]
             report[kind]["current_work_area"] = dict(
                 site=area["site"], workers=len(area["worker_ids"]), visible_resources=len(area["current_resource_ids"]),
+                workers_on_site=len(area.get("on_site_worker_ids", area["worker_ids"])),
                 remaining=area["current_resource_remaining"].get(kind, 0), nearest_dropoff=area.get("nearest_dropoff"))
     return report
 

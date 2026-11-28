@@ -8,7 +8,8 @@ from unittest.mock import patch
 from aoe2_pilot.adapters.aoe2.xs.actions.action_feedback import ActionCheckError
 from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
 from aoe2_pilot.adapters.aoe2.xs.actions.map_action_checks import build_site_review, map_command, needs_site_review, site_context
-from aoe2_pilot.adapters.aoe2.xs.actions.build_site import better_base_site, resolve_build_site
+from aoe2_pilot.adapters.aoe2.xs.actions.build_site import better_base_site, overlaps_resource_tiles
+from aoe2_pilot.adapters.aoe2.xs.actions.build_site import recent_resource_obstacles, resolve_build_site
 from aoe2_pilot.adapters.aoe2.xs.actions.building_space import footprint_bounds
 from aoe2_pilot.adapters.aoe2.xs.observation.site_review import site_review_feedback
 from xs_fixtures import entity, sample
@@ -43,7 +44,28 @@ class BuildSiteTests(unittest.TestCase):
         self.assertLess(context["site_resource"]["median_tiles"], context["site_resource"]["existing_median_tiles"])
         self.assertEqual(map_command(decision, self.view, self.view, self.size), 6)
 
-    def test_sparse_camp_prefers_space_away_from_mill_and_reviews_the_investment(self):
+    def test_camp_steers_around_resources_recently_lost_from_view(self):
+        for building, resource in (("lumber_camp", "wood"), ("mining_camp", "gold")):
+            with self.subTest(building=building):
+                worker = entity(11, position=(19, 20, 0))
+                anchor = entity(40, resource, wood=100, position=(20.5, 20.5, 0))
+                view = replace(sample(30, worker, anchor), camera=(20, 20, 0))
+                answer = dict(action="build", building=building, actors=[11], resource_id=40)
+                original = resolve_build_site(answer, view.entities, view, self.size, {})
+                left, top, *_ = footprint_bounds(original["point"], building)
+                obstacle = entity(41, resource, wood=100, position=(left + 0.5, top + 0.5, 0))
+                earlier = replace(sample(13, worker, anchor, obstacle), camera=view.camera)
+                fresh = replace(view, game_s=31)
+                with self.assertRaises(ActionCheckError) as rejected:
+                    map_command(original, view, fresh, self.size, samples=[earlier, view])
+                self.assertEqual(rejected.exception.reason_code, "recently_observed_resource_occupancy")
+                changed = resolve_build_site(answer, view.entities, view, self.size, {}, samples=[earlier, view])
+                self.assertFalse(overlaps_resource_tiles(changed["point"], building, {(left, top)}))
+                self.assertGreater(changed["site_grounding"]["rejected"]["recently_observed_resource_occupancy"], 0)
+                depleted = replace(earlier, game_s=29, entities={41: dict(obstacle, wood=0)})
+                self.assertFalse(recent_resource_obstacles(view, [earlier, depleted, view]))
+
+    def test_sparse_camp_by_town_center_stays_blocked_after_confirmation(self):
         center = entity(10, "town_center", position=(24, 94, 0))
         mill = dict(entity(12, "mill", position=(21, 94, 0)), build_points=10, required_points=35,
                     hit_points=172, max_hit_points=600)
@@ -60,14 +82,10 @@ class BuildSiteTests(unittest.TestCase):
         review = build_site_review(dict(decision, **context))
         self.assertTrue(review["requires_confirmation"])
         self.assertIn("small_wood_group_with_nearby_dropoff", review["checks"])
+        self.assertEqual(review["blocked_by"], "sparse_wood_near_town_center")
         self.assertTrue(needs_site_review(review, None, False))
         explicit = dict(review, site_grounding=None, resource_id=41)
-        self.assertTrue(needs_site_review(explicit, review, False))
-        self.assertFalse(needs_site_review(explicit, review, True))
-        blocked = dict(explicit, checks=[*review["checks"], "possible_footprint_overlap"])
-        self.assertTrue(needs_site_review(blocked, review, True))
-        self.assertTrue(needs_site_review(blocked, blocked, False))
-        self.assertFalse(needs_site_review(blocked, blocked, True))
+        self.assertTrue(needs_site_review(explicit, review, True))
 
         manual = dict(action="build", building="lumber_camp", point=decision["point"], resource_id=None)
         choice = dict(site="forest-90", tile=[25, 81], state="recheck",
@@ -77,13 +95,26 @@ class BuildSiteTests(unittest.TestCase):
                                     resource_report={"wood": {"sites": [choice]}})
         self.assertEqual(checked["site_resource"]["count"], 2)
         self.assertEqual(checked["resource_options"], [dict(choice, stock="wood")])
-        self.assertFalse(needs_site_review(checked, checked, True))
+        self.assertTrue(needs_site_review(checked, checked, True))
         feedback = site_review_feedback(checked)
+        self.assertNotIn("accept_site_tradeoff", feedback)
+        self.assertIn("先向城镇中心交付", feedback)
         self.assertIn("剩余 171", feedback)
         self.assertIn("forest-90（wood）曾见 32 个、当时余量 3200（游戏 20 秒）", feedback)
         self.assertIn("先回查是否适合接班", feedback)
         self.assertIn('{"action":"camera","site":"forest-90"}', feedback)
         self.assertLess(feedback.index("曾见 32 个"), feedback.index("直线距离中位数"))
+
+    def test_large_woods_near_town_center_can_still_be_considered(self):
+        center = entity(10, "town_center", position=(24, 94, 0))
+        worker = entity(11, position=(20, 92, 0))
+        trees = [entity(40 + i, "wood", wood=100, position=(19.5, 92.5 + i, 0)) for i in range(6)]
+        view = replace(sample(30, center, worker, *trees), camera=(24, 94, 0))
+        request = dict(action="build", building="lumber_camp", actors=[11], resource_id=42)
+        decision = resolve_build_site(request, view.entities, view, self.size, {})
+        review = build_site_review(dict(decision, **site_context(decision, view)))
+        self.assertIsNone((review or {}).get("blocked_by"))
+        self.assertEqual(map_command(decision, view, view, self.size), 3)
 
     def test_mill_prefers_clearance_even_when_it_has_a_food_anchor(self):
         center = entity(10, "town_center", position=(24, 94, 0))
