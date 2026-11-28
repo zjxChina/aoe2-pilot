@@ -6,6 +6,7 @@ from math import dist
 from ..actions.action_protocol import entity_reference
 from ..bridge.xs_bridge import FEUDAL_BUILDINGS, MAX_GATHER_ACTORS
 from ..trials.feudal_goal import TECH_STATES
+from ..trials.castle_goal import castle_building_status
 from .game_observation import RESOURCE_QUANTITY
 from .production import town_center_targets, training_observation
 from .work_area import WORK_AREA_TILES
@@ -57,8 +58,12 @@ def recent_action_summary(commands, feedback, reasons=(), *, limit=6):
         else:
             row.pop("reason_code", None)
             row.pop("feedback", None)
-        if recovery := (entry.get("details") or {}).get("camera_action"):
+        details = entry.get("details") or {}
+        if recovery := details.get("camera_action"):
             row["camera_action"] = recovery
+        for key in ("farm_options", "castle_buildings"):
+            if key in details:
+                row[key] = details[key]
         if entry.get("dispatch", {}).get("remaining_actors"):
             row["remaining_actors"] = entry["dispatch"]["remaining_actors"]
         if effect := entry.get("observed_effect"):
@@ -89,7 +94,8 @@ def action_facts(request, snapshot):
         return dict(centers=town_center_targets(snapshot.entities), age=snapshot.age,
                     tech_state=TECH_STATES.get(snapshot.castle_state, "unknown"),
                     food=snapshot.food, gold=snapshot.minerals.get("gold"),
-                    required_food=snapshot.castle_food_cost, required_gold=snapshot.castle_gold_cost)
+                    required_food=snapshot.castle_food_cost, required_gold=snapshot.castle_gold_cost,
+                    castle_buildings=castle_building_status(snapshot))
     if action == "camera":
         return dict(camera=snapshot.camera[:2], zoom=snapshot.zoom)
     facts = {}

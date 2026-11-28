@@ -146,7 +146,25 @@ def farm_view_error(snapshot, point, *, dropoff=None, stage=None):
     return ActionCheckError("farm_site_outside_view", message, stage=stage, details=details)
 
 
-def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(), *, samples=()):
+def farm_search_options(dropoff, radius, targets, snapshot, size, occupied):
+    """Probe other visible footprints before suggesting a wider search or another drop-off."""
+    options = []
+    for row in finished_dropoffs(snapshot, "food"):
+        ident = row["id"]
+        if ident not in targets or (ident == dropoff["id"] and radius == VIEW_REACH_TILES):
+            continue
+        center = row["position"][:2]
+        if any(dist(point, center) <= VIEW_REACH_TILES and footprint_clear(point, "farm", snapshot, size, occupied)
+               for point in nearby_points(center, VIEW_REACH_TILES, 0.5)):
+            options.append(dict(site=ident, search_radius=VIEW_REACH_TILES))
+        elif ident != dropoff["id"] and not map_point_visible(center, snapshot, size):
+            camera = farm_view_error(snapshot, center, dropoff=row).details.get("camera_action")
+            if camera and camera["target"] == ident:
+                options.append(dict(camera_action=camera))
+    return sorted(options, key=lambda option: (option.get("site") != dropoff["id"], "site" not in option))[:3]
+
+
+def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(), *, samples=(), farm_failures=None):
     """Resolve the selected site and pass the resulting coordinates through the regular parser."""
     if not isinstance(answer, dict) or answer.get("action") != "build":
         return None
@@ -208,6 +226,10 @@ def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(
     radius = answer.get("search_radius", VIEW_REACH_TILES if site == "view" else WORK_AREA_TILES)
     if type(radius) is not int or not WORK_AREA_TILES <= radius <= VIEW_REACH_TILES:
         raise ValueError(f"search_radius 需为 {WORK_AREA_TILES} 到 {VIEW_REACH_TILES} 的整数格数")
+    farm_key = (site, radius, frozenset(occupied)) if chosen_dropoff and farm_failures is not None else None
+    if farm_key is not None and (cached := farm_failures.get(farm_key)):
+        raise ActionCheckError("no_clear_site", str(cached), stage="site_resolution",
+                               details=dict(cached.details, reused_search=True))
     allow_farther = answer.get("allow_farther_resource_site", False)
     if type(allow_farther) is not bool:
         raise ValueError("allow_farther_resource_site 需为布尔值")
@@ -253,12 +275,21 @@ def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(
     if not candidates:
         if chosen_dropoff and not map_point_visible(center, snapshot, size):
             raise farm_view_error(snapshot, center, dropoff=chosen_dropoff, stage="site_resolution")
-        raise ActionCheckError("no_clear_site",
-                               f"已在所选位置周围搜索 {radius} 格，{rejected['footprint_not_clear_in_view']} 个占地"
-                               "不在当前画面内或与已知物体重叠，"
-                               f"{rejected['recently_observed_resource_occupancy']} 个占地有近期观察到的树木或矿物。"
-                               "可扩大搜索范围、移动视野或另选区域。",
-                               stage="site_resolution")
+        message = (f"已在所选位置周围搜索 {radius} 格，{rejected['footprint_not_clear_in_view']} 个占地"
+                   "不在当前画面内或与已知物体重叠，"
+                   f"{rejected['recently_observed_resource_occupancy']} 个占地有近期观察到的树木或矿物。")
+        details = None
+        if chosen_dropoff:
+            options = farm_search_options(chosen_dropoff, radius, targets, snapshot, size, occupied)
+            details = dict(farm_options=options, dropoff_id=site, search_radius=radius)
+            message += ("已核对其他田区，见 farm_options。请选择是否换用这些范围，或安排其他工作。"
+                        if options else "当前没有确认到其他田位，可换视野后再查或安排其他可见工作。")
+        else:
+            message += "可扩大搜索范围、移动视野或另选区域。"
+        error = ActionCheckError("no_clear_site", message, stage="site_resolution", details=details)
+        if farm_key is not None:
+            farm_failures[farm_key] = error
+        raise error
 
     _, score, point = min(candidates)
     if sources and anchor_id is None:

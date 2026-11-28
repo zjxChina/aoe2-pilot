@@ -1,6 +1,6 @@
 """Read, validate and replay journals from an AoE2 XS session."""
 
-from collections import deque
+from collections import Counter, deque
 import json
 
 from .build_evidence import evaluate_build
@@ -15,6 +15,34 @@ from ..observation.game_observation import VIEW_HISTORY_LIMIT, remember_decision
 def append(path, fields):
     with path.open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(fields, ensure_ascii=False) + "\n")
+
+
+def model_usage_summary(path):
+    if not path.exists():
+        return None
+    totals = Counter()
+    request_count = with_usage = with_cache_counts = hit = miss = 0
+    with path.open(encoding="utf-8") as journal:
+        for line in journal:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if row.get("event") != "model_usage":
+                continue
+            request_count += 1
+            usage = row["usage"]
+            if usage:
+                with_usage += 1
+                totals.update(usage)
+            if "prompt_cache_hit_tokens" in usage and "prompt_cache_miss_tokens" in usage:
+                with_cache_counts += 1
+                hit += usage["prompt_cache_hit_tokens"]
+                miss += usage["prompt_cache_miss_tokens"]
+    if not request_count:
+        return None
+    return dict(requests=request_count, responses_with_usage=with_usage, responses_with_cache_counts=with_cache_counts,
+                tokens=dict(totals), input_cache_hit_rate=hit / (hit + miss) if hit + miss else None)
 
 
 def trial_records(output):

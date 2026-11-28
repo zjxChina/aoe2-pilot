@@ -20,11 +20,23 @@ class CastleGoalTests(unittest.TestCase):
         self.assertEqual(command_from(decision, self.ready, self.ready), 10)
         for overrides, code in [
             ({"age": 0}, "research_wrong_age"), ({"castle_state": 0}, "research_not_ready"),
-            ({"castle_state": 4}, "research_not_ready"), ({"castle_food_cost": 820}, "insufficient_food"),
+            ({"castle_state": 4}, "research_already_queued"), ({"castle_state": 2}, "research_in_progress"),
+            ({"castle_food_cost": 820}, "insufficient_food"),
             ({"castle_gold_cost": 210}, "insufficient_gold"), ({"minerals": {}}, "research_cost_unknown"),
         ]:
             with self.subTest(code=code):
                 self.assertEqual(castle_research_blocker(replace(self.ready, **overrides)).reason_code, code)
+
+    def test_castle_feedback_distinguishes_barracks_and_unfinished_prerequisites(self):
+        barracks = dict(entity(5, "barracks"), build_points=50, required_points=50)
+        smith = dict(entity(6, "blacksmith"), build_points=50, required_points=50)
+        market = dict(entity(7, "market"), build_points=10, required_points=50, hit_points=10, max_hit_points=500)
+        current = replace(self.ready, castle_state=0,
+                          entities={**self.ready.entities, 5: barracks, 6: smith, 7: market},
+                          buildable_castle_buildings={"market": True, "archery_range": False})
+        status = castle_research_blocker(current).details["castle_buildings"]
+        self.assertEqual(status, dict(completed=["blacksmith"], under_construction=["market"],
+                                      completed_barracks=True, currently_buildable=["market"]))
 
     def test_acceptance_and_progress_are_distinct_from_age_transition(self):
         order = dict(action="research_castle", target=42, sequence=2, game_s=101)

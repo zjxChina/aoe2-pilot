@@ -1,8 +1,14 @@
 """Keep model-authored items across decision rounds."""
 
+import unicodedata
+
 OPEN_STATUSES = ("active", "deferred")
 CLOSED_STATUSES = ("completed", "closed")
 MAX_PENDING_ITEMS = 3
+
+
+def purpose_key(purpose):
+    return "".join(char for char in unicodedata.normalize("NFKC", purpose).casefold() if char.isalnum())
 
 
 def pending_sites(context):
@@ -39,6 +45,13 @@ def update_pending_items(answer, items, sites, turn):
                          and ("reason" not in request or isinstance(request["reason"], str)))
             feedback.append(dict(index=index, id=ident, status="unchanged" if unchanged else "invalid",
                                  reason="原事项已保留。" if unchanged else "事项未保存，请核对状态、目的、下一步和修改理由。"))
+            continue
+        matches = [old_id for old_id, old in result.items() if old_id != ident
+                   and purpose_key(old["purpose"]) == purpose_key(item["purpose"])
+                   and (not item.get("site") or not old.get("site") or item["site"] == old["site"])]
+        if matches and item["status"] in OPEN_STATUSES:
+            feedback.append(dict(index=index, id=matches[0], status="duplicate",
+                                 reason="已有同目的事项。请用该编号更新下一步、地点或状态。"))
             continue
         if ident is None and len(result) >= MAX_PENDING_ITEMS:
             feedback.append(dict(index=index, status="invalid", reason="待办已满，请先明确关闭或修改已有事项。"))

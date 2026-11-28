@@ -3,14 +3,14 @@
 from math import dist
 from statistics import median
 
-from ..trials.build_evidence import STOCKS
+from ..trials.build_evidence import STOCKS, complete, deposit
 from .building_space import existing_delivery, farm_dropoff, finished_dropoffs, site_space
 from .build_site import BASE_BUILDINGS, EXTRA_OCCUPANCY_BUILDINGS, base_layout, farm_view_error, footprint_clear
 from .build_site import layout_for_point, occupied_tiles, overlaps_resource_tiles, recent_resource_obstacles
 from .action_feedback import ActionCheckError
 from ..bridge.xs_bridge import RESOURCES, SCOUT_MOVE, available_worker
 from ..observation.game_observation import RESOURCE_QUANTITY, map_point_visible
-from ..observation.work_area import MIN_FOREST_TREES, WORK_AREA_TILES
+from ..observation.work_area import DELIVERY_HISTORY_GAME_S, MIN_FOREST_TREES, WORK_AREA_TILES
 
 
 REJECTIONS = {
@@ -143,6 +143,7 @@ def site_context(decision, snapshot, size=None, placements=(), *, previous_revie
     if "source_ids" in grounded:
         context["site_resource"] = {key: grounded[key] for key in ("nearest_tiles", "median_tiles", "existing_median_tiles")}
         context["site_resource"]["count"] = len(grounded["source_ids"])
+        context["site_resource"]["source_ids"] = grounded["source_ids"]
         context["site_resource"]["stock"] = grounded.get("stock")
         context["site_resource"]["remaining"] = grounded.get("remaining_resource")
         context["site_resource"]["existing_dropoffs"] = grounded.get("existing_dropoffs", [])
@@ -165,25 +166,79 @@ def site_context(decision, snapshot, size=None, placements=(), *, previous_revie
     if anchor is None:
         if decision["building"] in RESOURCES:
             context["site_resource_status"] = "estimated" if "source_ids" in grounded else "not_assessed"
-        return context
-    kind = anchor["kind"]
-    group = [unit for unit in snapshot.records(kind).values() if unit[RESOURCE_QUANTITY[kind]] > 0
-             and dist(unit["position"][:2], anchor["position"][:2]) <= WORK_AREA_TILES
-             and (size is None or map_point_visible(unit["position"][:2], snapshot, size))]
-    context.update(resource_position=list(anchor["position"][:2]),
-                   visible_group=grounded.get("source_ids", sorted(unit["id"] for unit in group)))
-    if group and "source_ids" not in grounded:
-        proposed = [dist(point, unit["position"][:2]) for unit in group]
-        stock = STOCKS[kind]
-        existing, references = existing_delivery(snapshot, stock, [unit["position"][:2] for unit in group])
-        context["site_resource"] = dict(stock=stock, anchor_id=anchor["id"], count=len(group),
-                                        remaining=sum(unit[RESOURCE_QUANTITY[kind]] for unit in group),
-                                        workers_on_sources=workers_targeting(snapshot, context["visible_group"]),
-                                        nearest_tiles=round(min(proposed), 1),
-                                        median_tiles=round(median(proposed), 1),
-                                        existing_median_tiles=None if existing is None else round(existing, 1),
-                                        existing_dropoffs=references)
+    else:
+        kind = anchor["kind"]
+        group = [unit for unit in snapshot.records(kind).values() if unit[RESOURCE_QUANTITY[kind]] > 0
+                 and dist(unit["position"][:2], anchor["position"][:2]) <= WORK_AREA_TILES
+                 and (size is None or map_point_visible(unit["position"][:2], snapshot, size))]
+        context.update(resource_position=list(anchor["position"][:2]),
+                       visible_group=grounded.get("source_ids", sorted(unit["id"] for unit in group)))
+        if group and "source_ids" not in grounded:
+            proposed = [dist(point, unit["position"][:2]) for unit in group]
+            stock = STOCKS[kind]
+            existing, references = existing_delivery(snapshot, stock, [unit["position"][:2] for unit in group])
+            context["site_resource"] = dict(stock=stock, anchor_id=anchor["id"], count=len(group),
+                                            source_ids=context["visible_group"],
+                                            remaining=sum(unit[RESOURCE_QUANTITY[kind]] for unit in group),
+                                            workers_on_sources=workers_targeting(snapshot, context["visible_group"]),
+                                            nearest_tiles=round(min(proposed), 1),
+                                            median_tiles=round(median(proposed), 1),
+                                            existing_median_tiles=None if existing is None else round(existing, 1),
+                                            existing_dropoffs=references)
+    group = context.get("site_resource")
+    if group:
+        served = {row["id"] for row in group["existing_dropoffs"]}
+        group["confirmed_dropoffs"] = [
+            dict(id=row["structure_id"], **row["delivery"]) for row in placements
+            if row.get("structure_id") in served and row.get("delivery")
+            and row["delivery"]["resource"] == group["stock"]]
     return context
+
+
+def refresh_dropoff_review(review, snapshot, size, samples):
+    """Invalidate consent when the evidence about the same resource area's delivery changes."""
+    group = review.get("site_resource")
+    if not group or not group.get("stock"):
+        return None
+    since = review.get("observed_game_s")
+    if since is None or snapshot.game_s <= since:
+        return None
+    source_ids = set(group.get("source_ids", ()))
+    if not source_ids:
+        anchor_id = group.get("anchor_id") or review.get("resource_id")
+        anchor = next((sample.entities[anchor_id] for sample in reversed(samples)
+                       if sample.game_s <= since and anchor_id in sample.entities), None)
+        if anchor:
+            source_ids = {row["id"] for row in snapshot.records(anchor["kind"]).values()
+                          if dist(row["position"][:2], anchor["position"][:2]) <= WORK_AREA_TILES}
+    sources = [row for ident in source_ids if (row := snapshot.entities.get(ident))
+               and map_point_visible(row["position"][:2], snapshot, size)
+               and (complete(row) if row["kind"] == "farm" else row[RESOURCE_QUANTITY[row["kind"]]] > 0)]
+    if not sources:
+        return None
+    points = [row["position"][:2] for row in sources]
+    stock = group["stock"]
+    existing, dropoffs = existing_delivery(snapshot, stock, points)
+    prior_ids = {row["id"] for row in group.get("existing_dropoffs", ())}
+    new_ids = {row["id"] for row in dropoffs} - prior_ids
+    confirmed = {row["id"] for row in group.get("confirmed_dropoffs", ())}
+    start = max(since, snapshot.game_s - DELIVERY_HISTORY_GAME_S)
+    recent = [sample for sample in samples if start <= sample.game_s < snapshot.game_s] + [snapshot]
+    deliveries = []
+    for row in dropoffs:
+        if row["id"] in confirmed:
+            continue
+        evidence = deposit(recent, snapshot.entities[row["id"]], stock, since,
+                           source_ids=source_ids, newest_first=True)
+        if evidence:
+            deliveries.append(dict(id=row["id"], worker_id=evidence["worker_id"], game_s=evidence["game_s"]))
+    if not new_ids and not deliveries:
+        return None
+    proposed = round(median(dist(point, review["point"]) for point in points), 1)
+    return dict(building=review["building"], point=review["point"], stock=stock, visible_sources=len(sources),
+                existing_dropoffs=dropoffs, confirmed_deliveries=deliveries,
+                existing_median_tiles=round(existing, 1), proposed_median_tiles=proposed,
+                median_tiles_saved=round(existing - proposed, 1), replaces_game_s=since)
 
 
 def resource_options(decision, report):
@@ -243,6 +298,10 @@ def build_site_review(decision, *, resource_report=None):
         checks.append("far_from_resource_group")
     if group and group["existing_median_tiles"] is not None and group["median_tiles"] >= group["existing_median_tiles"]:
         checks.append("does_not_shorten_dropoff")
+    if group and any(row["id"] == neighbor["id"] and row["kind"] == decision["building"]
+                     and neighbor["gap_tiles"] == 0 and not neighbor["overlaps"]
+                     for row in group.get("existing_dropoffs", ()) for neighbor in space["neighbors"]):
+        checks.append("adjacent_dropoff_serves_same_area")
     if (decision["resource_id"] is None and activity["town_center_tiles"] is not None
             and activity["town_center_tiles"] > 20 and activity["nearby_working_villagers"] < 2):
         checks.append("far_from_current_economy")
@@ -253,10 +312,12 @@ def build_site_review(decision, *, resource_report=None):
     review = dict(building=decision["building"], point=decision["point"], resource_id=decision["resource_id"],
                   wood_cost=decision.get("site_wood_cost"), observed_game_s=decision.get("site_observed_game_s"),
                   blocked_by=blocked_by,
-                  checks=checks, requires_confirmation=any(check in checks for check in (
+                  checks=checks, requires_confirmation=(farm_delivery is not None
+                                                        and farm_delivery["gap_tiles"] > WORK_AREA_TILES)
+                  or any(check in checks for check in (
                       "possible_footprint_overlap", "small_wood_group_with_nearby_dropoff",
                       "small_wood_group_at_food_edge", "mill_tight_to_town_center", "no_confirmed_wood_at_site",
-                      "does_not_shorten_dropoff", "near_active_food_work", "farm_far_from_dropoff")),
+                      "does_not_shorten_dropoff", "near_active_food_work", "adjacent_dropoff_serves_same_area")),
                   site_activity=activity, site_resource=group, site_space=space,
                   site_dropoff=farm_delivery, site_grounding=decision.get("site_grounding"), site_layout=layout,
                   resource_options=resource_options(decision, resource_report or {}))
@@ -271,6 +332,10 @@ def needs_site_review(review, previous, accept_tradeoff):
     previous_stock = (previous.get("site_resource") or {}).get("stock")
     current_stock = (review.get("site_resource") or {}).get("stock")
     if previous_stock != current_stock:
+        return True
+    previous_ids = {row["id"] for row in (previous.get("site_resource") or {}).get("existing_dropoffs", ())}
+    current_ids = {row["id"] for row in (review.get("site_resource") or {}).get("existing_dropoffs", ())}
+    if previous_ids != current_ids:
         return True
     if "possible_footprint_overlap" not in review["checks"]:
         return False

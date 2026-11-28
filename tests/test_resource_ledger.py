@@ -10,11 +10,25 @@ from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
 from aoe2_pilot.adapters.aoe2.xs.observation.resource_ledger import resource_ledger
 from aoe2_pilot.adapters.aoe2.xs.observation.turn_observation import describe_feudal_turn, observe_turn
 from aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch import command_from
-from aoe2_pilot.adapters.aoe2.xs.observation.workforce import resource_allocation, workforce_context
+from aoe2_pilot.adapters.aoe2.xs.observation.workforce import resource_allocation, staffing_context, workforce_context
 from xs_fixtures import entity, sample
 
 
 class ResourceLedgerTests(unittest.TestCase):
+    def test_staffing_pairs_unassigned_workers_with_pending_births_and_food(self):
+        workforce = dict(idle_ids=[11], stalled_ids=[12, 13], stall_window_game_s=20)
+        production = dict(centers=[dict(id=10, accepted_pending_birth_at_least=2),
+                                   dict(id=20, accepted_pending_birth_at_least=None)],
+                          population_room=5, villager_food_cost=50)
+        food = dict(net=-40, income_seen=60, spending_seen=100, spending_by_action={"train": 100},
+                    current_targets=["P50", "B56", "F70"], recently_rejected_targets=["F70"])
+        context = staffing_context(workforce, production, dict(window_game_s=30, resources={"food": food}), ["P50"])
+        self.assertEqual(context["waiting_for_work"], 3)
+        self.assertEqual(context["pending_births_at_least"], 2)
+        self.assertEqual(context["centers_with_unknown_pending_births"], [20])
+        self.assertEqual(context["food_window"]["training_spent_confirmed"], 100)
+        self.assertEqual(context["current_gather_targets"], {"food": ["B56"]})
+
     def test_economy_distinguishes_old_jobs_from_confirmed_sources_and_tracks_transfer(self):
         deer = dict(entity(51, "hunt", food=40), predator=False)
         farm = dict(entity(52, "farm"), build_points=15, required_points=15, hit_points=480, max_hit_points=480)

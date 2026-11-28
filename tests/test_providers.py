@@ -12,6 +12,7 @@ from urllib.error import HTTPError, URLError
 from aoe2_pilot.adapters.aoe2.xs.runtime.cli import main
 from aoe2_pilot.adapters.aoe2.xs.bridge.xs_bridge import prepare
 from aoe2_pilot.adapters.aoe2.xs.runtime.runner import run
+from aoe2_pilot.adapters.aoe2.xs.trials.records import append, model_usage_summary
 from aoe2_pilot.core.model import ModelError, ModelImage
 from aoe2_pilot.providers import create_model
 from aoe2_pilot.providers.deepseek import DeepSeekModel
@@ -20,9 +21,9 @@ from aoe2_pilot.providers.deepseek import DeepSeekModel
 _OPEN = "aoe2_pilot.providers.openai_compatible.urlopen"
 
 
-def completion(content, finish_reason="stop"):
+def completion(content, finish_reason="stop", *, usage=None):
     return io.BytesIO(json.dumps({"choices": [{"message": {"content": content},
-                                               "finish_reason": finish_reason}]}).encode("utf-8"))
+                                               "finish_reason": finish_reason}], "usage": usage}).encode("utf-8"))
 
 
 class DeepSeekTests(unittest.TestCase):
@@ -77,6 +78,40 @@ class DeepSeekTests(unittest.TestCase):
             self.model.ask(images=(), prompt="choose", timeout_seconds=0)
         send.assert_not_called()
 
+    def test_reports_usage_even_when_the_decision_cannot_be_parsed(self):
+        reported = []
+        usage = dict(prompt_tokens=100, prompt_cache_hit_tokens=70, prompt_cache_miss_tokens=30,
+                     completion_tokens=10, unsupported_field="do not store")
+        images = (ModelImage("raw.png", "image/png", b"raw"),)
+        with patch(_OPEN, side_effect=[completion('{"action":"observe"}', usage=usage),
+                                      completion('[]', usage=usage)]) as send:
+            self.model.ask(images=images, prompt="first observation", timeout_seconds=5,
+                           system_prompt="fixed rules", record_usage=reported.append)
+            with self.assertRaisesRegex(ModelError, "invalid_json"):
+                self.model.ask(images=images, prompt="changed observation", timeout_seconds=5,
+                               system_prompt="fixed rules", record_usage=reported.append)
+        messages = [json.loads(call.args[0].data)["messages"] for call in send.call_args_list]
+        self.assertEqual(messages[0][0], messages[1][0])
+        self.assertIn("fixed rules", messages[0][0]["content"])
+        self.assertNotEqual(messages[0][1], messages[1][1])
+        self.assertEqual(reported[0]["system_sha256"], reported[1]["system_sha256"])
+        self.assertEqual(reported[0]["image_count"], 1)
+        self.assertEqual(reported[1]["error_code"], "invalid_json")
+        self.assertEqual(reported[1]["usage"], {k: v for k, v in usage.items() if type(v) is int})
+
+    def test_run_usage_aggregates_only_known_cache_pairs(self):
+        with TemporaryDirectory() as folder:
+            journal = Path(folder) / "actions.jsonl"
+            append(journal, dict(event="model_usage", usage=dict(prompt_cache_hit_tokens=50, prompt_cache_miss_tokens=50)))
+            append(journal, dict(event="model_usage", usage=dict(prompt_cache_hit_tokens=100, prompt_cache_miss_tokens=0)))
+            append(journal, dict(event="model_usage", usage=dict(prompt_tokens=900, completion_tokens=2)))
+            append(journal, dict(event="model_usage", usage={}, error_code="api_rejected"))
+            summary = model_usage_summary(journal)
+        self.assertEqual(summary["requests"], 4)
+        self.assertEqual(summary["responses_with_usage"], 3)
+        self.assertEqual(summary["responses_with_cache_counts"], 2)
+        self.assertEqual(summary["input_cache_hit_rate"], 0.75)
+
     def test_run_reports_a_missing_key_before_waiting_for_the_game(self):
         with TemporaryDirectory() as folder:
             profile = Path(folder)
@@ -94,6 +129,17 @@ class DeepSeekTests(unittest.TestCase):
 
 
 class OpenAICompatibleTests(unittest.TestCase):
+    def test_normalizes_standard_cached_token_details(self):
+        model = create_model(provider="openai-compatible", api_base_url="http://localhost:11434", model="local")
+        with patch.dict(os.environ, {"AOE2_PILOT_API_KEY": ""}):
+            model.prepare()
+        reported = []
+        usage = dict(prompt_tokens=30, completion_tokens=4, prompt_tokens_details={"cached_tokens": 12})
+        with patch(_OPEN, return_value=completion('{"action":"observe"}', usage=usage)):
+            model.ask(images=(), prompt="observe", timeout_seconds=5, record_usage=reported.append)
+        self.assertEqual(reported[0]["usage"], dict(prompt_tokens=30, completion_tokens=4,
+                                                   prompt_cache_hit_tokens=12, prompt_cache_miss_tokens=18))
+
     def test_custom_api_uses_its_own_key_and_standard_image_parts(self):
         model = create_model(provider="openai-compatible", api_base_url="https://model.example/v1/",
                              model="vision-test")

@@ -21,7 +21,8 @@ from .resource_ledger import food_budget, resource_ledger
 from .resource_report import dropoff_comparisons, dropoff_focus, mining_survey_feedback, resource_report
 from .pending_item import pending_item_view, pending_sites
 from .work_area import WORK_AREAS, resource_work_area, summarize_work_areas
-from .workforce import dispatch_descriptions, recent_dispatch, resource_allocation, work_source_status, workforce_context
+from .workforce import dispatch_descriptions, recent_dispatch, resource_allocation, staffing_context
+from .workforce import work_source_status, workforce_context
 from ..bridge.xs_bridge import Snapshot
 
 
@@ -123,6 +124,7 @@ def describe_feudal_turn(view, samples, commands, action_failures, previous_work
     reports = resource_report(observed, samples, view.targets.keys(), descriptions, food, farm_targets,
                               work_areas, look_options)
     allocation["resource_report"] = reports
+    allocation["staffing"] = staffing_context(workforce, production, allocation, farm_targets)
     survey_sites.extend(food["scout_berry_sites"])
     survey_sites.extend(site for kind, report in reports.items() if kind != "food"
                         for site in report["sites"] if "camera_action" in site)
@@ -168,7 +170,7 @@ def prepare_feudal_prompt(view, context, evidence, commands, previous_error, *,
                           action_failures, auto_scout_result, resource_views, search_intent,
                           pending_site_review, food_plan, last_model_choice, post_feudal, log, turn,
                           knowledge_plan=None, action_feedback=(), decision_reasons=(), pending_items=None,
-                          pending_feedback=(),
+                          pending_feedback=(), site_review_updates=(),
                           samples=(), castle_trial=False):
     observed, capture_size = view.snapshot, view.capture_size
     descriptions, look_options, last_camera = view.descriptions, view.look_options, view.last_camera
@@ -207,8 +209,8 @@ def prepare_feudal_prompt(view, context, evidence, commands, previous_error, *,
                                          if resource in context.work_areas},
                            post_feudal=post_feudal, allocation=context.allocation, resource_stats=resource_stats,
                            dropoff_comparisons=comparisons, pending_items=item_view, pending_feedback=pending_feedback,
-                           mining_survey=mine_review,
-                           castle_trial=castle_trial)
+                           mining_survey=mine_review, site_review_updates=site_review_updates,
+                           castle_trial=castle_trial, include_instructions=False)
     append(log, dict(event="food_observation", turn=turn, game_s=observed.game_s,
                      knowledge_cards=cards_for_context(cards, knowledge_plan), knowledge_plan=knowledge_plan,
                      dropoff_resources=sorted(dropoff_resources), dropoff_comparisons=comparisons,
@@ -224,6 +226,7 @@ def prepare_feudal_prompt(view, context, evidence, commands, previous_error, *,
                      resource_search=search, research_queue=context.research_queue,
                      town_center_production=context.production, farm_targets=context.farm_targets,
                      view_activity=context.view_activity,
-                     site_review=pending_site_review, food_status=context.food_status, food_plan=food_plan,
+                     site_review=pending_site_review, site_review_updates=site_review_updates,
+                     food_status=context.food_status, food_plan=food_plan,
                      **{f"{resource}_area": context.work_areas.get(resource) for resource in WORK_AREAS}))
     return prompt, resource_views, cards

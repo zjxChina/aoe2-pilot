@@ -58,7 +58,8 @@ class FoodTransitionTests(unittest.TestCase):
         gather = dict(action="gather", actors=[21], target="P45")
         prompt = feudal_prompt(view, [], {}, [], None, farm_targets=("P45",))
         self.assertIn('派村民耕田也用 gather', prompt)
-        self.assertNotIn('派村民耕田也用 gather', feudal_prompt(view, [], {}, [], None))
+        self.assertIn('"farm_targets": ["P45"]', prompt)
+        self.assertNotIn('"farm_targets":', feudal_prompt(view, [], {}, [], None))
         for action in (answer, gather):
             with self.subTest(action=action["action"]):
                 with self.assertRaisesRegex(ValueError, "没有可接手的空田"):

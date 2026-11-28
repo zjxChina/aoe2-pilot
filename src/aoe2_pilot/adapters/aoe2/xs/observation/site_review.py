@@ -16,6 +16,7 @@ CHECKS = {
     "small_wood_group_at_food_edge": "给少量树建场会挤到采食区边缘",
     "far_from_resource_group": "拟建点离该资源区较远",
     "does_not_shorten_dropoff": "对这片资源没有交付距离收益",
+    "adjacent_dropoff_serves_same_area": "紧邻已经覆盖这片资源的同类交付建筑",
     "far_from_current_economy": "离城镇中心较远且附近工作村民少",
     "no_confirmed_wood_at_site": "拟建点附近尚未确认可采树",
 }
@@ -87,6 +88,9 @@ def site_review_feedback(review):
     lines.append("需留意的情况包括" + "、".join(CHECKS.get(check, check) for check in review["checks"]) + "。")
     if group:
         lines.append(dropoff_distance_text(group))
+        if confirmed := group.get("confirmed_dropoffs"):
+            lines.append("已观察到村民向现有交付点交付：" + "、".join(
+                f"{row['id']}（游戏 {row['game_s']} 秒）" for row in confirmed) + "。")
     if dropoff := review.get("site_dropoff"):
         lines.append(f"最近的已完工交粮点是 {dropoff['kind']} {dropoff['id']}，与农田占地边缘相隔 {dropoff['gap_tiles']} 格。")
     if space := review.get("site_space"):

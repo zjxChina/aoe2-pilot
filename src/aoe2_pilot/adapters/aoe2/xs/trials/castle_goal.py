@@ -1,6 +1,8 @@
 """Use the game's Castle Age costs and verify the observed age transition."""
 
 from ..actions.action_feedback import ActionCheckError
+from ..bridge.xs_bridge import CASTLE_BUILDINGS
+from .build_evidence import complete
 
 
 CASTLE_GOAL = "你是《帝国时代 II：决定版》的蓝方玩家。唯一目标：升到城堡时代。分工、建设和升级时机由你根据局势决定。"
@@ -14,11 +16,35 @@ CASTLE_TOOL = (
 )
 
 
+def castle_building_status(snapshot):
+    """Report the standard supported building types without deciding eligibility for the game."""
+    completed, under_construction = set(), set()
+    for row in snapshot.entities.values():
+        if row["kind"] in CASTLE_BUILDINGS or row["kind"] == "barracks":
+            (completed if complete(row) else under_construction).add(row["kind"])
+    return dict(completed=sorted(completed & CASTLE_BUILDINGS.keys()),
+                under_construction=sorted(under_construction & CASTLE_BUILDINGS.keys()),
+                completed_barracks="barracks" in completed,
+                currently_buildable=[kind for kind in CASTLE_BUILDINGS
+                                     if snapshot.buildable_castle_buildings.get(kind) is True])
+
+
 def castle_research_blocker(snapshot):
     if snapshot.age != 1:
         return ActionCheckError("research_wrong_age", "城堡时代研发从封建时代发起。")
+    if snapshot.castle_state == 2:
+        return ActionCheckError("research_in_progress", "城堡时代正在研发。")
+    if snapshot.castle_state == 4:
+        return ActionCheckError("research_already_queued", "城堡时代已入队，等待前面的项目。")
     if snapshot.castle_state != 1:
-        return ActionCheckError("research_not_ready", "游戏当前未开放城堡时代研发，请核对完工建筑与研发队列。")
+        buildings = castle_building_status(snapshot)
+        done = "、".join(buildings["completed"]) or "未确认"
+        pending = "、".join(buildings["under_construction"]) or "无"
+        barracks = "。兵营已完工，可解锁射箭场和马厩，常规城堡前置单独核对" if buildings["completed_barracks"] else ""
+        return ActionCheckError("research_not_ready",
+                                f"游戏当前未开放城堡研发。常规前置已完工：{done}；在建：{pending}"
+                                f"{barracks}。请核对可以补的不同种类封建建筑或研发队列。",
+                                details={"castle_buildings": buildings})
     food, gold = snapshot.castle_food_cost, snapshot.castle_gold_cost
     gold_stock = snapshot.minerals.get("gold")
     if food is None or gold is None or gold_stock is None:

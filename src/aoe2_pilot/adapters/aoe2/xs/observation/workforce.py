@@ -139,6 +139,28 @@ def resource_allocation(workforce, economy, descriptions, *, rejected_targets=()
     return dict(window_game_s=economy["window_game_s"], resources=rows)
 
 
+def staffing_context(workforce, production, allocation, farm_targets):
+    """Show the backlog, available jobs and training cost in the same decision context."""
+    centers = production["centers"]
+    food = allocation["resources"]["food"]
+    waiting = [row["accepted_pending_birth_at_least"] for row in centers]
+    idle_ids, stalled_ids = workforce["idle_ids"], workforce["stalled_ids"]
+    return dict(waiting_for_work=len(idle_ids) + len(stalled_ids), idle_ids=idle_ids, stalled_ids=stalled_ids,
+                stall_window_game_s=workforce["stall_window_game_s"],
+                pending_births_at_least=sum(count for count in waiting if count is not None),
+                centers_with_unknown_pending_births=[row["id"] for row, count in zip(centers, waiting) if count is None],
+                population_room=production["population_room"], villager_food_cost=production["villager_food_cost"],
+                food_window=dict(game_seconds=allocation["window_game_s"], net=food["net"],
+                                 incoming_confirmed=food["income_seen"],
+                                 spent_confirmed=food["spending_seen"],
+                                 training_spent_confirmed=food["spending_by_action"].get("train", 0)),
+                open_farm_ids=list(farm_targets),
+                current_gather_targets={resource: [tag for tag in data["current_targets"]
+                                                   if tag not in farm_targets
+                                                   and tag not in data.get("recently_rejected_targets", ())][:3]
+                                        for resource, data in allocation["resources"].items()})
+
+
 def dispatch_descriptions(descriptions, allocation):
     rejected = {tag for resource in allocation["resources"].values()
                 for tag in resource.get("recently_rejected_targets", ())}

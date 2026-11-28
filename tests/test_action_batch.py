@@ -72,3 +72,17 @@ class ActionBatchTests(TestCase):
             dict(pending_items=[dict(id=second_id, status="closed", reason="住房已开始施工")]), pending, sites, 182)
         self.assertEqual(feedback[0]["status"], "applied")
         self.assertEqual(list(pending), [first_id])
+
+    def test_duplicate_purpose_points_to_the_existing_task(self):
+        item = dict(status="active", purpose="升封建所需500食物", next_step="先继续生产", site="F1")
+        items, feedback = update_pending_items(dict(pending_items=[item]), {}, (), 16)
+        ident = feedback[0]["id"]
+        request = dict(item, purpose="升封建所需 ５００ 食物。", next_step="现在留粮")
+        items, feedback = update_pending_items(dict(pending_items=[request]), items, (), 116)
+        self.assertEqual(feedback[0]["status"], "duplicate")
+        self.assertEqual(feedback[0]["id"], ident)
+        self.assertEqual(items[ident], item)
+        request.update(id=ident, reason="现有人手足够")
+        items, feedback = update_pending_items(dict(pending_items=[request]), items, (), 117)
+        self.assertEqual(feedback[0]["status"], "applied")
+        self.assertEqual(items[ident]["next_step"], "现在留粮")

@@ -4,7 +4,7 @@ from collections import Counter
 import json
 
 from .build_evidence import complete
-from .castle_goal import CASTLE_GOAL, CASTLE_TOOL, castle_research_blocker
+from .castle_goal import CASTLE_GOAL, CASTLE_TOOL, castle_building_status, castle_research_blocker
 from ..actions.action_feedback import ActionCheckError
 from ..bridge.xs_bridge import FEUDAL_BUILDINGS, MAP_RESOURCES, STANDARD_FEUDAL_FOOD, STANDARD_FEUDAL_SECONDS
 from ..observation.economy_knowledge import KNOWLEDGE_DIRECTORY
@@ -40,10 +40,43 @@ TOOLS = """\n每轮只返回一个JSON对象，reason用一句话。工具：
 派工和建造按村民实际位置选目标。直线超过34格时，先评估是否值得转场，确认后可附 allow_long_travel:true 并写明用途。
 {"action":"observe","reason":"等待什么或重新核对什么"}
 任一动作可附 "food_plan":{"purpose":"待解决的食物问题","next_step":"你打算接下来做什么","review_when":"什么变化后回来核对"}。可附 planned_buildings 列出自己计划中尚未下令的建筑，下一轮按本局费用合计。只在需要跨轮续做时填写或更新；省略保留原计划，null 表示你决定结束。临时动作可与计划并存。
-本轮有明确的跨轮后续安排时，把它写在顶层 "pending_items":[{"status":"active","purpose":"要解决的问题","next_step":"下一步或回查条件","site":"可选的资源区编号"}]，尤其是切镜头后才能做的事。最多保留三条。新事项省略 id，修改已有事项使用返回的 id 并附 reason。暂缓用 deferred，确认完成用 completed，放弃用 closed。省略某事项会保留它。可以一边执行其他动作一边更新待办。
+本轮有明确的跨轮后续安排时，把它写在顶层 "pending_items":[{"status":"active","purpose":"要解决的问题","next_step":"下一步或回查条件","site":"可选的资源区编号"}]，尤其是切镜头后才能做的事。最多保留三条。新事项省略 id，同一目的改用已有事项的 id 更新并附 reason。暂缓用 deferred，确认完成用 completed，放弃用 closed。省略某事项会保留它。可以一边执行其他动作一边更新待办。
 W树、B浆果、F家畜、D猎物、G金矿、S石矿、V村民、T城镇中心、L伐木场、M磨坊、C采矿场、H住房、A兵营、P农田、E斥候。可对 D 使用 gather。hunt_with_retaliation_risk 中的活猎物会反击，普通采集命令会直接接近目标。资源只能使用当前列表里的编号。根据新画面和状态区分已发送、已施工、已完成。
 workforce 的 stalled_ids 是连续约20游戏秒无目标、无携带、位置未明显改变的村民，即使游戏 idle 为 false 也值得核对，改派时用 reassign。农田的 uncertain 表示可能有人在交粮或返回。研发期间仍可继续经营。
 按用途选址。建交付点先选接下来要持续采的林区、食物区或矿区，再比较是否需要新建筑。城镇中心收四种资源，采矿营地收金和石。可以先回查成片资源。农田靠交粮点，住房和兵营可找避开采食区与通路的空地。距离为直线格数。"""
+
+WORK_TOOLS = (
+    '\n{"action":"cancel_villager","target":城镇中心编号,"reason":"依据"}。'
+    '只可用本轮 town_center_production.cancel_villager_target，尝试取消一个已识别的村民训练项。'
+    '结果不明时先重新观察。'
+    '\n派村民耕田也用 gather，例如 {"action":"gather","actors":[村民ID],"target":"P10352","reason":"依据"}。'
+    '只有本轮列出 farm_targets 时才能派工，每块空田一次只安排一名村民。正在做别的工作时用 reassign:true。'
+)
+
+ECONOMY_GUIDE = (
+    "\n经济观察。把费用、队列和自己的计划与四种资源的库存、已观察到的近期收支一起看。"
+    "staffing 把还没上岗的人、已接受但尚未核对出生的订单下界、"
+    "本轮可用工作和最近食物收支放在一起。根据现有人手能否上岗、正在筹备的支出和入库速度决定是否再训练。"
+    "carried_unbanked 是尚未入库的量。workers 和 worker_ids 含按旧目标或携带量推定的岗位。"
+    "worker_source_status 把可确认有剩余量的目标、完工农田、正在返仓、已耗尽目标和来源未确认分开。"
+    "来源未确认时，本轮证据不足以判断该处还能不能采。近期入库也可能来自已经用完的资源点。"
+    "current_targets 是本轮可选目标。resource_report 把各资源的当前工作区和已知资源点放在一起。"
+    "可比较近处散树与已知林区的工作人数、规模、余量和交付距离。"
+    "site 有 camera_action 时可切镜头核对，last_seen_remaining 是历史读数。"
+    "build_anchor 是本轮可用于委托选址的 resource_id。回查点需等新画面给出可用资源编号。"
+    "食物报告区分普通目标、会反击的猎物和已确认采空。"
+    "recent_gather_order 给出已接受的派工、派工前记录的岗位，以及本轮目标仍对应这条命令的人。"
+)
+
+
+def opening_instructions(*, post_feudal=False, castle_trial=False):
+    if castle_trial:
+        goal, research = CASTLE_GOAL, RESEARCH_TOOL + CASTLE_TOOL
+    elif post_feudal:
+        goal, research = ECONOMY_GOAL, ""
+    else:
+        goal, research = GOAL, RESEARCH_TOOL
+    return goal + TOOLS + research + WORK_TOOLS + ECONOMY_GUIDE + KNOWLEDGE_DIRECTORY
 
 
 def research_blocker(snapshot):
@@ -137,7 +170,8 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
                   view_activity=None, site_review=None, food_plan=None, wood_area=None, food_area=None,
                   post_feudal=False, mining_areas=None, allocation=None, resource_stats=None,
                   production=None, farm_targets=(), action_summary=(), dropoff_comparisons=None,
-                  pending_items=(), pending_feedback=(), mining_survey=None, castle_trial=False):
+                  pending_items=(), pending_feedback=(), mining_survey=None, castle_trial=False,
+                  site_review_updates=(), include_instructions=True):
     castle_phase = castle_trial and snapshot.age >= 1
     structures = {}
     under_construction = {}
@@ -170,7 +204,13 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
     economy["town_center_production"] = (
         production if production is not None else town_center_production(snapshot, (), commands)
     )
-    if not post_feudal:
+    if castle_phase:
+        economy["research_conditions"] = dict(game_state=context["castle"],
+                                              research_available=context["castle_research_available"],
+                                              food_stock=snapshot.food, food_cost=snapshot.castle_food_cost,
+                                              gold_stock=snapshot.minerals.get("gold"), gold_cost=snapshot.castle_gold_cost,
+                                              buildings=castle_building_status(snapshot))
+    elif not post_feudal:
         economy["research_conditions"] = dict(
             game_state=TECH_STATES.get(snapshot.feudal_state, "unknown"),
             food_stock=snapshot.food, food_cost=snapshot.upgrade_food)
@@ -264,35 +304,17 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
     if action_failures:
         feedback += ("\n近期失败是当时的回执。not_sent 表示命令未发送，game_rejected 表示游戏已收到但拒绝执行。"
                      "重新尝试前，请根据当前观察核对失败条件是否已经改变。")
-    instructions = ECONOMY_GOAL + TOOLS if post_feudal else GOAL + TOOLS + RESEARCH_TOOL
-    if castle_trial:
-        instructions = CASTLE_GOAL + TOOLS + (CASTLE_TOOL if castle_phase else RESEARCH_TOOL)
-    if production and production.get("cancel_villager_target") is not None:
-        instructions += ('\n{"action":"cancel_villager","target":城镇中心编号,"reason":"依据"}。'
-                         '只可用 town_center_production.cancel_villager_target，尝试取消一个已识别的村民训练项。'
-                         '游戏复核可能未确认。结果不明时先重新观察。')
-    if farm_targets:
-        instructions += ('\n派村民耕田也用 gather，例如 {"action":"gather","actors":[村民ID],"target":"P10352","reason":"依据"}。'
-                         '从 farm_targets 选一块空田，每块一次只安排一名村民。正在做别的工作时用 reassign:true。')
-    instructions += KNOWLEDGE_DIRECTORY
+    instructions = opening_instructions(post_feudal=post_feudal, castle_trial=castle_trial) if include_instructions else ""
     allocation_text = "\n当前调配表：" + json.dumps(economy, ensure_ascii=False)
-    if allocation is not None:
-        allocation_text = ("\n经济观察。把费用、队列和自己的计划与四种资源的库存、已观察到的近期收支一起看。"
-                           "carried_unbanked 是尚未入库的量。workers 和 worker_ids 含按旧目标或携带量推定的岗位。"
-                           "worker_source_status 把可确认有剩余量的目标、完工农田、正在返仓、已耗尽目标和来源未确认分开。"
-                           "来源未确认时，本轮证据不足以判断该处还能不能采。近期入库也可能来自已经用完的资源点。"
-                           "current_targets 是本轮可选目标。resource_report 把各资源的当前工作区和已知资源点放在一起。"
-                           "可比较近处散树与已知林区的工作人数、规模、余量和交付距离。"
-                           "site 有 camera_action 时可切镜头核对，last_seen_remaining 是历史读数。"
-                           "build_anchor 是本轮可用于委托选址的 resource_id。回查点需等新画面给出可用资源编号。"
-                           "食物报告区分普通目标、会反击的猎物和已确认采空。"
-                           "recent_gather_order 给出已接受的派工、派工前记录的岗位，以及本轮目标仍对应这条命令的人。"
-                           + allocation_text)
     decision_focus = ""
     if pending_items:
         decision_focus += "\n你提出的未完成事项：" + json.dumps(pending_items, ensure_ascii=False)
     if pending_feedback:
         decision_focus += "\n待办更新结果：" + json.dumps(pending_feedback, ensure_ascii=False)
+    if site_review_updates:
+        decision_focus += ("\n这些选址旧复核已失效。当前可见的同片资源已有新的交付证据或覆盖。"
+                           "median_tiles_saved 是相对当前交付点的单程直线收益。"
+                           + json.dumps(site_review_updates, ensure_ascii=False))
     decision_focus += site_review_feedback(site_review)
     latest_action = next((row for row in reversed(action_summary) if "delivery" in row), {})
     camera_action = latest_action.get("camera_action")
@@ -324,6 +346,8 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
                            "结果未知时先看现场。采集请求因旧编号未发送、并附 camera_action 时，"
                            "可选择回查该矿区，再从新画面的 current_targets 选编号。"
                            "建造反馈中的 camera_action 可用于回看视野外的拟建区域。\n"
+                           "farm_options 是找不到田位后已核对的其他范围、交粮点或回查动作。"
+                           "当前状态和回执较旧记录更新时，请按新证据改变安排。\n"
                            + json.dumps(action_summary, ensure_ascii=False))
     return (instructions + decision_focus + allocation_text + knowledge + feedback
             + "\n当前状态：" + json.dumps(context, ensure_ascii=False)

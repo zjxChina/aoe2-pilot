@@ -4,7 +4,8 @@ from ...knowledge import read_card
 from ..bridge.xs_bridge import RESOURCES, SOURCES, STOCK_BY_SOURCE
 
 
-ECONOMY_CARDS = ("economy-allocation", "food-income", "wood-income", "gold-income",
+BASE_ECONOMY_CARD = "economy-allocation"
+ECONOMY_CARDS = (BASE_ECONOMY_CARD, "food-income", "wood-income", "gold-income",
                  "stone-income", "resource-dropoff", "building-layout", "find-food-xs", "villager-production",
                  "feudal-prerequisites", "castle-prerequisites")
 
@@ -41,8 +42,8 @@ def cards_for_context(automatic_cards, plan):
     return tuple(card for card in ECONOMY_CARDS if card in automatic_cards or card in requested)
 
 
-def knowledge_context(knowledge, automatic_cards, plan, note=""):
-    cards = cards_for_context(automatic_cards, plan)
+def knowledge_context(knowledge, automatic_cards, plan, note="", *, pinned=()):
+    cards = tuple(card for card in cards_for_context(automatic_cards, plan) if card not in pinned)
     if plan:
         note += f"\n当前查阅计划：{plan['question']}。已附参考：{'、'.join(plan['cards'])}。"
     if cards:
@@ -81,7 +82,7 @@ def select_economy_cards(last_choice=None, *, search_intent=None, dropoff_resour
         if selected:
             return tuple(card for card in ECONOMY_CARDS if card in selected)
     choice = last_choice or {}
-    selected = {"economy-allocation"}
+    selected = {BASE_ECONOMY_CARD}
     requested = choice.get("knowledge_card")
     if requested in ECONOMY_CARDS:
         selected.add(requested)

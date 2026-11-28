@@ -11,7 +11,7 @@ from ..trials.build_evidence import evaluate_build
 from ..actions.action_feedback import ActionCheckError, TRACKED_ACTIONS, record_action_feedback
 from ..actions.command_dispatch import dispatch_command, partial_gather_dispatch, record_action_failure
 from ..actions.action_preflight import check_batch_conflicts, require_current_view, validate_action
-from ..trials.records import append, resume_history
+from ..trials.records import append, model_usage_summary, resume_history
 from ..bridge.xs_bridge import Collector, prepared_token
 from ..actions.action_protocol import parse_decision
 from ..observation.economy_knowledge import knowledge_choice
@@ -51,13 +51,13 @@ def play(args, collector, model, initial_snapshot, deadline, *,
     from aoe2_pilot.adapters.windows.wgc import system_dpi_context
     from ..actions.auto_scout import enable_auto_scout
     from ..trials.build_goal import build_prompt, pending_dropoffs
-    from ..actions.map_action_checks import build_site_review, needs_site_review, site_context
+    from ..actions.map_action_checks import build_site_review, needs_site_review, refresh_dropoff_review, site_context
     from ..actions.build_site import BASE_BUILDINGS, better_base_site, resolve_build_site
     from ..actions.train_queue import cancel_villager
-    from ..observation.economy_knowledge import load_economy_knowledge
+    from ..observation.economy_knowledge import BASE_ECONOMY_CARD, load_economy_knowledge
     from ..trials.feudal_economy import evaluate_economy
     from ..trials.castle_goal import evaluate_castle
-    from ..trials.feudal_goal import evaluate_feudal
+    from ..trials.feudal_goal import evaluate_feudal, opening_instructions
     from ..observation.food_transition import update_food_plan
     from ..observation.game_observation import VIEW_HISTORY_LIMIT, remember_decision_reason, retain_view_reason
     from ..observation.game_observation import update_resource_search_intent
@@ -88,7 +88,9 @@ def play(args, collector, model, initial_snapshot, deadline, *,
     assess = evaluate_build if building_trial else lambda samples, orders: evaluate(samples, orders, initial)
     if feudal_trial:
         assess = evaluate_castle if castle_trial else evaluate_feudal
-        knowledge_decision = KnowledgeDecision(load_economy_knowledge(), knowledge_plan)
+        instructions = opening_instructions(post_feudal=post_feudal, castle_trial=castle_trial)
+        knowledge_decision = KnowledgeDecision(load_economy_knowledge(), knowledge_plan,
+                                               instructions=instructions, pinned_cards=(BASE_ECONOMY_CARD,))
     assessments = None
     model_timeouts = 0
     site_reviews = {}
@@ -136,7 +138,8 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                 placements = recent_placements(current, collector.samples(), commands)
             if feudal_trial:
                 decision = resolve_build_site(request, view.targets, observed, view.capture_size,
-                                              economy_observation.work_areas, placements, samples=samples)
+                                              economy_observation.work_areas, placements, samples=samples,
+                                              farm_failures=farm_failures)
             if decision is None:
                 decision = parse_decision(request, view.targets, map_actions=map_actions, feudal=feudal_trial,
                                           castle=castle_trial,
@@ -295,6 +298,13 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                 previous_error = "Camera moved between observation and capture; requesting a new view"
                 continue
             samples = collector.samples() if map_actions else ()
+            site_review_updates = []
+            for key, review in list(site_reviews.items()):
+                update = refresh_dropoff_review(review, observed, image.size, samples)
+                if update is not None:
+                    site_reviews.pop(key)
+                    site_review_updates.append(update)
+                    append(log, dict(event="site_review_invalidated", turn=turn, game_s=observed.game_s, **update))
             pending_site_review = next(reversed(site_reviews.values()), None)
             economy_observation = None
             view = observe_turn(observed, image, samples, initial, commands,
@@ -326,7 +336,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                     last_model_choice=last_model_choice, post_feudal=post_feudal, castle_trial=castle_trial, log=log, turn=turn,
                     knowledge_plan=knowledge_decision.plan, action_feedback=list(action_feedback),
                     decision_reasons=list(decision_reasons), pending_items=pending_items,
-                    pending_feedback=pending_feedback, samples=samples)
+                    pending_feedback=pending_feedback, site_review_updates=site_review_updates, samples=samples)
                 last_model_choice = None
             elif building_trial:
                 prompt = build_prompt(observed, commands, evidence, view.descriptions, previous_error,
@@ -343,12 +353,15 @@ def play(args, collector, model, initial_snapshot, deadline, *,
             try:
                 images = (ModelImage("arena.png", "image/png", raw_image),
                           ModelImage("arena-ids.png", "image/png", id_image))
+                def record(event):
+                    append(log, dict(turn=turn, game_s=observed.game_s, **event))
+
                 if feudal_trial:
                     answer = knowledge_decision.ask(
                         model, images=images, prompt=prompt, cards=cards, deadline=requested + model_budget,
-                        record=lambda event: append(log, dict(turn=turn, game_s=observed.game_s, **event)))
+                        record=record)
                 else:
-                    answer = model.ask(images=images, prompt=prompt, timeout_seconds=model_budget)
+                    answer = model.ask(images=images, prompt=prompt, timeout_seconds=model_budget, record_usage=record)
                 model_timeouts = 0
                 actions = decision_actions(answer, allow_batch=feudal_trial)
             except (ValueError, RuntimeError, TimeoutError) as error:
@@ -382,6 +395,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
             previous_error = None
             end_run = False
             sent = []
+            farm_failures = {}
             choices = [knowledge_choice(answer, food_plan_changed=food_plan_changed)] if (
                 feudal_trial and answer["action"] == "batch") else []
             if answer["action"] == "batch":
@@ -497,6 +511,9 @@ def run(args, *, model_factory=None):
     finally:
         model.close()
     result["token"] = token
+    usage = model_usage_summary(args.output / "actions.jsonl")
+    if usage is not None:
+        result["model_usage"] = usage
     if continue_economy:
         output_name = "post-feudal-result.json"
     else:

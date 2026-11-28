@@ -7,7 +7,8 @@ from unittest.mock import patch
 
 from aoe2_pilot.adapters.aoe2.xs.actions.action_feedback import ActionCheckError
 from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
-from aoe2_pilot.adapters.aoe2.xs.actions.map_action_checks import build_site_review, map_command, needs_site_review, site_context
+from aoe2_pilot.adapters.aoe2.xs.actions.map_action_checks import build_site_review, map_command, needs_site_review
+from aoe2_pilot.adapters.aoe2.xs.actions.map_action_checks import refresh_dropoff_review, site_context
 from aoe2_pilot.adapters.aoe2.xs.actions.build_site import better_base_site, overlaps_resource_tiles
 from aoe2_pilot.adapters.aoe2.xs.actions.build_site import recent_resource_obstacles, resolve_build_site
 from aoe2_pilot.adapters.aoe2.xs.actions.building_space import footprint_bounds
@@ -179,12 +180,32 @@ class BuildSiteTests(unittest.TestCase):
         self.assertTrue(needs_site_review(dict(review, site_resource=dict(review["site_resource"], stock="stone")),
                                           review, True))
 
+    def test_pending_dropoff_review_is_refreshed_after_a_new_camp_finishes(self):
+        gold = entity(51, "gold", wood=300, position=(32, 20, 0))
+        first = replace(self.view, entities={10: self.view.entities[10], 51: gold})
+        proposal = dict(building="mining_camp", point=[29, 20], resource_id=51)
+        previous = dict(proposal, **site_context(proposal, first, self.size))
+        prior_review = dict(previous, observed_game_s=first.game_s)
+        camp = dict(entity(52, "mining_camp", position=(31, 20, 0)),
+                    build_points=10, required_points=30, hit_points=50, max_hit_points=600)
+        building_site = replace(first, game_s=11, entities={**first.entities, 52: camp})
+        self.assertIsNone(refresh_dropoff_review(prior_review, building_site, self.size, [first]))
+        completed = replace(building_site, game_s=12, entities={**first.entities, 52: dict(camp, build_points=30)})
+        refreshed = refresh_dropoff_review(prior_review, completed, self.size, [first, building_site])
+        self.assertEqual([row["id"] for row in refreshed["existing_dropoffs"]], [52])
+        self.assertEqual(refreshed["median_tiles_saved"], -2)
+        review = build_site_review(dict(proposal, **site_context(proposal, completed, self.size)))
+        self.assertIn("adjacent_dropoff_serves_same_area", review["checks"])
+
     def test_farm_review_uses_finished_dropoff_and_edge_gap(self):
         proposal = dict(building="farm", point=[13, 20], resource_id=None)
         review = build_site_review(dict(proposal, **site_context(proposal, self.view)))
-        self.assertTrue(review["requires_confirmation"])
+        self.assertFalse(review["requires_confirmation"])
         self.assertIn("farm_far_from_dropoff", review["checks"])
         self.assertIn("已完工交粮点是 town_center 10", site_review_feedback(review))
+        remote = dict(proposal, point=[8, 20])
+        remote_review = build_site_review(dict(remote, **site_context(remote, self.view)))
+        self.assertTrue(remote_review["requires_confirmation"])
 
     def test_offscreen_farm_returns_a_camera_action_for_the_selected_base(self):
         mill = dict(entity(43, "mill", position=(25, 22, 0)),
@@ -248,6 +269,21 @@ class BuildSiteTests(unittest.TestCase):
             with self.assertRaises(ActionCheckError) as raised:
                 self.resolve()
         self.assertEqual((raised.exception.stage, raised.exception.reason_code), ("site_resolution", "no_clear_site"))
+
+    def test_failed_farm_search_offers_verified_larger_range_and_reuses_proof(self):
+        answer = dict(action="build", building="farm", actors=[11], site=10)
+        failures = {}
+        with patch("aoe2_pilot.adapters.aoe2.xs.actions.build_site.footprint_clear",
+                   side_effect=lambda point, *_: point == (27.5, 20.5)) as clear:
+            with self.assertRaises(ActionCheckError) as first:
+                resolve_build_site(answer, self.view.entities, self.view, self.size, {}, farm_failures=failures)
+            self.assertEqual(first.exception.details["farm_options"], [dict(site=10, search_radius=17)])
+            attempts = clear.call_count
+            with self.assertRaises(ActionCheckError) as repeat:
+                resolve_build_site(dict(answer, actors=[12]), self.view.entities, self.view, self.size, {},
+                                   farm_failures=failures)
+            self.assertEqual(clear.call_count, attempts)
+            self.assertTrue(repeat.exception.details["reused_search"])
 
     def test_farm_only_area_works_but_hidden_area_does_not(self):
         decision = self.resolve(area=dict(self.area, current_resource_ids=[42]))

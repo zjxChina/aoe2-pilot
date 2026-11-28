@@ -1,6 +1,7 @@
 """Request a game decision using the OpenAI Chat Completions format."""
 
 from base64 import b64encode
+from hashlib import sha256
 from http.client import HTTPException
 import json
 import os
@@ -17,6 +18,25 @@ DECISION_PROMPT = (
     '顶层必须有字符串字段 "action"，值是你选定的动作名。'
     '按本轮动作协议提供参数和理由。若协议允许 batch，子动作放在 actions 中。'
 )
+TOKEN_USAGE_FIELDS = ("prompt_tokens", "prompt_cache_hit_tokens", "prompt_cache_miss_tokens",
+                      "completion_tokens", "total_tokens")
+
+
+def token_usage(response):
+    """Extract the reported token counters across compatible response formats."""
+    raw = response.get("usage")
+    if not isinstance(raw, dict):
+        return {}
+    usage = {key: raw[key] for key in TOKEN_USAGE_FIELDS if type(raw.get(key)) is int and raw[key] >= 0}
+    hit, miss = "prompt_cache_hit_tokens", "prompt_cache_miss_tokens"
+    details = raw.get("prompt_tokens_details")
+    if isinstance(details, dict) and hit not in usage:
+        cached = details.get("cached_tokens")
+        if type(cached) is int and cached >= 0:
+            usage[hit] = cached
+    if "prompt_tokens" in usage and hit in usage and miss not in usage and usage[hit] <= usage["prompt_tokens"]:
+        usage[miss] = usage["prompt_tokens"] - usage[hit]
+    return usage
 
 
 def completion_endpoint(base_url):
@@ -44,7 +64,7 @@ class OpenAICompatibleModel:
             raise ModelError("missing_credential", f"Set {self.key_env} before running")
         self._api_key = api_key
 
-    def ask(self, *, images, prompt, timeout_seconds):
+    def ask(self, *, images, prompt, timeout_seconds, system_prompt="", record_usage=None):
         if self._api_key is None:
             raise ModelError("not_prepared", "Call prepare() before requesting a decision")
         deadline = time.monotonic() + timeout_seconds
@@ -55,12 +75,13 @@ class OpenAICompatibleModel:
             if self.image_detail is not None:
                 image_url["detail"] = self.image_detail
             content.append({"type": "image_url", "image_url": image_url})
+        system = f"{DECISION_PROMPT}\n\n{system_prompt}" if system_prompt else DECISION_PROMPT
         payload = {
             "model": self.model,
             "max_tokens": 4096,
             "response_format": {"type": "json_object"},
             "messages": [
-                {"role": "system", "content": DECISION_PROMPT},
+                {"role": "system", "content": system},
                 {"role": "user", "content": content},
             ],
         }
@@ -70,17 +91,32 @@ class OpenAICompatibleModel:
                           headers={"Content-Type": "application/json"}, method="POST")
         if self._api_key:
             request.add_unredirected_header("Authorization", f"Bearer {self._api_key}")
-        answer = self._read(request, deadline)
+        error_code = None
+        usage = {}
         try:
-            choice = json.loads(answer)["choices"][0]
+            answer = self._read(request, deadline)
+            response = json.loads(answer)
+            if isinstance(response, dict):
+                usage = token_usage(response)
+            choice = response["choices"][0]
             if choice.get("finish_reason") == "length":
                 raise ModelError("max_tokens", "The model cut off the decision")
             decision = json.loads(choice["message"]["content"])
+            if not isinstance(decision, dict):
+                raise ValueError("Decision must be an object")
+            return decision
         except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+            error_code = "invalid_json"
             raise ModelError("invalid_json", "The model returned no usable JSON object") from None
-        if not isinstance(decision, dict):
-            raise ModelError("invalid_json", "The model returned no usable JSON object")
-        return decision
+        except ModelError as error:
+            error_code = error.code
+            raise
+        finally:
+            if record_usage is not None:
+                record_usage(dict(event="model_usage", model=self.model, image_count=len(content) - 1,
+                                  system_sha256=sha256(system.encode("utf-8")).hexdigest(),
+                                  system_characters=len(system), dynamic_characters=len(prompt),
+                                  usage=usage, error_code=error_code))
 
     @staticmethod
     def _read(request, deadline):

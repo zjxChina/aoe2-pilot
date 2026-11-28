@@ -1,9 +1,12 @@
 import unittest
+from dataclasses import replace
 from unittest.mock import Mock
 
 from aoe2_pilot.adapters.aoe2.xs.observation.economy_knowledge import load_economy_knowledge
 from aoe2_pilot.adapters.aoe2.xs.runtime.knowledge_decision import KnowledgeDecision
+from aoe2_pilot.adapters.aoe2.xs.trials.feudal_goal import feudal_prompt, opening_instructions
 from aoe2_pilot.core.model import ModelError
+from xs_fixtures import sample
 
 
 class KnowledgeDecisionTests(unittest.TestCase):
@@ -70,3 +73,24 @@ class KnowledgeDecisionTests(unittest.TestCase):
         self.assertEqual(error.exception.code, "model_timeout")
         self.assertEqual(model.ask.call_count, 1)
         self.assertEqual(self.consultation.plan["cards"], self.lookup["cards"])
+
+    def test_castle_prefix_survives_age_change_and_knowledge_lookup(self):
+        instructions = opening_instructions(castle_trial=True)
+        self.consultation = KnowledgeDecision(self.knowledge, instructions=instructions,
+                                              pinned_cards=("economy-allocation",))
+        model = Mock()
+        model.ask.side_effect = [dict(action="observe"), self.lookup, dict(action="observe")]
+        for age in (0, 1):
+            snapshot = replace(sample(10 + age), age=age)
+            dynamic = feudal_prompt(snapshot, [], {}, [], None, castle_trial=True, include_instructions=False)
+            self.consultation.ask(model, images=(), prompt=dynamic, cards=("economy-allocation",),
+                                  deadline=20, record=self.events.append, clock=lambda: 10)
+        calls = [call.kwargs for call in model.ask.call_args_list]
+        system = calls[0]["system_prompt"]
+        self.assertTrue(all(call["system_prompt"] == system for call in calls))
+        self.assertIn('"action":"research_feudal"', system)
+        self.assertIn('"action":"research_castle"', system)
+        self.assertEqual(system.count(self.knowledge["economy-allocation"]), 1)
+        self.assertTrue(all(self.knowledge["economy-allocation"] not in call["prompt"] for call in calls))
+        self.assertNotIn(self.knowledge["wood-income"], calls[1]["prompt"])
+        self.assertIn(self.knowledge["wood-income"], calls[2]["prompt"])
