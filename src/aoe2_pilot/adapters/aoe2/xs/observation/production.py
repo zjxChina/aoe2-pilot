@@ -26,6 +26,12 @@ def training_observation(snapshot):
                 player_villagers_created=snapshot.created)
 
 
+def training_intent(answer):
+    """Retain the model's reason without inferring an occupation from it."""
+    reason = answer.get("reason")
+    return reason.strip()[:200] if isinstance(reason, str) and reason.strip() else None
+
+
 def pending_villager_births(snapshot, samples, training):
     """Count accepted orders not yet accounted for by player-wide births."""
     if not training:
@@ -65,4 +71,17 @@ def town_center_production(snapshot, samples, commands):
         center.update(accepted_pending_birth_at_least=pending_villager_births(snapshot, samples, changes),
                       last_training_game_s=latest.get("game_s"),
                       player_births_since_last_training_receipt=births_since_receipt)
+    intentions = []
+    for order in reversed(commands):
+        if (order["action"] != "train" or order.get("code") != 2
+                or order["game_s"] > snapshot.game_s or not order.get("training_intent")):
+            continue
+        created = order.get("player_villagers_created_at_receipt")
+        births = snapshot.created - created if created is not None and 0 <= created <= snapshot.created else None
+        intentions.append(dict(game_s=order["game_s"], town_center=order["target"], reason=order["training_intent"],
+                               player_births_since_receipt=births))
+        if len(intentions) == 3:
+            break
+    if intentions:
+        production["recent_training_intents"] = intentions
     return production

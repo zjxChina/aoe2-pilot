@@ -2,7 +2,8 @@
 
 from ..bridge.xs_bridge import BUILDINGS, FEUDAL_BUILDINGS, LABELS, MAP_RESOURCES, MAX_GATHER_ACTORS
 from ..bridge.xs_bridge import RESOURCES, STOCK_BY_SOURCE, available_worker, idle
-from ..observation.production import town_center_targets
+from ..observation.farm_work import require_open_farm
+from ..observation.production import town_center_targets, training_intent
 from .action_feedback import ActionCheckError
 
 
@@ -36,7 +37,7 @@ def require_decision_action(answer):
 
 
 def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_sites=(), camera_steps=None,
-                   farm_targets=(), castle=False):
+                   farm_targets=(), farm_states=None, castle=False):
     action = require_decision_action(answer)
     if action == "observe":
         return dict(action=action)
@@ -131,20 +132,25 @@ def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_s
         target = entity_reference(target, targets)
         if not any(center["id"] == target for center in town_center_targets(targets)):
             raise ActionCheckError("invalid_target", "目标编号无效，请使用本轮己方城镇中心的数字 ID 或 T 标号。")
-        return dict(action=action, target=target, actors=[])
+        order = dict(action=action, target=target, actors=[])
+        if feudal and action == "train" and (intent := training_intent(answer)):
+            order["training_intent"] = intent
+        return order
     if feudal and action in ("gather", "assign_farm"):
         target = entity_reference(target, targets)
         kind = targets.get(target, {}).get("kind")
         if action == "assign_farm" or kind == "farm":
             actors = [answer.get("actor")] if action == "assign_farm" else answer.get("actors")
-            if (action == "assign_farm" and "actors" in answer
-                    or not isinstance(actors, list) or len(actors) != 1 or type(actors[0]) is not int
-                    or targets.get(actors[0], {}).get("kind") != "worker"):
-                raise ValueError("耕田请指定一名当前列出的村民")
+            if not isinstance(actors, list) or len(actors) != 1 or (action == "assign_farm" and "actors" in answer):
+                raise ActionCheckError("farm_worker_count", "耕田请指定一名村民。其他村民请各自选择空田或其他工作。")
+            if type(actors[0]) is not int or targets.get(actors[0], {}).get("kind") != "worker":
+                raise ActionCheckError("invalid_farm_worker", "耕田请指定一名当前列出的村民。")
+            if farm_states is not None and target in farm_states and f"P{target}" not in farm_targets:
+                require_open_farm(target, farm_states[target])
             if not farm_targets:
-                raise ValueError("本轮没有可接手的空田")
+                raise ActionCheckError("no_open_farm", "本轮没有可接手的空田。可核对其他可采食物或委托建新田。")
             if kind != "farm" or f"P{target}" not in farm_targets:
-                raise ValueError("请从本轮 farm_targets 选一块可接手的空田")
+                raise ActionCheckError("farm_not_offered", "请从本轮 farm_targets 选一块可接手的空田。")
             if "resource" in answer and answer["resource"] not in ("food", "farm"):
                 raise ValueError("农田的 resource 可用 food 或 farm，也可省略")
             return dict(action="gather", target=target, resource="farm", actors=actors,

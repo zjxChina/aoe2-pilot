@@ -38,6 +38,21 @@ class FeudalTests(unittest.TestCase):
         self.assertIn('"accepted_pending_birth_at_least": 2', prompt)
         self.assertNotIn("can_train_now", prompt)
 
+    def test_training_intent_stays_visible_after_birth_without_assigning_a_worker(self):
+        center = entity(99, "town_center")
+        observed = sample(5, center, food=200)
+        decision = parse_decision(dict(action="train", target=99, reason="预备一名采食者"),
+                                  observed.entities, feudal=True)
+        accepted = dict(decision, game_s=8, code=2, player_villagers_created_at_receipt=6)
+        rejected = dict(decision, game_s=9, code=3, training_intent="另一个计划")
+        current = replace(observed, game_s=35, created=7)
+        production = town_center_production(current, [observed], [accepted, rejected])
+        self.assertEqual(production["recent_training_intents"],
+                         [dict(game_s=8, town_center=99, reason="预备一名采食者", player_births_since_receipt=1)])
+        prompt = feudal_prompt(current, [accepted, rejected], {}, [], None, production=production)
+        self.assertIn("预备一名采食者", prompt)
+        self.assertNotIn("另一个计划", prompt)
+
     def test_queue_feedback_distinguishes_population_block_from_research(self):
         center = entity(99, "town_center")
         baseline = replace(sample(4, center), created=4)

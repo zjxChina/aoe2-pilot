@@ -171,7 +171,7 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
                   post_feudal=False, mining_areas=None, allocation=None, resource_stats=None,
                   production=None, farm_targets=(), action_summary=(), dropoff_comparisons=None,
                   pending_items=(), pending_feedback=(), mining_survey=None, castle_trial=False,
-                  site_review_updates=(), include_instructions=True):
+                  site_review_updates=(), include_instructions=True, staffing_review=None):
     castle_phase = castle_trial and snapshot.age >= 1
     structures = {}
     under_construction = {}
@@ -307,6 +307,17 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
     instructions = opening_instructions(post_feudal=post_feudal, castle_trial=castle_trial) if include_instructions else ""
     allocation_text = "\n当前调配表：" + json.dumps(economy, ensure_ascii=False)
     decision_focus = ""
+    if staffing_review:
+        training_note = ("训练理由是近期记录，无法逐单对应新生村民。"
+                         if "training_wait" in staffing_review else "")
+        decision_focus += (
+            "\n本轮分工复核。结合当前调配表的库存、近期收支、待出生人数和空岗，"
+            "检查这次岗位中断或补人受阻是否需要调整。"
+            "旧来源余量为 null 表示未确认。"
+            f"{training_note}"
+            "由你决定是否维持、改派、准备岗位或续训，理由仍写在 reason。"
+            "若安排是临时的，可以在现有待办记下回查条件。\n"
+            + json.dumps(staffing_review, ensure_ascii=False))
     if pending_items:
         decision_focus += "\n你提出的未完成事项：" + json.dumps(pending_items, ensure_ascii=False)
     if pending_feedback:

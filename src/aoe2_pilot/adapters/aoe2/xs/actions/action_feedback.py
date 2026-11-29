@@ -1,11 +1,9 @@
 """Record an action decision and the evidence for its delivery and result."""
 
-from ..trials.records import append
-
-
 TRACKED_ACTIONS = ("train", "cancel_villager", "gather", "assign_farm", "build",
                    "research_feudal", "research_castle", "camera")
-ACTION_PARAMETERS = ("actors", "resource", "resource_id", "building", "point", "site", "direction", "reassign")
+ACTION_PARAMETERS = ("actors", "actor", "resource", "resource_id", "building", "point", "site", "direction",
+                     "reassign", "training_intent")
 
 
 class ActionCheckError(ValueError):
@@ -20,6 +18,8 @@ def record_action_feedback(recent, log, turn, frame_id, observed, request, facts
                            reason_code, message, decision=None, delivery="not_sent", receipt_status="not_applicable",
                            receipt_code=None, receipt_game_s=None, sequence=None, effect=None, details=None,
                            action_id=None):
+    from ..trials.records import append
+
     resolved = decision or {}
     result = dict(turn=turn, frame=frame_id, observation_game_s=observed.game_s, view_request=observed.view_request,
                   game_s=current.game_s, action=resolved.get("action", request["action"]), requested_target=request.get("target"),

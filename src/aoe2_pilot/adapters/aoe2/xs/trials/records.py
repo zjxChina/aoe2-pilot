@@ -10,6 +10,7 @@ from .smoke_trial import evaluate
 from ..observation.work_area import WORK_AREAS
 from ..observation.economy_knowledge import knowledge_choice
 from ..observation.game_observation import VIEW_HISTORY_LIMIT, remember_decision_reason
+from ..observation.production import training_intent
 
 
 def append(path, fields):
@@ -56,6 +57,14 @@ def trial_records(output):
     commands = [dict(event["command"], turn=event["turn"]) for event in events
                 if (event.get("receipt", {}).get("code") in ACCEPTED_CODES
                     or event.get("event") == "cancel_villager_confirmed")]
+    train_answers = {event["action_id"]: event["answer"] for event in events
+                     if event.get("action_id") and isinstance(event.get("answer"), dict)
+                     and event["answer"].get("action") == "train"}
+    for order in commands:
+        if order["action"] == "train" and not order.get("training_intent"):
+            intent = training_intent(train_answers.get(order.get("action_id"), {}))
+            if intent:
+                order["training_intent"] = intent
     return samples, events, commands
 
 

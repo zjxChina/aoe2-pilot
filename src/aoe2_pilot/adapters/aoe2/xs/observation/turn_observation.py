@@ -39,6 +39,7 @@ class TurnObservation:
     descriptions: list
     look_options: dict
     last_camera: dict | None
+    farm_states: dict
 
 
 @dataclass
@@ -67,7 +68,7 @@ def observe_turn(observed, image, samples, initial, commands, *, feudal_trial, m
     look_options = camera_steps(observed, capture_size) if map_actions else {}
     last_camera = camera_result(observed, commands) if map_actions else None
     return TurnObservation(observed, image, capture_size, annotated, targets, descriptions,
-                           look_options, last_camera)
+                           look_options, last_camera, farms or {})
 
 
 def describe_feudal_turn(view, samples, commands, action_failures, previous_work_areas,
@@ -171,7 +172,7 @@ def prepare_feudal_prompt(view, context, evidence, commands, previous_error, *,
                           pending_site_review, food_plan, last_model_choice, post_feudal, log, turn,
                           knowledge_plan=None, action_feedback=(), decision_reasons=(), pending_items=None,
                           pending_feedback=(), site_review_updates=(),
-                          samples=(), castle_trial=False):
+                          samples=(), castle_trial=False, staffing_review=None):
     observed, capture_size = view.snapshot, view.capture_size
     descriptions, look_options, last_camera = view.descriptions, view.look_options, view.last_camera
 
@@ -186,6 +187,8 @@ def prepare_feudal_prompt(view, context, evidence, commands, previous_error, *,
                                  castle_not_ready=castle_trial and observed.age == 1 and observed.castle_state == 0)
     action_feedback = observed_action_feedback(view, context, commands, action_feedback, samples=samples)
     action_summary = recent_action_summary(commands, action_feedback, decision_reasons)
+    review = (staffing_review.observe(observed, context.allocation, context.production, action_summary,
+                                      turn=turn, samples=samples) if staffing_review is not None else {})
     sites = pending_sites(context)
     item_view = [dict(view, id=ident) for ident, item in (pending_items or {}).items()
                  if (view := pending_item_view(item, sites)) is not None]
@@ -210,6 +213,7 @@ def prepare_feudal_prompt(view, context, evidence, commands, previous_error, *,
                            post_feudal=post_feudal, allocation=context.allocation, resource_stats=resource_stats,
                            dropoff_comparisons=comparisons, pending_items=item_view, pending_feedback=pending_feedback,
                            mining_survey=mine_review, site_review_updates=site_review_updates,
+                           staffing_review=review,
                            castle_trial=castle_trial, include_instructions=False)
     append(log, dict(event="food_observation", turn=turn, game_s=observed.game_s,
                      knowledge_cards=cards_for_context(cards, knowledge_plan), knowledge_plan=knowledge_plan,
@@ -228,5 +232,6 @@ def prepare_feudal_prompt(view, context, evidence, commands, previous_error, *,
                      view_activity=context.view_activity,
                      site_review=pending_site_review, site_review_updates=site_review_updates,
                      food_status=context.food_status, food_plan=food_plan,
+                     **({"staffing_review": review} if review else {}),
                      **{f"{resource}_area": context.work_areas.get(resource) for resource in WORK_AREAS}))
     return prompt, resource_views, cards

@@ -62,6 +62,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
     from ..observation.game_observation import VIEW_HISTORY_LIMIT, remember_decision_reason, retain_view_reason
     from ..observation.game_observation import update_resource_search_intent
     from ..observation.pending_item import pending_sites, update_pending_items
+    from ..observation.staffing_review import StaffingReview
     from ..trials.placement_feedback import pending_duplicate, recent_placements
     from ..observation.turn_observation import describe_feudal_turn, observe_turn, prepare_feudal_prompt, prepare_model_images
 
@@ -88,6 +89,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
     assess = evaluate_build if building_trial else lambda samples, orders: evaluate(samples, orders, initial)
     if feudal_trial:
         assess = evaluate_castle if castle_trial else evaluate_feudal
+        staffing_review = StaffingReview()
         instructions = opening_instructions(post_feudal=post_feudal, castle_trial=castle_trial)
         knowledge_decision = KnowledgeDecision(load_economy_knowledge(), knowledge_plan,
                                                instructions=instructions, pinned_cards=(BASE_ECONOMY_CARD,))
@@ -145,6 +147,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                                           castle=castle_trial,
                                           survey_sites=economy_observation.survey_sites if feudal_trial else (),
                                           farm_targets=economy_observation.farm_targets if feudal_trial else (),
+                                          farm_states=view.farm_states,
                                           camera_steps=view.look_options)
             decision["action_id"] = ident
             if decision.get("remaining_actors"):
@@ -336,7 +339,8 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                     last_model_choice=last_model_choice, post_feudal=post_feudal, castle_trial=castle_trial, log=log, turn=turn,
                     knowledge_plan=knowledge_decision.plan, action_feedback=list(action_feedback),
                     decision_reasons=list(decision_reasons), pending_items=pending_items,
-                    pending_feedback=pending_feedback, site_review_updates=site_review_updates, samples=samples)
+                    pending_feedback=pending_feedback, site_review_updates=site_review_updates, samples=samples,
+                    staffing_review=staffing_review)
                 last_model_choice = None
             elif building_trial:
                 prompt = build_prompt(observed, commands, evidence, view.descriptions, previous_error,
