@@ -48,10 +48,17 @@ class StaffingReviewTests(unittest.TestCase):
                 })
                 tracker = StaffingReview()
                 tracker.observe(current, state, {}, (), turn=1)
-                action = dict(turn=1, action="gather", receipt_status="accepted", resource=stock, actors=[11, 12])
-                result = tracker.observe(replace(current, game_s=20), state, {}, [action], turn=2)
+                action = dict(turn=1, action="gather", receipt_status="accepted", resource=stock, actors=[11])
+                tracker.observe(replace(current, game_s=20), state, {}, [action], turn=2)
+                tracker.acknowledge()
+                state["resources"][stock]["worker_ids"] = [11]
+                state["resources"][stock]["workers"] = 1
+                result = tracker.observe(replace(current, game_s=30), state, {}, [dict(action, turn=2, actors=[12])],
+                                         turn=3)
                 reminder, = result["stocked_dispatches"]
                 self.assertEqual((reminder["resource"], reminder["actors"]), (stock, [11, 12]))
+                self.assertEqual(reminder["dispatch_turns"], [1, 2])
+                self.assertEqual(reminder["observed_at_destination"], [11])
                 self.assertEqual(reminder["coverage"], {"stock": 250, "confirmed_spending": 100})
                 shortage, = reminder["shortages"]
                 self.assertEqual((shortage["resource"], shortage["shortfall"]), (gap, 80))
@@ -71,7 +78,9 @@ class StaffingReviewTests(unittest.TestCase):
         tracker.observe(current, state, {}, (), turn=1)
         action = dict(turn=1, action="gather", receipt_status="accepted", resource="wood", actors=[11])
         rejected = dict(action, receipt_status="rejected", actors=[12])
-        self.assertFalse(tracker.observe(replace(current, game_s=20), state, {}, [action, rejected], turn=2))
+        first, = tracker.observe(replace(current, game_s=20), state, {}, [action, rejected], turn=2)["stocked_dispatches"]
+        self.assertEqual(first["actors"], [11])
+        tracker.acknowledge()
         group = [dict(action, turn=2, actors=[actor]) for actor in (11, 12)]
         review = tracker.observe(replace(current, game_s=30), state, {}, group, turn=3)["stocked_dispatches"][0]
         self.assertEqual(review["actors"], [11, 12])
@@ -87,6 +96,43 @@ class StaffingReviewTests(unittest.TestCase):
                                          turn=6)["stocked_dispatches"][0]["actors"], [11, 12, 13])
         state["comparison"]["resources"]["food"]["known_plan_shortfall"] = 0
         self.assertFalse(tracker.observe(replace(current, game_s=70), state, {}, (), turn=7))
+
+    def test_recent_dispatches_use_latest_accepted_destination_and_expire(self):
+        tracker = StaffingReview()
+        current = sample(10, entity(11), entity(12), entity(13))
+        state = allocation()
+        for stock in ("wood", "gold"):
+            state["resources"][stock] = dict(worker_ids=[], workers=0, current_targets=[])
+        state["comparison"] = dict(window_game_s=180, resources={
+            "wood": dict(stock=250, confirmed_spending=100), "gold": dict(stock=400, known_plan_cost=200),
+            "food": dict(stock=50, known_plan_cost=800, known_plan_shortfall=750),
+        })
+        tracker.observe(current, state, {}, (), turn=1)
+        action = dict(turn=1, action="gather", receipt_status="accepted", resource="wood", actors=[11, 12])
+        tracker.observe(current, state, {}, [action], turn=2)
+        tracker.acknowledge()
+        orders = [dict(action, turn=2, resource=stock, actors=[actor])
+                  for stock, actor in [("wood", 11), ("gold", 11), ("wood", 13)]]
+        review = tracker.observe(current, state, {}, orders, turn=3)["stocked_dispatches"]
+        self.assertEqual({row["resource"]: row["actors"] for row in review}, {"wood": [12, 13], "gold": [11]})
+        tracker.acknowledge()
+        self.assertFalse(tracker.observe(current, state, {}, (), turn=6))
+        self.assertEqual(tracker.state()["stocked_dispatches"][0]["actors"], [13])
+        self.assertFalse(tracker.observe(current, state, {}, (), turn=7))
+        self.assertEqual(tracker.state()["recent_dispatches"], {})
+
+    def test_wood_short_for_a_farm_is_not_reported_as_covered_by_recent_spending(self):
+        current = replace(sample(10, entity(11), entity(99, "town_center"), wood=49), farm_available=True)
+        state = allocation()
+        state["resources"]["wood"] = dict(worker_ids=[], workers=0, current_targets=["W21"])
+        state["comparison"] = dict(window_game_s=180, resources={
+            "wood": dict(stock=49, confirmed_spending=25),
+            "food": dict(stock=640, known_plan_cost=800, known_plan_shortfall=160),
+        })
+        tracker = StaffingReview()
+        tracker.observe(current, state, {}, (), turn=124)
+        action = dict(turn=124, action="gather", receipt_status="accepted", resource="wood", actors=[11])
+        self.assertNotIn("stocked_dispatches", tracker.observe(current, state, {}, [action], turn=125))
 
     def test_missing_or_uncovered_spending_evidence_does_not_trigger_group_review(self):
         current = sample(10, entity(11), entity(12))
@@ -203,6 +249,43 @@ class StaffingReviewTests(unittest.TestCase):
         self.assertIn("至少 3 名村民待出生，另有城镇中心的待出生人数未确认", line)
         self.assertIn("当前待分工 1 人。可接手空田 P50", line)
         self.assertIn("其他当前可派工食物目标示例 B21", line)
+
+    def test_visible_farm_opportunity_joins_known_gaps_and_pending_jobs(self):
+        center = entity(99, "town_center", position=(20, 20, 0))
+        worker = entity(11, position=(21, 21, 0))
+        farm = dict(entity(50, "farm", position=(23.5, 24.5, 0)), build_points=5,
+                    required_points=15, hit_points=50, max_hit_points=480)
+        snapshot = replace(sample(20, center, worker, farm, wood=90), camera=(20, 20, 0),
+                           farm_available=True, building_wood_costs={"farm": 75})
+        accepted = dict(action="build", building="farm", target=50, point=[16.5, 20.5], game_s=18,
+                        actors=[11], code=4, sequence=1)
+        comparison = {"resources": {"food": {"known_plan_shortfall": 100}, "gold": {"known_plan_shortfall": 25},
+                                    "wood": {"stock": 90}, "stone": {"stock": 125, "known_plan_cost": 100,
+                                                                    "known_plan_shortfall": 0}}}
+        for wood in (90, 70):
+            with self.subTest(wood=wood):
+                current = replace(snapshot, wood=wood)
+                view = observe_turn(current, Image.new("RGB", (1616, 909)), (), (), (accepted,),
+                                    feudal_trial=True, map_actions=True)
+                context = describe_feudal_turn(view, (), (accepted,), (), {}, None, post_feudal=False)
+                allocation = dict(context.allocation, comparison=comparison)
+                staffing = allocation["staffing"]
+                self.assertEqual(staffing["open_farm_ids"], [])
+                jobs = staffing["farm_jobs"]
+                self.assertEqual((jobs["under_construction"], jobs["pending_foundations"]), (["P50"], 1))
+                prompt = feudal_prompt(current, (), {}, [], None, allocation=allocation, include_instructions=False)
+                line = next(text for text in prompt.splitlines() if text.startswith("出村前核对岗位。"))
+                self.assertIn("已知计划缺口 食物 100、黄金 25。", line)
+                self.assertIn("石料 库存 125 可覆盖已知费用 100。", line)
+                self.assertNotIn("木材 库存", line)
+                self.assertIn("可接手空田 无", line)
+                self.assertIn("在建农田 P50。已下令但地基待确认 1 块。", line)
+                if wood >= 75:
+                    self.assertEqual(jobs["new_farm"]["dropoff_sites"], ["T99"])
+                    self.assertIn("现在可尝试开新田，需 75 木。", line)
+                else:
+                    self.assertEqual(jobs["new_farm"]["dropoff_sites"], [])
+                    self.assertIn("开新田需要 75 木，当前只有 70 木。", line)
 
     def test_lost_source_enters_same_prompt_and_journal_once(self):
         center = entity(99, "town_center")

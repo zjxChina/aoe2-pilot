@@ -6,7 +6,7 @@ from statistics import median
 
 from ..trials.build_evidence import STOCKS, complete
 from .building_space import FOOD_BUILDINGS, FOOTPRINT_WIDTHS, OBSTACLE_QUANTITY, farm_dropoff, finished_dropoffs
-from .building_space import existing_delivery, footprint_bounds, footprint_relation
+from .building_space import existing_delivery, footprint_bounds, footprint_obstacles, footprint_relation
 from ..bridge.xs_bridge import CASTLE_BUILDINGS, RESOURCES
 from .action_protocol import entity_reference, parse_decision
 from .action_feedback import ActionCheckError
@@ -63,6 +63,20 @@ def recent_resource_obstacles(snapshot, samples):
 def overlaps_resource_tiles(point, building, tiles):
     left, top, right, bottom = footprint_bounds(point, building)
     return any((x, y) in tiles for x in range(left, right) for y in range(top, bottom))
+
+
+def camp_footprint_conflict(snapshot, decision):
+    building, point = decision["building"], decision["point"]
+    if building not in EXTRA_OCCUPANCY_BUILDINGS:
+        return None
+    blockers = [row for row in footprint_obstacles(snapshot, point, building)
+                if row["kind"] in STATIC_RESOURCE_OBSTACLES]
+    if blockers:
+        return ActionCheckError(
+            "resource_footprint_occupied", "营地占地压住当前仍有余量的树木或矿物，指令未发送。"
+            "可保留服务区，另选空地或省略 point 委托选址。",
+            details={"footprint_blockers": blockers})
+    return None
 
 
 def nearby_points(center, radius, offset):
@@ -195,22 +209,24 @@ def farm_view_error(snapshot, point, *, dropoff=None, stage=None):
     return ActionCheckError("farm_site_outside_view", message, stage=stage, details=details)
 
 
-def farm_search_options(dropoff, radius, targets, snapshot, size, occupied):
-    """Probe other visible footprints before suggesting a wider search or another drop-off."""
+def farm_search_options(targets, snapshot, size, occupied, *, failed_dropoff=None, radius=WORK_AREA_TILES):
+    """Find visible farm space, or alternatives after the chosen search failed."""
+    failed_id = failed_dropoff["id"] if failed_dropoff else None
+    search_radius = VIEW_REACH_TILES if failed_dropoff else radius
     options = []
     for row in finished_dropoffs(snapshot, "food"):
         ident = row["id"]
-        if ident not in targets or (ident == dropoff["id"] and radius == VIEW_REACH_TILES):
+        if ident not in targets or (ident == failed_id and radius == search_radius):
             continue
         center = row["position"][:2]
-        if any(dist(point, center) <= VIEW_REACH_TILES and footprint_clear(point, "farm", snapshot, size, occupied)
-               for point in nearby_points(center, VIEW_REACH_TILES, 0.5)):
-            options.append(dict(site=ident, search_radius=VIEW_REACH_TILES))
-        elif ident != dropoff["id"] and not map_point_visible(center, snapshot, size):
+        if any(dist(point, center) <= search_radius and footprint_clear(point, "farm", snapshot, size, occupied)
+               for point in nearby_points(center, search_radius, 0.5)):
+            options.append(dict(site=ident, search_radius=search_radius))
+        elif failed_dropoff and ident != failed_id and not map_point_visible(center, snapshot, size):
             camera = farm_view_error(snapshot, center, dropoff=row).details.get("camera_action")
             if camera and camera["target"] == ident:
                 options.append(dict(camera_action=camera))
-    return sorted(options, key=lambda option: (option.get("site") != dropoff["id"], "site" not in option))[:3]
+    return sorted(options, key=lambda option: (option.get("site") != failed_id, "site" not in option))[:3]
 
 
 def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(), *, samples=(), farm_failures=None,
@@ -263,6 +279,18 @@ def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(
                 decision["site"] = site
             decision["site_grounding"] = dict(site=site, region=list(center), explicit_point=True,
                                                **resource_grounding(building, decision["point"], sources, snapshot))
+            if conflict := camp_footprint_conflict(snapshot, decision):
+                delegated = {key: value for key, value in answer.items() if key not in ("point", "accept_site_tradeoff")}
+                try:
+                    alternative = resolve_build_site(delegated, targets, snapshot, size, work_areas, placements,
+                                                     samples=samples, resource_report=resource_report)
+                except ValueError:
+                    alternative = None
+                if alternative is not None:
+                    reference = {"site": site} if site is not None else {"resource_id": anchor_id}
+                    conflict.details["same_area_candidate"] = dict(reference, point=alternative["point"])
+                conflict.stage = "site_resolution"
+                raise conflict
             return decision
         return None
     if site is None and anchor_id is None:
@@ -371,7 +399,8 @@ def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(
                    f"{rejected['recently_observed_resource_occupancy']} 个占地有近期观察到的树木或矿物。")
         details = None
         if chosen_dropoff:
-            options = farm_search_options(chosen_dropoff, radius, targets, snapshot, size, occupied)
+            options = farm_search_options(targets, snapshot, size, occupied, failed_dropoff=chosen_dropoff,
+                                          radius=radius)
             details = dict(farm_options=options, dropoff_id=site, search_radius=radius)
             message += ("已核对其他田区，见 farm_options。请选择是否换用这些范围，或安排其他工作。"
                         if options else "当前没有确认到其他田位，可换视野后再查或安排其他可见工作。")

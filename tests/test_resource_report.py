@@ -6,14 +6,37 @@ from PIL import Image
 from aoe2_pilot.adapters.aoe2.xs.actions.action_feedback import ActionCheckError
 from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
 from aoe2_pilot.adapters.aoe2.xs.actions.build_site import resolve_build_site
-from aoe2_pilot.adapters.aoe2.xs.actions.map_action_checks import site_context
+from aoe2_pilot.adapters.aoe2.xs.actions.map_action_checks import build_site_review, site_context
 from aoe2_pilot.adapters.aoe2.xs.observation.game_observation import visible_resource_stats
 from aoe2_pilot.adapters.aoe2.xs.observation.resource_report import observed_sites
+from aoe2_pilot.adapters.aoe2.xs.observation.site_review import site_review_feedback
 from aoe2_pilot.adapters.aoe2.xs.observation.turn_observation import describe_feudal_turn, observe_turn
 from xs_fixtures import entity, sample
 
 
 class ResourceReportTests(unittest.TestCase):
+    def test_visible_berries_are_another_mill_service_area_even_near_the_current_flock(self):
+        center = entity(10, "town_center", position=(20, 20, 0))
+        sheep = entity(21, "livestock", food=3, position=(22.5, 20.5, 0))
+        berry = entity(31, "berries", food=125, position=(26.5, 20.5, 0))
+        worker = entity(11, target=21, position=(22, 20, 0))
+        snapshot = replace(sample(20, center, sheep, berry, worker), camera=(23, 20, 0))
+        size = (1616, 909)
+        view = observe_turn(snapshot, Image.new("RGB", size), (), (), (), feudal_trial=True, map_actions=True)
+        context = describe_feudal_turn(view, (), (), (), {}, None, post_feudal=False)
+        report = context.allocation["resource_report"]
+        berry_site, = report["food"]["sites"]
+        self.assertEqual((berry_site["build_anchor"], berry_site["current_remaining"]), ("B31", 125))
+        proposal = dict(action="build", building="mill", actors=[11], site="F1", point=[23, 23])
+        order = resolve_build_site(proposal, view.targets, snapshot, size, context.work_areas, resource_report=report)
+        review = build_site_review(dict(order, **site_context(order, snapshot, size)), resource_report=report)
+        self.assertEqual(review["site_resource"]["source_kinds"], {"livestock": 1})
+        self.assertEqual(review["resource_options"], [dict(berry_site, stock="food")])
+        self.assertIn("实际绑定 家畜 1", site_review_feedback(review))
+        alternative = resolve_build_site(dict(proposal, site=berry_site["site"]), view.targets, snapshot, size,
+                                         context.work_areas, resource_report=report)
+        self.assertEqual(alternative["site_grounding"]["source_ids"], [31])
+
     def test_work_persists_with_unknown_amount_until_a_quantity_is_observed(self):
         size = (1616, 909)
         center = entity(10, "town_center")

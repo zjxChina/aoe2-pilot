@@ -31,7 +31,11 @@ def resource_area_text(group):
     workers = group.get("workers_on_sources")
     work = f"，有 {workers} 名村民已到目标资源附近" if workers is not None else ""
     scope = " 区域完整性尚未确认。" if group.get("region") else ""
-    return f"拟服务区本次确认 {group['count']} 个资源对象，{amount}{work}。{scope}"
+    names = {"livestock": "家畜", "hunt": "猎物", "berries": "浆果", "farm": "农田"}
+    sources = "、".join(f"{names[kind]} {count}" for kind, count in group.get("source_kinds", {}).items()
+                       if kind in names)
+    types = f"实际绑定 {sources}。" if sources else ""
+    return f"拟服务区本次确认 {group['count']} 个资源对象，{amount}{work}。{types}{scope}"
 
 
 def dropoff_distance_text(group):
@@ -59,6 +63,12 @@ def site_options_text(options):
         if seen[-1] is not None:
             prior += f"（游戏 {seen[-1]} 秒）"
         current = option.get("build_anchor")
+        if current and option.get("current_target_count") is not None:
+            quantity = option.get("current_remaining")
+            observed = f"本轮确认 {option['current_target_count']} 个"
+            if quantity is not None:
+                observed += f"、当前可见余量 {quantity:g}"
+            prior += "，" + observed
         control = f"当轮可用 resource_id {current}" if current else ""
         if option.get("camera_action"):
             control += ("，也" if control else "") + f'可用 {{"action":"camera","site":"{option["site"]}"}} 回查'

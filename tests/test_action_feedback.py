@@ -59,6 +59,23 @@ class DecisionContinuityTests(unittest.TestCase):
         self.assertEqual(completed["status"], "completed")
         self.assertIsNone(pending_item_view(completed, []))
 
+    def test_pending_stage_review_preserves_the_model_item_and_uses_confirmed_age(self):
+        pending = dict(status="active", purpose="补第二封建前置伐木场并持续采木", next_step="核对工人交木")
+        for age in (None, 0):
+            self.assertNotIn("stage_review", pending_item_view(pending, (), snapshot=replace(sample(20), age=age)))
+        feudal = replace(sample(21), age=1)
+        view = pending_item_view(pending, (), snapshot=feudal)
+        self.assertEqual(view["stage_review"], dict(status="needs_update", target_age="封建", observed_age="封建",
+                                                   game_s=21))
+        self.assertEqual((pending["status"], view["next_step"]), ("active", "核对工人交木"))
+        self.assertNotIn("stage_review", pending)
+        for purpose in ("持续采木并核对交付", "用封建时代的马厩补城堡前置", "升封建后继续攒粮升城堡"):
+            view = pending_item_view(dict(pending, purpose=purpose), (), snapshot=feudal)
+            self.assertNotIn("stage_review", view)
+        updated = update_pending_item({"pending_item": {"status": "active", "purpose": "核对新伐木场是否有人交木",
+                                                       "reason": "已到封建，继续核对当前经济"}}, pending)
+        self.assertNotIn("stage_review", pending_item_view(updated, (), snapshot=feudal))
+
     def test_summary_joins_receipts_but_keeps_distinct_gather_orders(self):
         first = dict(turn=26, sequence=13, game_s=320, action="gather", actors=[21], target=31, resource="wood")
         second = dict(first, sequence=14, turn=27, game_s=330, actors=[22])

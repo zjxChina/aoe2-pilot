@@ -148,7 +148,7 @@ class BuildTests(unittest.TestCase):
         worker = entity(11)
         observed = sample(4, tree, worker)
         answer = {"action": "build", "building": "lumber_camp", "resource_id": 31, "actors": [11],
-                  "point": [5, 5]}
+                  "point": [6, 5]}
         decision = parse_decision(answer, observed.entities, map_actions=True)
         self.assertEqual(map_command(decision, observed, observed, (1621, 909)), 3)
         with self.assertRaisesRegex(ValueError, "未确认空闲"):
@@ -163,7 +163,7 @@ class BuildTests(unittest.TestCase):
         worker = entity(11, action=609, target=31)
         observed = sample(4, tree, worker)
         answer = {"action": "build", "building": "lumber_camp", "resource_id": 31, "actors": [11],
-                  "point": [5.5, 5], "reassign": True}
+                  "point": [6.5, 5], "reassign": True}
         decision = parse_decision(answer, observed.entities, map_actions=True)
         self.assertEqual(map_command(decision, observed, observed, (1621, 909)), 6)
         answer.pop("reassign")

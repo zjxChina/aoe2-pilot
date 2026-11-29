@@ -1,5 +1,6 @@
 """Keep model-authored items across decision rounds."""
 
+import re
 import unicodedata
 from math import dist
 
@@ -10,6 +11,11 @@ OPEN_STATUSES = ("active", "deferred")
 CLOSED_STATUSES = ("completed", "closed")
 MAX_PENDING_ITEMS = 3
 ITEM_FIELDS = ("purpose", "next_step", "site", "temporary_work", "staffing_intent")
+STAGE_NAMES = ("黑暗", "封建", "城堡", "帝王")
+STAGE_PURPOSE = re.compile(
+    r"(?:升(?:级)?(?:到|至)?|进入|到达|迈入)\s*(封建|城堡|帝王)(?:时代)?"
+    r"|(封建|城堡|帝王)(?:时代)?前置"
+)
 
 
 def purpose_key(purpose):
@@ -236,6 +242,13 @@ def pending_item_view(item, sites, *, snapshot=None, allocation=None):
         return None
     site = pending_item_site(item, sites) if "site" in item else None
     result = dict(item)
+    if snapshot is not None and snapshot.age is not None and 0 <= snapshot.age < len(STAGE_NAMES):
+        stages = STAGE_PURPOSE.findall(item["purpose"])
+        if stages:
+            target_age = max(STAGE_NAMES.index(upgrade or prerequisite) for upgrade, prerequisite in stages)
+            if target_age <= snapshot.age:
+                result["stage_review"] = dict(status="needs_update", target_age=STAGE_NAMES[target_age],
+                                              observed_age=STAGE_NAMES[snapshot.age], game_s=snapshot.game_s)
     keys = ("state", "last_seen_game_s", "sighting_game_s", "last_checked_game_s",
             "current_target_count", "known_resources", "camera_action", "build_anchor")
     if site:

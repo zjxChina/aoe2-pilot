@@ -4,7 +4,7 @@ from collections import Counter, defaultdict
 from math import dist, floor
 
 from ..actions.building_space import finished_dropoffs
-from ..bridge.xs_bridge import LABELS
+from ..bridge.xs_bridge import LABELS, STOCK_BY_SOURCE
 from .game_observation import RESOURCE_QUANTITY, map_point_visible
 from .work_area import CAMERA_REACH_TILES, MIN_FOREST_TREES, WORK_AREA_TILES, connected_trees
 
@@ -143,7 +143,9 @@ def resource_report(snapshot, samples, current_targets, descriptions, food, farm
                 if row["kind"] in known:
                     known[row["kind"]][ident] = (sample.game_s, row)
     states = Counter(row["work_state"] for row in descriptions if row["kind"] == "farm")
-    food_sites = []
+    visible_berries = {ident: (snapshot.game_s, row) for ident, row in snapshot.records("berries").items()
+                       if ident in current_targets and row["food"] > 0}
+    food_sites = observed_sites(snapshot, "berries", visible_berries, current_targets, camera_steps)
     for site in food["scout_berry_sites"]:
         option = dict(site)
         if (site["state"] == "unreviewed" or (site.get("new_sighting_after_check")
@@ -182,7 +184,7 @@ def observed_sites(snapshot, kind, last_seen, current_targets, camera_steps, ful
                           for ident in buckets.get((col + dx, row + dy), ())
                           if dist(points[anchor], points[ident]) <= WORK_AREA_TILES}
 
-    dropoffs = finished_dropoffs(snapshot, kind)
+    dropoffs = finished_dropoffs(snapshot, STOCK_BY_SOURCE[kind])
     minimum = MIN_FOREST_TREES if kind == "wood" else 1
     prefix = "forest" if kind == "wood" else kind
     sites, covered = [], set()

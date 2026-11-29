@@ -12,6 +12,7 @@ from aoe2_pilot.adapters.aoe2.xs.actions.map_action_checks import recheck_build_
 from aoe2_pilot.adapters.aoe2.xs.actions.build_site import better_base_site, overlaps_resource_tiles
 from aoe2_pilot.adapters.aoe2.xs.actions.build_site import recent_resource_obstacles, resolve_build_site
 from aoe2_pilot.adapters.aoe2.xs.actions.building_space import footprint_bounds
+from aoe2_pilot.adapters.aoe2.xs.observation.action_evidence import recent_action_summary
 from aoe2_pilot.adapters.aoe2.xs.observation.site_review import site_review_feedback
 from xs_fixtures import entity, sample
 
@@ -66,6 +67,39 @@ class BuildSiteTests(unittest.TestCase):
                 self.assertGreater(changed["site_grounding"]["rejected"]["recently_observed_resource_occupancy"], 0)
                 depleted = replace(earlier, game_s=29, entities={41: dict(obstacle, wood=0)})
                 self.assertFalse(recent_resource_obstacles(view, [earlier, depleted, view]))
+
+    def test_occupied_camp_point_is_rejected_with_a_candidate_for_the_same_service_area(self):
+        worker = entity(11, position=(19, 20, 0))
+        grove = [entity(40 + index, "wood", wood=100, position=(20.5 + index, 20.5, 0))
+                 for index in range(3)]
+        view = replace(sample(30, worker, *grove), camera=(20, 20, 0))
+        area = dict(site="W1", tile=[21.5, 20.5], current_resource_ids=[40, 41, 42])
+        request = dict(action="build", building="lumber_camp", actors=[11], site="W1",
+                       point=[21.5, 20.5], accept_site_tradeoff=True)
+        with self.assertRaises(ActionCheckError) as rejected:
+            resolve_build_site(request, view.entities, view, self.size, {"wood": area})
+
+        error = rejected.exception
+        self.assertEqual(error.reason_code, "resource_footprint_occupied")
+        self.assertEqual({row["id"] for row in error.details["footprint_blockers"]}, {40, 41})
+        candidate = error.details["same_area_candidate"]
+        self.assertEqual(candidate["site"], "W1")
+        feedback = dict(turn=1, game_s=30, action="build", delivery="not_sent",
+                        receipt_status="not_applicable", reason_code=error.reason_code, message=str(error),
+                        requested_parameters=request, details=error.details)
+        self.assertEqual(recent_action_summary([], [feedback])[0]["same_area_candidate"], candidate)
+        new_plan = resolve_build_site(dict(request, **candidate), view.entities, view, self.size, {"wood": area})
+        self.assertEqual((new_plan["site"], new_plan["actors"]), ("W1", [11]))
+        self.assertEqual(map_command(new_plan, view, view, self.size), 3)
+
+        left, top, *_ = footprint_bounds(new_plan["point"], "lumber_camp")
+        blocker = entity(90, "wood", wood=10, position=(left + 0.5, top + 0.5, 0))
+        fresh = replace(view, game_s=31, entities={**view.entities, 90: blocker})
+        with self.assertRaises(ActionCheckError) as preflight:
+            map_command(new_plan, view, fresh, self.size)
+        self.assertEqual(preflight.exception.reason_code, "resource_footprint_occupied")
+        depleted = replace(fresh, entities={**fresh.entities, 90: dict(blocker, wood=0)})
+        self.assertEqual(map_command(new_plan, view, depleted, self.size), 3)
 
     def test_sparse_camp_has_the_same_confirmable_review_around_six_tiles(self):
         center = entity(10, "town_center", position=(24, 94, 0))

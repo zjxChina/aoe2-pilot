@@ -12,6 +12,7 @@ from .food_transition import food_context, food_status
 from .game_observation import build_observation, camera_result, camera_steps, encoded_image
 from .game_observation import map_point_visible, mark_failed_placements, mark_site, resource_search_context
 from .game_observation import owned_building_status, visible_resource_stats
+from ..actions.build_site import farm_search_options, occupied_tiles
 from ..actions.map_action_checks import local_activity
 from ..actions.train_queue import cancellation_target
 from ..trials.placement_feedback import placement_history, summarize_placements
@@ -23,7 +24,7 @@ from .pending_item import pending_item_view, pending_sites
 from .work_area import WORK_AREAS, resource_work_area, summarize_work_areas
 from .workforce import dispatch_descriptions, recent_dispatch, resource_allocation, staffing_context
 from .workforce import work_source_status, workforce_context
-from ..bridge.xs_bridge import Snapshot
+from ..bridge.xs_bridge import LABELS, Snapshot, available_worker
 
 
 ECONOMY_WINDOW_GAME_S = 30
@@ -70,6 +71,26 @@ def observe_turn(observed, image, samples, initial, commands, *, feudal_trial, m
     last_camera = camera_result(observed, commands) if map_actions else None
     return TurnObservation(observed, image, capture_size, annotated, targets, descriptions,
                            look_options, last_camera, farms or {})
+
+
+def farm_job_context(view, staffing, construction):
+    """Describe confirmed openings separately from unfinished work and possible new farms."""
+    jobs = dict(under_construction=[f"P{ident}" for ident, state in sorted(view.farm_states.items())
+                                    if state["state"] == "under_construction"],
+                pending_foundations=sum(row["building"] == "farm" and row["state"] == "sent_pending"
+                                        for row in construction))
+    if staffing["open_farm_ids"] or staffing["current_gather_targets"]["food"]:
+        return jobs
+    snapshot = view.snapshot
+    cost = snapshot.building_cost("farm")
+    build = dict(unlocked=snapshot.farm_available, wood=snapshot.wood, wood_cost=cost, dropoff_sites=[])
+    if (build["unlocked"] is True and build["wood"] >= cost
+            and any(row["kind"] == "worker" and available_worker(row, reassign=True)
+                    for row in view.targets.values())):
+        occupied = occupied_tiles(snapshot, construction)
+        options = farm_search_options(view.targets, snapshot, view.capture_size, occupied)
+        build["dropoff_sites"] = [f"{LABELS[view.targets[option['site']]['kind']]}{option['site']}" for option in options]
+    return dict(jobs, new_farm=build)
 
 
 def describe_feudal_turn(view, samples, commands, action_failures, previous_work_areas,
@@ -128,6 +149,7 @@ def describe_feudal_turn(view, samples, commands, action_failures, previous_work
                               work_areas, look_options)
     allocation["resource_report"] = reports
     allocation["staffing"] = staffing_context(workforce, production, allocation, farm_targets)
+    allocation["staffing"]["farm_jobs"] = farm_job_context(view, allocation["staffing"], construction)
     survey_sites.extend(site for report in reports.values() for site in report["sites"])
     if pending_site_review and map_point_visible(pending_site_review["point"], observed, capture_size):
         mark_site(annotated, observed, pending_site_review["point"], pending_site_review["building"])

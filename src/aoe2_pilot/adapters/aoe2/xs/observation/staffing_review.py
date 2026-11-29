@@ -17,6 +17,7 @@ STAFFING_BLOCKERS = {
 INTERRUPTION_GAME_SECONDS = 4
 MAX_SAMPLE_GAP_GAME_SECONDS = 5
 STILL_TILES = 0.5
+DISPATCH_REVIEW_TURNS = 4
 
 
 class StaffingReview:
@@ -29,6 +30,7 @@ class StaffingReview:
                                  for entry in state.get("blocked_attempts", ())}
         self.waiting_newcomers = {entry["actor"]: dict(entry) for entry in state.get("waiting_newcomers", ())}
         self.stocked_dispatches = {entry["resource"]: dict(entry) for entry in state.get("stocked_dispatches", ())}
+        self.recent_dispatches = {int(actor): row for actor, row in state.get("recent_dispatches", {}).items()}
         self.food_recovery = state.get("food_recovery")
         if self.food_recovery is not None:
             self.food_recovery = dict(self.food_recovery, redirected={
@@ -43,6 +45,7 @@ class StaffingReview:
                     blocked_attempts=list(self.blocked_attempts.values()),
                     waiting_newcomers=list(self.waiting_newcomers.values()),
                     stocked_dispatches=list(self.stocked_dispatches.values()),
+                    recent_dispatches=self.recent_dispatches,
                     food_recovery=self.food_recovery)
 
     def acknowledge(self, notice_ids=None):
@@ -293,34 +296,53 @@ class StaffingReview:
                     notice_ids=[self.waiting_newcomers[ident]["notice_id"] for ident in waiting])
 
     def review_stocked_dispatches(self, snapshot, allocation, action_summary, old_turn, turn):
+        # Keep the latest accepted assignment for each actor across several observations.
+        self.recent_dispatches = {actor: row for actor, row in self.recent_dispatches.items()
+                                  if row["turn"] >= turn - DISPATCH_REVIEW_TURNS}
+        for action_turn, stock, actors in accepted_dispatches(
+                action_summary, max(old_turn, turn - DISPATCH_REVIEW_TURNS), turn):
+            if stock in SOURCES:
+                for actor in actors:
+                    self.recent_dispatches[actor] = dict(resource=stock, turn=action_turn)
+        grouped = {}
+        for actor, row in self.recent_dispatches.items():
+            grouped.setdefault(row["resource"], {})[actor] = row["turn"]
+
         comparison = allocation.get("comparison", {})
         resources = comparison.get("resources", {})
         shortages = {stock: row for stock, row in resources.items() if (row.get("known_plan_shortfall") or 0) > 0}
         covered = {stock: coverage for stock, row in resources.items()
-                   if shortages and (coverage := covered_costs(row))}
+                   if shortages and stock in grouped and stock not in shortages and (coverage := covered_costs(row))}
+        open_farms = allocation["staffing"].get("open_farm_ids", [])
+        construction = farm_construction(snapshot) if "food" in shortages else None
+        if (construction and not open_farms and construction["unlocked"] and construction["dropoffs"]
+                and construction["wood"] < construction["wood_cost"]):
+            covered.pop("wood", None)
         self.stocked_dispatches = {stock: entry for stock, entry in self.stocked_dispatches.items() if stock in covered}
-        for (action_turn, stock), actors in accepted_dispatch_groups(action_summary, old_turn, turn).items():
-            # A group can arrive in one command or in individual commands from the same decision.
-            if stock not in covered or len(actors) < 2:
-                continue
-            cohort = sorted(actors)
-            if self.stocked_dispatches.get(stock, {}).get("actors") == cohort:
-                continue
-            self.stocked_dispatches[stock] = dict(resource=stock, turn=action_turn, actors=cohort,
-                                                 notice_id=f"stocked-dispatch:{action_turn}:{stock}", delivered=False)
+        for stock in covered:
+            orders = grouped[stock]
+            cohort = sorted(orders)
+            entry = self.stocked_dispatches.get(stock)
+            if entry is None or orders.keys() - set(entry["actors"]):
+                last_turn = max(orders.values())
+                entry = dict(resource=stock, notice_id=f"stocked-dispatch:{last_turn}:{stock}", delivered=False)
+            self.stocked_dispatches[stock] = dict(entry, actors=cohort, turn=max(orders.values()),
+                                                 dispatch_turns=sorted(set(orders.values())))
         pending = [entry for entry in self.stocked_dispatches.values() if not entry["delivered"]]
         if not pending:
             return []
         gaps = [dict(resource=stock, stock=row["stock"], known_plan_cost=row["known_plan_cost"],
                      shortfall=row["known_plan_shortfall"], **current_options(allocation, stock))
                 for stock, row in shortages.items()]
-        if "food" in shortages:
+        if construction:
             food = next(row for row in gaps if row["resource"] == "food")
-            food["open_farm_ids"] = allocation["staffing"].get("open_farm_ids", [])
-            construction = farm_construction(snapshot)
+            food["open_farm_ids"] = open_farms
             if construction["can_attempt"]:
                 food["farm_construction_option"] = {key: construction[key] for key in ("wood_cost", "dropoffs")}
         return [dict(resource=entry["resource"], turn=entry["turn"], actors=entry["actors"],
+                     dispatch_turns=entry["dispatch_turns"],
+                     observed_at_destination=sorted(set(entry["actors"]) & set(
+                         allocation["resources"][entry["resource"]]["worker_ids"])),
                      coverage=covered[entry["resource"]], spending_window_game_s=comparison["window_game_s"],
                      workers_now=allocation["resources"][entry["resource"]]["workers"],
                      shortages=gaps, notice_ids=[entry["notice_id"]]) for entry in pending]
@@ -335,6 +357,12 @@ def farm_construction(snapshot):
 
 def accepted_dispatch_groups(action_summary, old_turn, turn):
     groups = {}
+    for action_turn, stock, actors in accepted_dispatches(action_summary, old_turn, turn):
+        groups.setdefault((action_turn, stock), set()).update(actors)
+    return groups
+
+
+def accepted_dispatches(action_summary, old_turn, turn):
     for row in action_summary:
         if (row.get("action") not in ("gather", "assign_farm") or row.get("receipt_status") != "accepted"
                 or not old_turn <= row.get("turn", -1) < turn):
@@ -342,8 +370,7 @@ def accepted_dispatch_groups(action_summary, old_turn, turn):
         source = "farm" if row["action"] == "assign_farm" else row.get("resource")
         stock = STOCK_BY_SOURCE.get(source, source)
         actors = row.get("actors") or ([row["actor"]] if row.get("actor") is not None else [])
-        groups.setdefault((row["turn"], stock), set()).update(actors)
-    return groups
+        yield row["turn"], stock, actors
 
 
 def covered_costs(row):

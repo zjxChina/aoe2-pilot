@@ -62,7 +62,8 @@ def recent_action_summary(commands, feedback, reasons=(), *, limit=6):
         if recovery := details.get("camera_action"):
             row["camera_action"] = recovery
         for key in ("farm_options", "castle_buildings", "farm", "worker", "conflicting_build",
-                    "existing_markets", "market_trade_supported", "passage_gaps"):
+                    "existing_markets", "market_trade_supported", "passage_gaps",
+                    "footprint_blockers", "same_area_candidate"):
             if key in details:
                 row[key] = details[key]
         if entry.get("dispatch", {}).get("remaining_actors"):

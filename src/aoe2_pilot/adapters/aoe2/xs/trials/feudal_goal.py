@@ -187,6 +187,49 @@ def feudal_queue_feedback(snapshot, samples, commands, *, castle=False):
     return result
 
 
+def staffing_decision_text(staffing, comparison):
+    if "waiting_for_work" not in staffing or "pending_births_at_least" not in staffing:
+        return ""
+    unknown = ("，另有城镇中心的待出生人数未确认"
+               if staffing.get("centers_with_unknown_pending_births") else "")
+    farms = "、".join(staffing.get("open_farm_ids", ())) or "无"
+    food_targets = "、".join(staffing.get("current_gather_targets", {}).get("food", ())) or "无"
+    lines = [
+        f"出村前核对岗位。已确认至少 {staffing['pending_births_at_least']} 名村民待出生{unknown}，"
+        f"当前待分工 {staffing['waiting_for_work']} 人。可接手空田 {farms}，其他当前可派工食物目标示例 {food_targets}。"
+    ]
+    if jobs := staffing.get("farm_jobs"):
+        if jobs["under_construction"] or jobs["pending_foundations"]:
+            unfinished = "、".join(jobs["under_construction"]) or "无"
+            lines.append(f"在建农田 {unfinished}。已下令但地基待确认 {jobs['pending_foundations']} 块。"
+                         "这些都还不能接手。")
+        if build := jobs.get("new_farm"):
+            if build["dropoff_sites"]:
+                sites = "、".join(build["dropoff_sites"])
+                lines.append(f"现在可尝试开新田，需 {build['wood_cost']:g} 木。"
+                             f"工具在 {sites} 附近找到空地候选。可用 build 指定其中一个 site 和一名村民，"
+                             "调动正在工作的村民时加 reassign:true。落点仍需执行前检查。")
+            elif build["unlocked"] is True and build["wood"] < build["wood_cost"]:
+                lines.append(f"开新田需要 {build['wood_cost']:g} 木，当前只有 {build['wood']:g} 木。")
+            elif build["unlocked"] is True:
+                lines.append("当前未确认有可调的建造者或可用的新田位。")
+    names = {"food": "食物", "wood": "木材", "gold": "黄金", "stone": "石料"}
+    resources = comparison.get("resources", {})
+    gaps = [f"{names[stock]} {row['known_plan_shortfall']:g}"
+            for stock, row in resources.items() if (row.get("known_plan_shortfall") or 0) > 0]
+    if gaps:
+        lines.append("已知计划缺口 " + "、".join(gaps) + "。")
+        covered = [f"{names[stock]} 库存 {row['stock']:g} 可覆盖已知费用 {row['known_plan_cost']:g}"
+                   for stock, row in resources.items() if row.get("known_plan_shortfall") == 0]
+        if covered:
+            lines.append("、".join(covered) + "。")
+        lines.append("先看现有人手能否接岗、开岗或去确认资源，再决定维持、改派或续训。")
+    else:
+        lines.append("结合现有人手、待出生人数和可开设的岗位，决定是否继续训练。")
+    lines.append("四种资源的目标见 staffing.current_gather_targets，目标编号不代表岗位容量。")
+    return "\n" + " ".join(lines)
+
+
 def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food_transition=None,
                   placements=(), references=(), action_failures=(), workforce=None,
                   auto_scout_result=None, look_options=None, last_camera=None, resource_search=None, research_queue=None,
@@ -331,18 +374,8 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
                      "重新尝试前，请根据当前观察核对失败条件是否已经改变。")
     instructions = opening_instructions(post_feudal=post_feudal, castle_trial=castle_trial) if include_instructions else ""
     allocation_text = "\n当前调配表：" + json.dumps(economy, ensure_ascii=False)
-    decision_focus = ""
-    staffing = (allocation or {}).get("staffing", {})
-    if "waiting_for_work" in staffing and "pending_births_at_least" in staffing:
-        unknown_centers = staffing.get("centers_with_unknown_pending_births", ())
-        unknown = "，另有城镇中心的待出生人数未确认" if unknown_centers else ""
-        farms = "、".join(staffing.get("open_farm_ids", ())) or "无"
-        food_targets = "、".join(staffing.get("current_gather_targets", {}).get("food", ())) or "无"
-        decision_focus += (
-            f"\n出村前核对岗位。已确认至少 {staffing['pending_births_at_least']} 名村民待出生{unknown}，"
-            f"当前待分工 {staffing['waiting_for_work']} 人。可接手空田 {farms}，其他当前可派工食物目标示例 {food_targets}。"
-            "四种资源的目标见 staffing.current_gather_targets，目标编号不代表岗位容量。"
-            "结合现有人手、待出生人数和可开设的岗位，决定是否继续训练。")
+    decision_focus = staffing_decision_text((allocation or {}).get("staffing", {}),
+                                            (allocation or {}).get("comparison", {}))
     if comparison := (allocation or {}).get("comparison"):
         decision_focus += ("\n分工前先把各资源库存和自己接下来的开销对照，再决定增派、改派或维持。"
                            "库存倍数只与这段时间已确认的支出相比。缺少确认支出时没有倍数，计划费用只计已明确的部分。"
@@ -357,7 +390,8 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
         dispatch_note = ""
         if "stocked_dispatches" in staffing_review:
             dispatch_note = (
-                "stocked_dispatches 是已受理的集中派工。请把派去的资源能覆盖的已知开销、其他资源的缺口"
+                "stocked_dispatches 合并近几轮已受理的派工，同一人按最近一次受理去向统计。"
+                "observed_at_destination 只列本轮确认仍在该岗位的人员。请把该资源能覆盖的已知开销、其他资源的缺口"
                 "和自己原来的安排放在一起看。可直接派工的岗位见 current_target_examples，"
                 "回查线索见 recheck_actions；造田选项仍需自行选址。"
                 "结合下方 food_plan 和未完成事项，决定继续、开放新岗位，或暂时改派并写明回查条件。")
@@ -391,6 +425,9 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
             + json.dumps(staffing_review, ensure_ascii=False))
     if pending_items:
         decision_focus += "\n你提出的未完成事项：" + json.dumps(pending_items, ensure_ascii=False)
+        if any(item.get("stage_review") for item in pending_items):
+            decision_focus += ("\nstage_review 标为 needs_update 表示这条待办所写的阶段已由游戏确认达成。"
+                               "请用同一 id 改写过时的目的和相关步骤，或自行结束；仍有用的经济工作可以继续。")
     if pending_feedback:
         decision_focus += "\n待办更新结果：" + json.dumps(pending_feedback, ensure_ascii=False)
     if site_review_updates:

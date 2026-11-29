@@ -1,12 +1,13 @@
 """Shared validation and site feedback for AoE2 map actions."""
 
+from collections import Counter
 from math import dist
 from statistics import median
 
 from ..trials.build_evidence import STOCKS, complete, deposit
 from .building_space import existing_delivery, farm_dropoff, finished_dropoffs, footprint_bounds, footprint_relation, site_space
 from .build_site import BASE_BUILDINGS, EXTRA_OCCUPANCY_BUILDINGS, area_anchor, base_layout, farm_view_error, footprint_clear
-from .build_site import resource_grounding
+from .build_site import camp_footprint_conflict, resource_grounding
 from .build_site import layout_for_point, occupied_tiles, overlaps_resource_tiles, recent_resource_obstacles
 from .action_feedback import ActionCheckError
 from ..bridge.xs_bridge import LABELS, RESOURCES, SCOUT_MOVE, available_worker
@@ -109,6 +110,8 @@ def map_command(decision, observed, current, size, *, samples=()):
     if building in EXTRA_OCCUPANCY_BUILDINGS:
         if (current.camera, current.zoom) != (observed.camera, observed.zoom):
             raise ActionCheckError("view_changed", "镜头已变化，请用新画面重新选营地落点。")
+        if conflict := camp_footprint_conflict(current, decision):
+            raise conflict
         if overlaps_resource_tiles(decision["point"], building, recent_resource_obstacles(current, samples)):
             raise ActionCheckError("recently_observed_resource_occupancy",
                                    "落点与最近看见的树木或矿物重叠，请另选空地或回查。")
@@ -286,6 +289,7 @@ def site_context(decision, snapshot, size=None, placements=(), *, previous_revie
                                             existing_dropoffs=references)
     group = context.get("site_resource")
     if group:
+        group["source_kinds"] = dict(Counter(snapshot.entities[ident]["kind"] for ident in group["source_ids"]))
         if anchor is not None and anchor["id"] in group["source_ids"]:
             context["resource_position"] = list(anchor["position"][:2])
             group["anchor_id"] = anchor["id"]
@@ -350,16 +354,23 @@ def refresh_dropoff_review(review, snapshot, size, samples):
 def resource_options(decision, report):
     group = decision.get("site_resource") or {}
     stock = group.get("stock") or STOCKS.get(decision.get("resource"))
-    compatible = {STOCKS[kind] for kind in RESOURCES.get(decision["building"], ())}
+    kinds = RESOURCES.get(decision["building"], ())
+    compatible = {STOCKS[kind] for kind in kinds}
+    selected_ids = set(group.get("source_ids", ())) | {decision.get("resource_id")}
+    selected = {f"{LABELS[kind]}{ident}" for kind in kinds for ident in selected_ids}
     anchor = group.get("region") or decision.get("resource_position") or decision["point"]
     options = []
     for kind, resource in report.items():
         if kind not in compatible or (stock is not None and kind != stock):
             continue
         for site in resource["sites"]:
-            if dist(site["tile"], anchor) <= WORK_AREA_TILES or site["state"] not in ("visible", "recheck", "unreviewed"):
+            candidate = site.get("build_anchor")
+            if site["state"] not in ("visible", "recheck", "unreviewed"):
                 continue
-            if not (site.get("build_anchor") or site.get("camera_action")):
+            if candidate:
+                if candidate in selected:
+                    continue
+            elif not site.get("camera_action") or dist(site["tile"], anchor) <= WORK_AREA_TILES:
                 continue
             options.append(dict(site, stock=kind))
     return options
