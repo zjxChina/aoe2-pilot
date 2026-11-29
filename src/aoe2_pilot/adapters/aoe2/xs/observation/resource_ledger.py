@@ -116,3 +116,41 @@ def food_budget(snapshot, ledger, reserve):
     return dict(window_game_s=ledger["window_game_s"], observed_income=row["observed_income"],
                 observed_spending=row["observed_spending"], net_change=row["net_change"],
                 shortfall=max(0, reserve - snapshot.food))
+
+
+def planned_building_budget(snapshot, plan):
+    buildings = (plan or {}).get("planned_buildings")
+    if not buildings:
+        return None
+    total = sum(snapshot.building_cost(kind) for kind in buildings)
+    return dict(wood_stock=snapshot.wood, total_wood=total, additional_wood=max(0, total - snapshot.wood))
+
+
+def resource_comparison(ledger, allocation, planned_costs):
+    """Put workforce and spending on the same scale without predicting future demand."""
+    rows = {}
+    for resource, balance in allocation["resources"].items():
+        observed = ledger["resources"][resource]
+        stock = balance["stock"]
+        spent = observed["observed_spending"]
+        work = dict(workers=balance["workers"], carried_unbanked=balance.get("carried_unbanked"),
+                    source_status={state: len(ids) for state, ids in balance.get("worker_source_status", {}).items()})
+        areas = allocation.get("work_areas", {}).get(resource, ())
+        delivery = max((area["last_confirmed_delivery"] for area in areas if area.get("last_confirmed_delivery")),
+                       key=lambda item: item["game_s"], default=None)
+        if delivery is not None:
+            work["last_confirmed_delivery"] = delivery
+        row = dict(stock=stock, existing_work=work,
+                   available_target_count=len(set(balance["current_targets"])
+                                              - set(balance.get("recently_rejected_targets", ()))),
+                   confirmed_income=observed["observed_income"], confirmed_spending=spent)
+        if stock is not None and spent > 0:
+            row["stock_as_multiple_of_confirmed_spending"] = round(stock / spent, 1)
+        if observed["orders_without_confirmed_cost"]:
+            row["orders_without_confirmed_cost"] = observed["orders_without_confirmed_cost"]
+        if resource in planned_costs:
+            row["known_plan_cost"] = planned_costs[resource]
+            if stock is not None:
+                row["known_plan_shortfall"] = max(0, planned_costs[resource] - stock)
+        rows[resource] = row
+    return dict(window_game_s=ledger["window_game_s"], resources=rows)

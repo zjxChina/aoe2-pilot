@@ -6,7 +6,7 @@ from math import dist, floor
 from ..actions.building_space import finished_dropoffs
 from ..bridge.xs_bridge import LABELS
 from .game_observation import RESOURCE_QUANTITY, map_point_visible
-from .work_area import CAMERA_REACH_TILES, MIN_FOREST_TREES, WORK_AREA_TILES
+from .work_area import CAMERA_REACH_TILES, MIN_FOREST_TREES, WORK_AREA_TILES, connected_trees
 
 
 def mining_survey_feedback(view, report, commands):
@@ -156,12 +156,12 @@ def resource_report(snapshot, samples, current_targets, descriptions, food, farm
                            last_seen_berry_sites=food["berry_sites"])}
     for kind, last_seen in known.items():
         report[kind] = dict(sites=observed_sites(snapshot, kind, last_seen, current_targets, camera_steps, full_views))
-        if kind in work_areas:
-            area = work_areas[kind]
-            report[kind]["current_work_area"] = dict(
-                site=area["site"], workers=len(area["worker_ids"]), visible_resources=len(area["current_resource_ids"]),
-                workers_on_site=len(area.get("on_site_worker_ids", area["worker_ids"])),
-                remaining=area["current_resource_remaining"].get(kind, 0), nearest_dropoff=area.get("nearest_dropoff"))
+    for kind, area in work_areas.items():
+        remaining = area["current_resource_remaining"]
+        report[kind]["current_work_area"] = dict(
+            site=area["site"], workers=len(area["worker_ids"]), visible_resources=area["observed_resource_count"],
+            workers_on_site=len(area.get("on_site_worker_ids", area["worker_ids"])),
+            remaining=sum(remaining.values()) if remaining else None, nearest_dropoff=area.get("nearest_dropoff"))
     return report
 
 
@@ -169,7 +169,8 @@ def observed_sites(snapshot, kind, last_seen, current_targets, camera_steps, ful
     """Use remembered objects to locate a site and fresh targets to make it actionable."""
     quantity = RESOURCE_QUANTITY[kind]
     objects = {ident: row for ident, (_, row) in last_seen.items() if row[quantity] > 0}
-    current = objects.keys() & current_targets
+    current = {ident for ident in objects.keys() & current_targets if ident in snapshot.entities
+               and snapshot.entities[ident][quantity] > 0}
     buckets = defaultdict(list)
     points = {ident: row["position"][:2] for ident, row in objects.items()}
     for ident, (x, y) in points.items():
@@ -189,13 +190,13 @@ def observed_sites(snapshot, kind, last_seen, current_targets, camera_steps, ful
         -len(groups[ident]), -len(groups[ident] & current), -last_seen[ident][0], ident))
     for anchor in candidates:
         group = groups[anchor]
-        if len(group) < minimum or len(sites) == 3:
+        if len(sites) == 3:
             break
-        if group & covered:
+        visible = group & current
+        if group & covered or (len(group) < minimum and not visible):
             continue
         covered.update(group)
         point = points[anchor]
-        visible = group & current
         tag = f"{prefix}-{anchor}"
         reachable = all(abs(a - b) <= CAMERA_REACH_TILES for a, b in zip(point, snapshot.camera))
         can_recheck = reachable or bool(camera_steps)
@@ -203,15 +204,27 @@ def observed_sites(snapshot, kind, last_seen, current_targets, camera_steps, ful
         times = [last_seen[ident][0] for ident in group]
         site = dict(site=tag, tile=list(point), camera_reachable=reachable, known_resources=len(group),
                     last_seen_remaining=sum(objects[ident][quantity] for ident in group),
-                    sighting_game_s=[min(times), max(times)], current_target_count=len(visible))
+                    sighting_game_s=[min(times), max(times)], current_target_count=len(visible),
+                    current_remaining=sum(snapshot.entities[ident][quantity] for ident in visible) if visible else None)
+        if kind in ("gold", "stone"):
+            site["historical_mine_ids"] = sorted(group)
         if nearest is not None:
             site["nearest_dropoff"] = dict(id=nearest["id"], kind=nearest["kind"],
                                             straight_tiles=round(dist(point, nearest["position"][:2]), 1))
         if not reachable and camera_steps:
             site["toward"] = min(camera_steps, key=lambda direction: dist(point, camera_steps[direction]))
-        if len(visible) >= minimum:
-            target = min(visible, key=lambda ident: (-len(groups[ident] & visible), dist(point, points[ident]), ident))
-            site.update(state="visible", build_anchor=f"{LABELS[kind]}{target}")
+        if visible:
+            ranked = sorted(visible, key=lambda ident: (-len(groups[ident] & visible), dist(point, points[ident]), ident))
+            anchor_id = ranked[0]
+            if kind == "wood":
+                trees = [snapshot.entities[ident] for ident in visible]
+                anchor_id = next((ident for ident in ranked
+                                  if len(connected_trees(trees, snapshot.entities[ident])) > 1), None)
+            site["state"] = "visible"
+            if anchor_id is not None:
+                site["build_anchor"] = f"{LABELS[kind]}{anchor_id}"
+            if len(visible) < len(group) and can_recheck and dist(point, snapshot.camera[:2]) > 4:
+                site["camera_action"] = dict(action="camera", site=tag)
         elif dist(point, snapshot.camera[:2]) <= 4:
             site["state"] = "centered_without_confirmed_site"
         else:

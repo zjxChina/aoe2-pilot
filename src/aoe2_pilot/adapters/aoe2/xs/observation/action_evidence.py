@@ -51,7 +51,7 @@ def recent_action_summary(commands, feedback, reasons=(), *, limit=6):
         if target is not None:
             row["target"] = target
         params = entry.get("applied_parameters") or entry.get("requested_parameters", {})
-        row.update({field: params[field] for field in ("actors", "resource", "resource_id", "building", "point", "site",
+        row.update({field: params[field] for field in ("actors", "actor", "resource", "resource_id", "building", "point", "site",
                                                         "direction") if field in params and params[field] not in (None, [])})
         if entry["receipt_status"] != "accepted":
             row.update(reason_code=entry["reason_code"], feedback=entry["message"])
@@ -61,7 +61,8 @@ def recent_action_summary(commands, feedback, reasons=(), *, limit=6):
         details = entry.get("details") or {}
         if recovery := details.get("camera_action"):
             row["camera_action"] = recovery
-        for key in ("farm_options", "castle_buildings"):
+        for key in ("farm_options", "castle_buildings", "farm", "worker", "conflicting_build",
+                    "existing_markets", "market_trade_supported", "passage_gaps"):
             if key in details:
                 row[key] = details[key]
         if entry.get("dispatch", {}).get("remaining_actors"):

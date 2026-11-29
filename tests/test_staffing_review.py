@@ -2,14 +2,22 @@ import json
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import time
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 from PIL import Image
 
+from aoe2_pilot.adapters.aoe2.xs.observation.pending_item import pending_item_view, update_pending_items
 from aoe2_pilot.adapters.aoe2.xs.observation.staffing_review import StaffingReview
 from aoe2_pilot.adapters.aoe2.xs.observation.turn_observation import (
     describe_feudal_turn, observe_turn, prepare_feudal_prompt,
 )
+from aoe2_pilot.adapters.aoe2.xs.runtime.runner import play
+from aoe2_pilot.adapters.aoe2.xs.trials.feudal_goal import feudal_prompt, upcoming_research_costs
+from aoe2_pilot.adapters.aoe2.xs.trials.records import staffing_review_history
+from aoe2_pilot.core.model import ModelError
 from xs_fixtures import entity, sample
 
 
@@ -24,6 +32,178 @@ def allocation(*, food_workers=(), targets=(), idle=(), pending=0):
 
 
 class StaffingReviewTests(unittest.TestCase):
+    def test_stocked_dispatch_compares_costs_and_shortages_for_each_resource(self):
+        current = sample(10, entity(11), entity(12))
+        stocks = ("food", "wood", "gold", "stone")
+        for index, stock in enumerate(stocks):
+            gap = stocks[index - 1]
+            with self.subTest(covered=stock, shortage=gap):
+                state = allocation()
+                state["resources"][stock] = dict(worker_ids=[], workers=0, current_targets=[])
+                state["resources"][gap] = dict(worker_ids=[], workers=0, current_targets=["fresh"])
+                state["resource_report"][gap] = {"sites": [{"camera_action": {"action": "camera", "site": f"{gap}-1"}}]}
+                state["comparison"] = dict(window_game_s=180, resources={
+                    stock: dict(stock=250, confirmed_spending=100),
+                    gap: dict(stock=20, known_plan_cost=100, known_plan_shortfall=80),
+                })
+                tracker = StaffingReview()
+                tracker.observe(current, state, {}, (), turn=1)
+                action = dict(turn=1, action="gather", receipt_status="accepted", resource=stock, actors=[11, 12])
+                result = tracker.observe(replace(current, game_s=20), state, {}, [action], turn=2)
+                reminder, = result["stocked_dispatches"]
+                self.assertEqual((reminder["resource"], reminder["actors"]), (stock, [11, 12]))
+                self.assertEqual(reminder["coverage"], {"stock": 250, "confirmed_spending": 100})
+                shortage, = reminder["shortages"]
+                self.assertEqual((shortage["resource"], shortage["shortfall"]), (gap, 80))
+                self.assertEqual(shortage["current_target_examples"], ["fresh"])
+                self.assertEqual(shortage["recheck_actions"], [{"action": "camera", "site": f"{gap}-1"}])
+
+    def test_group_review_counts_accepted_workers_and_deduplicates_a_delivered_cohort(self):
+        tracker = StaffingReview()
+        current = sample(10, entity(11), entity(12), entity(13), entity(99, "town_center"))
+        current = replace(current, farm_available=True)
+        state = allocation()
+        state["resources"]["wood"] = dict(worker_ids=[], workers=0, current_targets=["W21"])
+        state["comparison"] = dict(window_game_s=180, resources={
+            "wood": dict(stock=150, known_plan_cost=80, confirmed_spending=100),
+            "food": dict(stock=50, known_plan_cost=500, known_plan_shortfall=450),
+        })
+        tracker.observe(current, state, {}, (), turn=1)
+        action = dict(turn=1, action="gather", receipt_status="accepted", resource="wood", actors=[11])
+        rejected = dict(action, receipt_status="rejected", actors=[12])
+        self.assertFalse(tracker.observe(replace(current, game_s=20), state, {}, [action, rejected], turn=2))
+        group = [dict(action, turn=2, actors=[actor]) for actor in (11, 12)]
+        review = tracker.observe(replace(current, game_s=30), state, {}, group, turn=3)["stocked_dispatches"][0]
+        self.assertEqual(review["actors"], [11, 12])
+        self.assertEqual(review["shortages"][0]["farm_construction_option"], {"wood_cost": 60, "dropoffs": ["T99"]})
+        tracker = StaffingReview(json.loads(json.dumps(tracker.state())))
+        retry = tracker.observe(replace(current, game_s=40), state, {}, (), turn=4)["stocked_dispatches"][0]
+        self.assertEqual(retry["notice_ids"], review["notice_ids"])
+        tracker.acknowledge()
+        self.assertFalse(tracker.observe(replace(current, game_s=50), state, {},
+                                         [dict(action, turn=4, actors=[12, 11])], turn=5))
+        new_group = dict(action, turn=5, actors=[11, 12, 13])
+        self.assertEqual(tracker.observe(replace(current, game_s=60), state, {}, [new_group],
+                                         turn=6)["stocked_dispatches"][0]["actors"], [11, 12, 13])
+        state["comparison"]["resources"]["food"]["known_plan_shortfall"] = 0
+        self.assertFalse(tracker.observe(replace(current, game_s=70), state, {}, (), turn=7))
+
+    def test_missing_or_uncovered_spending_evidence_does_not_trigger_group_review(self):
+        current = sample(10, entity(11), entity(12))
+        for wood in (dict(stock=150, confirmed_spending=0), dict(stock=None, confirmed_spending=50),
+                     dict(stock=150, known_plan_cost=200, confirmed_spending=50)):
+            with self.subTest(wood=wood):
+                state = allocation()
+                state["comparison"] = dict(window_game_s=180, resources={
+                    "wood": wood, "food": dict(stock=50, known_plan_cost=500, known_plan_shortfall=450),
+                })
+                tracker = StaffingReview()
+                tracker.observe(current, state, {}, (), turn=1)
+                action = dict(turn=1, action="gather", receipt_status="accepted", resource="wood", actors=[11, 12])
+                self.assertFalse(tracker.observe(replace(current, game_s=20), state, {}, [action], turn=2))
+
+    def test_only_unpaid_research_costs_contribute_to_current_shortages(self):
+        observed = replace(sample(10), age=0, feudal_state=1, feudal_food_cost=460,
+                           castle_food_cost=780, castle_gold_cost=180)
+        self.assertEqual(upcoming_research_costs(observed, castle_trial=True, post_feudal=False), {"food": 460})
+        castle = replace(observed, age=1, castle_state=1)
+        self.assertEqual(upcoming_research_costs(castle, castle_trial=True, post_feudal=False),
+                         {"food": 780, "gold": 180})
+        for phase in (replace(castle, castle_state=4), replace(castle, castle_state=2)):
+            self.assertEqual(upcoming_research_costs(phase, castle_trial=True, post_feudal=False), {})
+        self.assertEqual(upcoming_research_costs(castle, castle_trial=False, post_feudal=True), {})
+
+    def test_food_recovery_tracks_only_affected_workers_and_rechecks_visible_food_once(self):
+        tracker = StaffingReview()
+        center = entity(99, "town_center")
+        berry = entity(21, "berries", food=20)
+        first = entity(11, action=609, target=21)
+        second = dict(first, id=12)
+        lumberjack = entity(13, action=609, target=31)
+        active = sample(10, center, berry, first, second, lumberjack)
+        tracker.observe(active, allocation(food_workers=[11, 12], targets=["B21"]), {}, (), turn=1)
+        stopped = sample(11, center, dict(first, target=-1), dict(second, target=-1), lumberjack)
+        lost = replace(stopped, game_s=15, farm_available=True)
+        shortage = allocation()
+        initial = tracker.observe(lost, shortage, {}, (), turn=2, samples=[stopped, lost])["food_recovery"]
+        self.assertEqual(initial["former_food_workers"], [11, 12])
+        self.assertEqual(initial["farm_construction"], dict(
+            unlocked=True, wood=150, wood_cost=60, dropoffs=["T99"], can_attempt=True))
+        tracker.acknowledge()
+        sent = dict(turn=2, action="gather", receipt_status="accepted", resource="wood", actors=[11, 13])
+        rejected = dict(sent, actors=[12], receipt_status="rejected")
+        shortly_after = replace(lost, game_s=17)
+        shortage["resources"]["wood"] = dict(worker_ids=[11, 13], workers=2, current_targets=[])
+        dispatch = tracker.observe(shortly_after, shortage, {}, [sent, rejected], turn=3)["food_recovery"]
+        self.assertEqual(dispatch["redirected_workers"], [
+            dict(actor=11, resource="wood", turn=2, current_resource="wood")])
+        tracker = StaffingReview(json.loads(json.dumps(tracker.state())))
+        tracker.acknowledge(dispatch["notice_ids"])
+        no_change = tracker.observe(replace(lost, game_s=19), shortage, {}, [dict(sent, turn=3)], turn=4)
+        self.assertNotIn("food_recovery", no_change)
+        offered = allocation(targets=["B22"])
+        offered["resources"]["wood"] = shortage["resources"]["wood"]
+        offered["resource_report"]["wood"] = {"sites": []}
+        offered["resources"]["food"]["recently_rejected_targets"] = ["B22"]
+        rejected_site = tracker.observe(replace(lost, game_s=21), offered, {}, (), turn=5)
+        self.assertNotIn("food_recovery", rejected_site)
+        offered["resources"]["food"]["current_targets"].append("B23")
+        recheck = tracker.observe(replace(lost, game_s=23), offered, {}, (), turn=6)["food_recovery"]
+        self.assertEqual(recheck["phase"], "recheck")
+        self.assertEqual(recheck["current_target_examples"], ["B23"])
+        self.assertEqual(recheck["redirected_workers"][0]["actor"], 11)
+        self.assertEqual(recheck["redirected_workers"][0]["current_resource"], "wood")
+        tracker.acknowledge()
+        repeated = tracker.observe(replace(lost, game_s=25), offered, {}, (), turn=7)
+        self.assertNotIn("food_recovery", repeated)
+
+    def test_partial_food_recovery_preserves_the_redirected_cohort_until_an_open_job(self):
+        tracker = StaffingReview()
+        berries = entity(21, "berries", food=20)
+        worker = entity(11, action=609, target=21)
+        continuing = dict(worker, id=12)
+        other = entity(13)
+        active = sample(10, berries, worker, continuing, other)
+        tracker.observe(active, allocation(food_workers=[11, 12], targets=["B21"]), {}, (), turn=1)
+        shortage = allocation(food_workers=[12])
+        stopped = sample(11, berries, dict(worker, target=-1), continuing, other)
+        lost = replace(stopped, game_s=15)
+        first = tracker.observe(lost, shortage, {}, (), turn=2, samples=[stopped, lost])["food_recovery"]
+        self.assertTrue(first["partial"])
+        self.assertEqual(first["former_food_workers"], [11])
+        self.assertEqual(first["workers_now"], 1)
+        tracker.acknowledge()
+
+        sent = dict(turn=2, action="gather", receipt_status="accepted", resource="wood", actors=[11, 13])
+        shortage["resources"]["wood"] = dict(worker_ids=[11, 13], workers=2, current_targets=[])
+        shortage["resource_report"]["wood"] = {"sites": []}
+        dispatched = tracker.observe(replace(lost, game_s=17), shortage, {}, [sent], turn=3)["food_recovery"]
+        self.assertEqual(dispatched["redirected_workers"],
+                         [dict(actor=11, resource="wood", turn=2, current_resource="wood")])
+        tracker = StaffingReview(json.loads(json.dumps(tracker.state())))
+        tracker.acknowledge(dispatched["notice_ids"])
+
+        farm = dict(entity(50, "farm"), build_points=15, required_points=15, hit_points=480, max_hit_points=480)
+        finished = replace(lost, game_s=19, entities={**lost.entities, 50: farm})
+        self.assertNotIn("food_recovery", tracker.observe(finished, shortage, {}, (), turn=4))
+        shortage["staffing"]["open_farm_ids"] = ["P50"]
+        opened = tracker.observe(replace(finished, game_s=20), shortage, {}, (), turn=5)["food_recovery"]
+        self.assertEqual((opened["phase"], opened["open_farm_ids"]), ("recheck", ["P50"]))
+        self.assertEqual(opened["redirected_workers"], dispatched["redirected_workers"])
+        tracker.acknowledge()
+        self.assertNotIn("food_recovery", tracker.observe(replace(finished, game_s=21), shortage, {}, (), turn=6))
+
+    def test_training_context_pairs_current_job_openings_with_pending_births(self):
+        state = allocation(pending=3)
+        state["staffing"].update(waiting_for_work=1, open_farm_ids=["P50"],
+                                 current_gather_targets={"food": ["B21"]},
+                                 centers_with_unknown_pending_births=[99])
+        prompt = feudal_prompt(sample(20), [], {}, [], None, allocation=state, include_instructions=False)
+        line = next(text for text in prompt.splitlines() if text.startswith("出村前核对岗位。"))
+        self.assertIn("至少 3 名村民待出生，另有城镇中心的待出生人数未确认", line)
+        self.assertIn("当前待分工 1 人。可接手空田 P50", line)
+        self.assertIn("其他当前可派工食物目标示例 B21", line)
+
     def test_lost_source_enters_same_prompt_and_journal_once(self):
         center = entity(99, "town_center")
         berries = entity(21, "berries", food=20)
@@ -50,7 +230,8 @@ class StaffingReviewTests(unittest.TestCase):
             self.assertEqual(review_prompt.count("本轮分工复核"), 1)
             self.assertIn('"previous_source": 21', review_prompt)
             self.assertIn('"observed_source_remaining": null', review_prompt)
-            self.assertNotIn("本轮分工复核", prompt(replace(lost, game_s=24), 3, [lost]))
+            self.assertTrue(tracker.acknowledge())
+            self.assertNotIn("本轮分工复核", prompt(replace(lost, game_s=22), 3, [lost]))
             events = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(events[1]["staffing_review"]["lost_jobs"][0]["actors"], [11])
         self.assertNotIn("staffing_review", events[2])
@@ -82,11 +263,13 @@ class StaffingReviewTests(unittest.TestCase):
                        reason_code="farm_worker_count", feedback="一块田一次只接一人")
         output = tracker.observe(replace(current, game_s=12), allocation(), {}, [failure], turn=102)
         self.assertEqual(output["blocked_staffing"][0]["actors"], [11, 12])
+        tracker.acknowledge()
         same_failure = dict(failure, turn=102, actors=[11])
         self.assertFalse(tracker.observe(replace(current, game_s=14), allocation(), {}, [same_failure], turn=103))
         new_failure = dict(same_failure, turn=103, reason_code="farm_occupied", feedback="这块田已有人")
         output = tracker.observe(replace(current, game_s=16), allocation(), {}, [new_failure], turn=104)
         self.assertEqual(output["blocked_staffing"][0]["feedback"], "这块田已有人")
+        tracker.acknowledge()
         self.assertFalse(tracker.observe(replace(current, game_s=18), allocation(), {}, [new_failure], turn=105))
 
     def test_training_review_requires_an_observed_birth_and_still_unfilled_job(self):
@@ -102,7 +285,199 @@ class StaffingReviewTests(unittest.TestCase):
         self.assertEqual(review["training_wait"]["waiting_newcomers"], [12])
         self.assertEqual(review["training_wait"]["pending_births_at_least"], 3)
         self.assertEqual(review["training_wait"]["recent_training_reason"]["reason"], "补采食人手")
+        tracker.acknowledge()
         self.assertFalse(tracker.observe(replace(after, game_s=40), allocation(idle=[12], pending=4),
                                          production, (), turn=5))
         self.assertFalse(tracker.observe(replace(after, game_s=50), allocation(food_workers=[12], pending=4),
                                          production, (), turn=6))
+
+    def test_runner_reoffers_notice_after_timeout_and_invalid_final_decisions(self):
+        center = entity(99, "town_center")
+        berry = entity(21, "berries", food=20)
+        worker = entity(11, action=609, target=21)
+        stopped = dict(worker, target=-1)
+
+        def dark_age(tick, *rows):
+            return replace(sample(tick, center, *rows), age=0, feudal_state=0)
+
+        start = dark_age(10, worker, berry)
+        history = [start]
+        views = iter([start, *[dark_age(tick, stopped) for tick in (17, 21, 25, 29, 33)]])
+        collector = Mock()
+
+        def capture_view(**kwargs):
+            snapshot = next(views)
+            if snapshot.game_s == 17:
+                history.extend(dark_age(tick, stopped) for tick in (12, 13, 15))
+            history.append(snapshot)
+            return snapshot
+
+        collector.request_view.side_effect = capture_view
+        collector.samples.side_effect = lambda: list(history)
+        model = Mock()
+        model.ask.side_effect = [
+            {"action": "observe"},
+            ModelError("model_timeout", "test timeout"),
+            {"action": "invalid_action"},
+            {"action": "train"},
+            {"action": "observe"},
+            {"action": "observe"},
+        ]
+        window = SimpleNamespace(handle=1, process_id=2, process="aoe2", title="fixture",
+                                 client_origin=(0, 0), client_size=(800, 600), foreground=True)
+
+        def screenshot(*args, **kwargs):
+            return (SimpleNamespace(frame_id="fixture"), Image.new("RGB", (800, 600)),
+                    None, None, None, SimpleNamespace(window=window))
+
+        with (TemporaryDirectory() as tmp,
+              patch("aoe2_pilot.adapters.aoe2.live_capture.capture_window", side_effect=screenshot),
+              patch("aoe2_pilot.adapters.aoe2.xs.runtime.runner.time.sleep")):
+            output = Path(tmp)
+            args = SimpleNamespace(build_dropoffs=False, castle=False, feudal=True, output=output,
+                                   turns=6, model_seconds=4, map="arena")
+            result = play(args, collector, model, start, time.monotonic() + 30, initial={11})
+            events = [json.loads(line) for line in (output / "actions.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(result["status"], "turn_budget")
+        self.assertEqual([call.kwargs["prompt"].count("本轮分工复核") for call in model.ask.call_args_list],
+                         [0, 1, 1, 1, 1, 0])
+        self.assertEqual([row["turn"] for row in events if row.get("event") == "staffing_review_delivered"], [5])
+
+    def test_resume_keeps_pending_deliveries_and_restores_acknowledgment(self):
+        tracker = StaffingReview()
+        before = sample(10, entity(11, target=21, action=609), entity(21, "berries", food=20))
+        tracker.observe(before, allocation(food_workers=[11]), {}, (), turn=1)
+        stopped = sample(13, entity(11, action=609))
+        tracker.observe(stopped, allocation(), {}, (), turn=2)
+        state = json.loads(json.dumps(tracker.state()))
+        resumed = StaffingReview(state)
+        lost = replace(stopped, game_s=17)
+        notice = resumed.observe(lost, allocation(), {}, (), turn=3)
+        notice_ids = notice["lost_jobs"][0]["notice_ids"]
+        recovery_ids = notice["food_recovery"]["notice_ids"]
+        events = [dict(event="food_observation", staffing_review_state=resumed.state())]
+        events = json.loads(json.dumps(events))
+
+        state, delivered = staffing_review_history(events)
+        unconfirmed = StaffingReview(state)
+        unconfirmed.acknowledge(delivered)
+        message = unconfirmed.observe(replace(lost, game_s=21), allocation(), {}, (), turn=4)
+        self.assertEqual(message["lost_jobs"][0]["notice_ids"], notice_ids)
+        self.assertEqual(message["food_recovery"]["notice_ids"], recovery_ids)
+        recovered = replace(before, game_s=21)
+        self.assertFalse(StaffingReview(state).observe(recovered, allocation(food_workers=[11]), {}, (), turn=4))
+
+        events.append(dict(event="staffing_review_delivered", notice_ids=notice_ids + recovery_ids))
+        state, delivered = staffing_review_history(events)
+        confirmed = StaffingReview(state)
+        confirmed.acknowledge(delivered)
+        self.assertFalse(confirmed.observe(replace(lost, game_s=21), allocation(), {}, (), turn=4))
+
+    def test_same_blocker_reports_new_workers_and_merges_same_turn_attempts(self):
+        tracker = StaffingReview()
+        current = sample(10, entity(11), entity(12), entity(13))
+        tracker.observe(current, allocation(), {}, (), turn=1)
+        blocked = dict(turn=1, action="assign_farm", actor=11, receipt_status="not_applicable",
+                       reason_code="farm_occupied", feedback="田已占用")
+        review = tracker.observe(replace(current, game_s=13), allocation(), {}, [blocked], turn=2)
+        self.assertEqual(review["blocked_staffing"][0]["actors"], [11])
+        tracker.acknowledge()
+        batch = [dict(blocked, turn=2, actor=ident) for ident in (11, 12, 13)]
+        review = tracker.observe(replace(current, game_s=17), allocation(), {}, batch, turn=3)
+        self.assertEqual(review["blocked_staffing"][0]["actors"], [12, 13])
+        tracker.acknowledge()
+        self.assertFalse(tracker.observe(replace(current, game_s=21), allocation(), {},
+                                         [dict(blocked, turn=3, actor=13)], turn=4))
+
+    def test_a_later_newcomer_prompts_even_when_training_queue_remains(self):
+        tracker = StaffingReview()
+        workers = [entity(11)]
+        before = replace(sample(10, *workers), created=1)
+        production = {"recent_training_intents": [dict(game_s=8, reason="补采食人手",
+                                                     player_births_since_receipt=0)]}
+        tracker.observe(before, allocation(pending=2), production, (), turn=1)
+        workers.append(entity(12))
+        first = replace(sample(20, *workers), created=2)
+        tracker.observe(first, allocation(idle=[12], pending=2), production, (), turn=2)
+        self.assertEqual(tracker.observe(replace(first, game_s=30), allocation(idle=[12], pending=2),
+                                         production, (), turn=3)["training_wait"]["waiting_newcomers"], [12])
+        tracker.acknowledge()
+        second = replace(sample(40, workers[0], dict(workers[1], target=21, action=609), entity(13)), created=3)
+        tracker.observe(second, allocation(food_workers=[12], idle=[13], pending=2), production, (), turn=4)
+        self.assertEqual(tracker.observe(replace(second, game_s=50), allocation(food_workers=[12], idle=[13], pending=2),
+                                         production, (), turn=5)["training_wait"]["waiting_newcomers"], [13])
+
+    def test_intermediate_recovery_and_missing_samples_restart_confirmation(self):
+        active = entity(11, target=21, action=609)
+        before = sample(10, active, entity(21, "berries", food=20))
+        waiting = dict(active, target=-1)
+        tracker = StaffingReview()
+        tracker.observe(before, allocation(food_workers=[11]), {}, (), turn=1)
+        first_gap = sample(14, waiting)
+        self.assertFalse(tracker.observe(first_gap, allocation(), {}, (), turn=2))
+        recovered = sample(16, active)
+        second_gap = sample(20, waiting)
+        self.assertFalse(tracker.observe(second_gap, allocation(), {}, (), turn=3, samples=[first_gap, recovered]))
+        self.assertFalse(tracker.observe(sample(29, waiting), allocation(), {}, (), turn=4))
+        report = tracker.observe(sample(33, waiting), allocation(), {}, (), turn=5)
+        self.assertEqual(report["lost_jobs"][0]["waiting_for_assignment"], [11])
+
+    def test_dropoff_and_out_of_view_workers_keep_the_previous_role(self):
+        berry = entity(21, "berries", food=20)
+        center = entity(99, "town_center")
+        active = entity(11, target=21, action=609)
+        delivering = dict(active, target=99, secondary_target=21, food=5)
+        for old_rows, earlier, source in (([active], [sample(8, berry)], 21),
+                                          ([delivering, center], [sample(8, berry)], 21),
+                                          ([delivering, center], [], None)):
+            with self.subTest(old_rows=old_rows, expected_source=source):
+                tracker = StaffingReview()
+                tracker.observe(sample(10, *old_rows), allocation(food_workers=[11]), {}, (), turn=1,
+                                samples=earlier)
+                stopped = sample(13, dict(active, target=-1))
+                report = tracker.observe(replace(stopped, game_s=17), allocation(), {}, (), turn=2, samples=[stopped])
+                self.assertEqual(report["lost_jobs"][0]["resource"], "food")
+                self.assertEqual(report["lost_jobs"][0]["previous_source"], source)
+
+    def test_pending_staffing_intent_requires_model_chosen_actors_and_keeps_temporary_work(self):
+        worker = entity(30058, action=613, target=21)
+        snapshot = sample(20, worker, entity(21, "wood", wood=100))
+        work = allocation()
+        work["resources"]["wood"] = dict(worker_ids=[30058], worker_source_status={
+            "resource_target_confirmed": [30058]})
+        proposal = dict(status="active", purpose="补采食人手", next_step="找空田",
+                        staffing_intent=dict(expected_resource="food", actors=[]))
+
+        def update(items, changes, turn):
+            return update_pending_items({"pending_items": [changes]}, items, (), turn,
+                                        worker_ids=snapshot.records("worker"))
+
+        def review(items):
+            return pending_item_view(items["todo-1-1"], (), snapshot=snapshot,
+                                     allocation=work)["staffing_intent_review"]
+
+        items, _ = update({}, proposal, 1)
+        self.assertEqual(review(items)["state"], "awaiting_actor_choice")
+        base = dict(id="todo-1-1", status="active")
+        invalid = dict(base, reason="指派", staffing_intent=dict(expected_resource="food", actors=[999]))
+        self.assertEqual(update(items, invalid, 2)[1][0]["status"], "invalid")
+        bound = dict(base, reason="选择这名村民", staffing_intent=dict(expected_resource="food", actors=[30058]))
+        items, _ = update(items, bound, 3)
+        self.assertEqual(review(items)["current_jobs"][0]["state"], "different_resource")
+        self.assertEqual(items["todo-1-1"]["status"], "active")
+
+        temporary = dict(base, reason="田建好后再转岗", temporary_work=dict(
+            actors=[30058], resource="wood", review_resource="food"))
+        items, _ = update(items, temporary, 4)
+        self.assertEqual(review(items)["current_jobs"][0]["state"], "temporary_assignment_observed")
+        self.assertEqual(review(items)["expected_resource"], "food")
+        revised = dict(base, reason="决定继续伐木", staffing_intent=dict(expected_resource="wood", actors=[30058]),
+                       temporary_work=None)
+        items, _ = update(items, revised, 5)
+        self.assertEqual(review(items)["current_jobs"][0]["state"], "expected_job_observed")
+        self.assertEqual(items["todo-1-1"]["status"], "active")
+        partial = pending_item_view(items["todo-1-1"], (), snapshot=sample(21), allocation=work)
+        self.assertEqual(partial["staffing_intent_review"]["current_jobs"][0]["state"], "job_unconfirmed")
+
+        items, _ = update(items, dict(base, reason="取消岗位核对", staffing_intent=None), 6)
+        self.assertNotIn("staffing_intent", items["todo-1-1"])

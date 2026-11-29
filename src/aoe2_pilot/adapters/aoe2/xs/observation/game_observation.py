@@ -31,6 +31,25 @@ def encoded_image(image, format):
     return buffer.getvalue()
 
 
+def owned_building_status(snapshot):
+    """Summarize current player-owned structures, including those outside the camera."""
+    completed, under_construction, sites = {}, {}, {}
+    for kind in FEUDAL_BUILDINGS:
+        finished = 0
+        rows = snapshot.records(kind)
+        for ident, row in sorted(rows.items()):
+            done = complete(row)
+            finished += done
+            if kind not in ("house", "farm"):
+                sites.setdefault(kind, []).append(dict(
+                    tag=f"{LABELS[kind]}{ident}", tile=list(row["position"][:2]),
+                    state="completed" if done else "under_construction"))
+        completed[kind] = finished
+        if len(rows) > finished:
+            under_construction[kind] = len(rows) - finished
+    return dict(completed=completed, under_construction=under_construction, sites=sites)
+
+
 def view_point(position, camera, zoom, size):
     x, y = (value - center for value, center in zip(position[:2], camera[:2]))
     elevation = position[2] - max(0, camera[2])
@@ -200,15 +219,19 @@ def _on_playfield(x, y, size):
             or width * 0.47 < x < width * 0.79 and height * 0.82 <= y < height * 0.96)
 
 
+def entity_in_playfield(entity, snapshot, size):
+    return _on_playfield(*view_point(entity["position"], snapshot.camera, snapshot.zoom, size), size)
+
+
 def visible_resource_stats(snapshot, size):
-    stats = {kind: dict(count=0, remaining=0) for kind in RESOURCE_QUANTITY}
+    stats = {kind: dict(count=0, remaining=None) for kind in RESOURCE_QUANTITY}
     for row in snapshot.entities.values():
         kind = row["kind"]
         quantity = RESOURCE_QUANTITY.get(kind)
-        if (quantity is not None and row[quantity] > 0
-                and _on_playfield(*view_point(row["position"], snapshot.camera, snapshot.zoom, size), size)):
-            stats[kind]["count"] += 1
-            stats[kind]["remaining"] += row[quantity]
+        if quantity is not None and row[quantity] >= 0 and entity_in_playfield(row, snapshot, size):
+            if row[quantity] > 0:
+                stats[kind]["count"] += 1
+            stats[kind]["remaining"] = (stats[kind]["remaining"] or 0) + row[quantity]
     return stats
 
 

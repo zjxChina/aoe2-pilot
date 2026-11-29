@@ -7,7 +7,9 @@ from .action_feedback import ActionCheckError
 from .build_site import EXTRA_OCCUPANCY_BUILDINGS
 from .building_space import footprint_bounds
 from .command_dispatch import command_from, resource_to_recheck
-from .map_action_checks import map_command
+from .map_action_checks import map_command, recheck_build_binding
+from ..bridge.xs_bridge import VIEW_RESPONSE_TIMEOUT
+from ..observation.game_observation import owned_building_status
 
 
 def check_batch_conflicts(decision, sent):
@@ -28,7 +30,10 @@ def check_batch_conflicts(decision, sent):
             left, top, right, bottom = footprint_bounds(decision["point"], decision["building"])
             x1, y1, x2, y2 = footprint_bounds(prior["point"], prior["building"])
             if max(left, x1) < min(right, x2) and max(top, y1) < min(bottom, y2):
-                raise ActionCheckError("batch_footprint_conflict", "拟建占地与本批已接受的建造命令重叠。")
+                raise ActionCheckError("batch_footprint_conflict",
+                                       f"拟建坐标 {decision['point']} 与本批已接受的建筑坐标 {prior['point']} 占地重叠。",
+                                       details={"conflicting_build": {"building": prior["building"],
+                                                                      "point": prior["point"]}})
 
 
 def require_current_view(observed, current):
@@ -36,12 +41,29 @@ def require_current_view(observed, current):
         raise ActionCheckError("view_changed", "镜头已变化，请根据新画面重新决定。")
 
 
-def validate_action(decision, view, collector, deadline):
+def require_market_review(decision, snapshot, placements):
+    if decision.get("building") != "market" or decision.get("additional_market_purpose"):
+        return
+    markets = list(owned_building_status(snapshot)["sites"].get("market", ()))
+    tiles = {tuple(row["tile"]) for row in markets}
+    pending = {tuple(site["point"]) for site in placements
+               if site["building"] == "market" and site["state"] == "sent_pending"} - tiles
+    markets.extend(dict(tile=list(point), state="sent_pending") for point in sorted(pending))
+    if markets:
+        raise ActionCheckError("market_already_planned",
+                               "已有完工、在建或等待确认的市场，额外建造未发送。"
+                               "当前 XS 没有资源交易动作，新增市场也不能换金。"
+                               "如确实需要额外市场，请根据现有建筑重新决策，并用 additional_market_purpose 说明用途。",
+                               stage="review", details=dict(existing_markets=markets, market_trade_supported=False))
+
+
+def validate_action(decision, view, collector, deadline, *, placements=()):
     observed = view.snapshot
     current = collector.samples()[-1]
     require_current_view(observed, current)
     resource = resource_to_recheck(decision, observed)
-    full = decision["action"] == "build" and decision["building"] in EXTRA_OCCUPANCY_BUILDINGS
+    bound = decision["action"] == "build" and "source_ids" in decision.get("site_grounding", {})
+    full = decision["action"] == "build" and (bound or decision["building"] in EXTRA_OCCUPANCY_BUILDINGS)
     needs_view = resource is not None or full
     if not needs_view and current.game_s <= observed.game_s:
         remaining = deadline - time.monotonic()
@@ -56,17 +78,21 @@ def validate_action(decision, view, collector, deadline):
         if remaining <= 0:
             raise ActionCheckError("time_budget", "本局执行预算已用完。")
         try:
-            current = collector.request_view(timeout=min(3, remaining), target=None if full else resource)
+            current = collector.request_view(timeout=min(VIEW_RESPONSE_TIMEOUT, remaining),
+                                             target=None if full else resource)
         except TimeoutError as exc:
             raise ActionCheckError("action_view_timeout", "未取得该动作需要的 XS 观察。") from exc
         if current.game_s <= observed.game_s:
             raise ActionCheckError("game_clock_stalled", "游戏时钟未推进，请求未发送。")
     require_current_view(observed, current)
+    require_market_review(decision, current, placements)
     if decision["action"] in ("build", "camera", "scout"):
         validate = partial(map_command, decision, observed, size=view.capture_size, samples=collector.samples())
     else:
         validate = partial(command_from, decision, observed)
     try:
+        if bound:
+            recheck_build_binding(decision, current, view.capture_size)
         return validate(current), current
     except ActionCheckError as exc:
         exc.snapshot = current

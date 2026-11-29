@@ -22,6 +22,31 @@ from aoe2_pilot.adapters.aoe2.xs.actions.auto_scout import enable_auto_scout
 
 
 class ScoutTests(unittest.TestCase):
+    def test_historical_mine_id_is_only_resolved_as_unambiguous_camera_reference(self):
+        site = dict(site="gold-77", tile=[60.5, 52.5], historical_mine_ids=[77, 78],
+                    camera_reachable=True, camera_action=dict(action="camera", site="gold-77"))
+        for reference in (77, "77", "G78"):
+            decision = parse_decision(dict(action="camera", target=reference), {},
+                                      map_actions=True, feudal=True, survey_sites=[site])
+            self.assertEqual((decision["site"], decision["target"], decision["point"]),
+                             ("gold-77", -1, [60.5, 52.5]))
+        far = dict(site, camera_reachable=False, toward="right")
+        decision = parse_decision(dict(action="camera", target=78), {}, map_actions=True, feudal=True,
+                                  survey_sites=[far], camera_steps={"right": [54, 46]})
+        self.assertEqual(decision["point"], [54, 46])
+        self.assertEqual(decision["site_destination"]["site"], "gold-77")
+        stale = dict(site, camera_action=None)
+        other = dict(site, site="gold-79", historical_mine_ids=[78])
+        for sites, reference in (([stale], 77), ([site, other], 78), ([site], True), ([site], "S78")):
+            with self.assertRaises(ActionCheckError) as rejected:
+                parse_decision(dict(action="camera", target=reference), {}, map_actions=True,
+                               feudal=True, survey_sites=sites)
+            self.assertEqual(rejected.exception.reason_code, "invalid_target")
+        with self.assertRaises(ActionCheckError) as blocked:
+            parse_decision(dict(action="gather", target="G78", actors=[5], resource="gold"),
+                           {}, map_actions=True, feudal=True, survey_sites=[site])
+        self.assertEqual(blocked.exception.details["camera_action"], site["camera_action"])
+
     def test_empty_mine_recheck_provides_a_valid_optional_scout_move(self):
         scout = entity(51, "scout", position=(97, 52, 0))
         snapshot = replace(sample(41, scout), camera=(60, 52, 0), view_scope="full")

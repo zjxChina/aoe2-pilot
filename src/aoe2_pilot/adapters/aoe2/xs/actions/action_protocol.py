@@ -36,6 +36,55 @@ def require_decision_action(answer):
     return action
 
 
+def remembered_mine(reference, survey_sites, kind=None):
+    """Resolve only an actionable and unambiguous historical mine for camera movement."""
+    label = str(reference) if type(reference) is int else reference
+    if not isinstance(label, str) or not label.isascii() or len(label) > 24:
+        return None
+    tag = {"G": "gold", "S": "stone"}.get(label[:1])
+    if tag:
+        label = label[1:]
+    if kind and tag and tag != kind:
+        return None
+    if not label.isdecimal():
+        return None
+    number = int(label)
+    matches = {}
+    for site in survey_sites:
+        resource, _, anchor = site["site"].partition("-")
+        if (resource not in ("gold", "stone") or ((kind or tag) and resource != (kind or tag))
+                or not site.get("camera_action")):
+            continue
+        if str(number) == anchor or number in site.get("historical_mine_ids", ()):
+            matches[site["site"]] = site
+    return next(iter(matches.values())) if len(matches) == 1 else None
+
+
+def camera_target(answer, targets, survey_sites, camera_steps):
+    if answer.get("point") is not None or ("site" in answer and answer.get("target") is not None):
+        raise ValueError("换视野请只指定 direction、point、target 或 site 其中一种")
+    reference = answer.get("site", answer.get("target"))
+    site = next((item for item in survey_sites if item["site"] == reference), None)
+    if site is None:
+        ident = entity_reference(reference, targets)
+        if ident in targets:
+            if targets[ident]["kind"] == "scout":
+                raise ActionCheckError("scout_camera_disabled", "斥候独立探路。请按城镇中心、已知资源区或地图方向切镜头。")
+            return dict(action="camera", point=list(targets[ident]["position"][:2]), target=ident, actors=[])
+        if "site" not in answer:
+            site = remembered_mine(reference, survey_sites)
+    if site is None:
+        raise ActionCheckError("invalid_target", "请使用本轮给出的侦察点、工作区域或资源编号。")
+    if site.get("camera_reachable") is False:
+        direction = site.get("toward")
+        step = (camera_steps or {}).get(direction)
+        if step is None:
+            raise ActionCheckError("site_out_of_reach", "该地点离当前镜头太远，本轮没有可用的接近方向")
+        return dict(action="camera", target=-1, point=list(step), direction=direction,
+                    site_destination=dict(site=site["site"], tile=list(site["tile"])), actors=[])
+    return dict(action="camera", target=-1, point=list(site["tile"]), site=site["site"], actors=[])
+
+
 def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_sites=(), camera_steps=None,
                    farm_targets=(), farm_states=None, castle=False):
     action = require_decision_action(answer)
@@ -53,26 +102,8 @@ def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_s
         if type(target) is not int or targets.get(target, {}).get("kind") != "scout":
             raise ValueError("请指定当前列出的己方开局斥候 ID")
         return dict(action=action, target=target, actors=[])
-    if feudal and map_actions and action == "camera" and ("site" in answer or isinstance(answer.get("target"), str)):
-        if answer.get("point") is not None or ("site" in answer and answer.get("target") is not None):
-            raise ValueError("换视野请只指定 direction、point、target 或 site 其中一种")
-        reference = answer.get("site", answer.get("target"))
-        site = next((item for item in survey_sites if item["site"] == reference), None)
-        if site is None:
-            ident = entity_reference(reference, targets)
-            if ident in targets:
-                if targets[ident]["kind"] == "scout":
-                    raise ActionCheckError("scout_camera_disabled", "斥候独立探路。请按城镇中心、已知资源区或地图方向切镜头。")
-                return dict(action=action, point=list(targets[ident]["position"][:2]), target=ident, actors=[])
-            raise ActionCheckError("invalid_target", "请使用本轮给出的侦察点或工作区域编号")
-        if site.get("camera_reachable") is False:
-            direction = site.get("toward")
-            step = (camera_steps or {}).get(direction)
-            if step is None:
-                raise ActionCheckError("site_out_of_reach", "该地点离当前镜头太远，本轮没有可用的接近方向")
-            return dict(action=action, target=-1, point=list(step), direction=direction,
-                        site_destination=dict(site=reference, tile=list(site["tile"])), actors=[])
-        return dict(action=action, target=-1, point=list(site["tile"]), site=site["site"], actors=[])
+    if feudal and map_actions and action == "camera" and ("site" in answer or "target" in answer):
+        return camera_target(answer, targets, survey_sites, camera_steps)
     if map_actions and not feudal and action == "finish":
         assessments = {kind: answer.get(kind) for kind in ("mill", "mining_camp")}
         if any(not isinstance(value, str) or not value.strip() for value in assessments.values()):
@@ -119,10 +150,16 @@ def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_s
         actor = targets.get(actors[0])
         if not actor or actor["kind"] != "worker":
             raise ValueError("请指定当前列出的己方村民 ID")
-        return dict(action=action, target=kinds[building], building=building,
-                    point=point, actors=actors, resource_id=anchor if resource else None, resource=resource,
-                    reassign=answer.get("reassign", not idle(actor)) is True,
-                    **({"allow_long_travel": True} if answer.get("allow_long_travel") is True else {}))
+        order = dict(action=action, target=kinds[building], building=building,
+                     point=point, actors=actors, resource_id=anchor if resource else None, resource=resource,
+                     reassign=answer.get("reassign", not idle(actor)) is True,
+                     **({"allow_long_travel": True} if answer.get("allow_long_travel") is True else {}))
+        if building == "market" and "additional_market_purpose" in answer:
+            purpose = answer["additional_market_purpose"]
+            if not isinstance(purpose, str) or not purpose.strip():
+                raise ValueError("additional_market_purpose 需要说明额外市场在本局的具体用途。")
+            order["additional_market_purpose"] = purpose.strip()[:160]
+        return order
     target = answer.get("target")
     if action == "train" or (feudal and action in ("research_feudal", "cancel_villager")) or (
         castle and action == "research_castle"
@@ -159,9 +196,12 @@ def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_s
     if type(target) is not int or target not in targets:
         if feudal and action == "gather":
             reference = repr(answer.get("target"))[:30]
+            resource = answer.get("resource")
+            mine = remembered_mine(answer.get("target"), survey_sites, resource) if resource in ("gold", "stone") else None
             raise ActionCheckError("invalid_target", f"采集目标 {reference} 未匹配本帧资源编号。"
                              "请从所需资源的 current_targets 原样选一个标签；为空时可换视野重新找。"
-                             "旧侦察记录只用于回查。")
+                             "旧侦察记录只用于回查。",
+                             details={"camera_action": mine["camera_action"]} if mine else None)
         raise ValueError("Target must be a currently listed integer ID")
     kind = targets[target]["kind"]
     actors = answer.get("actors")

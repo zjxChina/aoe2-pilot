@@ -1,9 +1,11 @@
+import json
 import unittest
 from dataclasses import replace
 
 from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
 from aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch import command_from
 from aoe2_pilot.adapters.aoe2.xs.trials.castle_goal import castle_research_blocker, evaluate_castle
+from aoe2_pilot.adapters.aoe2.xs.trials.feudal_goal import feudal_prompt
 from xs_fixtures import entity, sample
 
 
@@ -37,6 +39,28 @@ class CastleGoalTests(unittest.TestCase):
         status = castle_research_blocker(current).details["castle_buildings"]
         self.assertEqual(status, dict(completed=["blacksmith"], under_construction=["market"],
                                       completed_barracks=True, currently_buildable=["market"]))
+        prompt = feudal_prompt(current, [], {}, [], None, castle_trial=True)
+        self.assertIn("已完工可计入 blacksmith，在建且完工后可计入 market", prompt)
+        self.assertIn("兵营本身不计入常规城堡前置", prompt)
+
+    def test_building_inventory_uses_current_owned_structures_not_recent_placements(self):
+        market = dict(entity(7, "market", position=(100, 120, 0)),
+                      build_points=60, required_points=60, hit_points=100, max_hit_points=500)
+        smith = dict(entity(8, "blacksmith"), build_points=10, required_points=40,
+                     hit_points=10, max_hit_points=500)
+        current = replace(self.ready, entities={**self.ready.entities, 7: market, 8: smith})
+        placements = [{"building": "market", "structure_id": 9, "state": "completed"}]
+        for snapshot, market_count in ((current, 1), (replace(current, entities={8: smith}), 0)):
+            with self.subTest(market_count=market_count):
+                prompt = feudal_prompt(snapshot, [], {}, [], None, placements=placements, castle_trial=True)
+                economy = json.loads(next(line.split("：", 1)[1] for line in prompt.splitlines()
+                                          if line.startswith("当前调配表：")))
+                buildings = economy["owned_buildings"]
+                self.assertEqual(buildings["completed"]["market"], market_count)
+                self.assertEqual(buildings["under_construction"], {"blacksmith": 1})
+                self.assertEqual(buildings["sites"].get("market", []),
+                                 [{"tag": "K7", "tile": [100, 120], "state": "completed"}] if market_count else [])
+                self.assertIn("买卖资源和贸易车目前没有可用动作", prompt)
 
     def test_acceptance_and_progress_are_distinct_from_age_transition(self):
         order = dict(action="research_castle", target=42, sequence=2, game_s=101)

@@ -11,6 +11,7 @@ FOOTPRINT_WIDTHS = {"town_center": 4, "farm": 3, "barracks": 3, "house": 2, "mil
                     "market": 4, "blacksmith": 3, "archery_range": 3, "stable": 3,
                     "lumber_camp": 2, "mining_camp": 2}
 FOOD_BUILDINGS = {"town_center", "mill", "farm"}
+DROP_OFF_BUILDINGS = frozenset().union(*DROP_OFFS.values())
 OBSTACLE_QUANTITY = {"wood": "wood", "berries": "food", "gold": "wood", "stone": "food",
                      "livestock": "food", "hunt": "food"}
 
@@ -62,6 +63,18 @@ def footprint_obstacles(snapshot, point, kind):
                 and left <= row["position"][0] < right and top <= row["position"][1] < bottom)]
 
 
+def facing_edge(bounds, other):
+    for axis in (0, 1):
+        across = 1 - axis
+        if max(bounds[across], other[across]) >= min(bounds[across + 2], other[across + 2]):
+            continue
+        if other[axis + 2] <= bounds[axis]:
+            return axis, -1
+        if bounds[axis + 2] <= other[axis]:
+            return axis, 1
+    return None
+
+
 def site_space(snapshot, point, kind):
     bounds = footprint_bounds(point, kind)
     neighbors = []
@@ -76,5 +89,14 @@ def site_space(snapshot, point, kind):
     neighbors.sort(key=lambda row: (not row["overlaps"], row["gap_tiles"], row["id"]))
     tight_food = any(row["kind"] in FOOD_BUILDINGS and row["gap_tiles"] < 1 and not row["overlaps"]
                      for row in neighbors)
-    return dict(bounds=bounds, neighbors=neighbors[:6], resources=footprint_obstacles(snapshot, point, kind),
-                tight_food_edge=tight_food)
+    space = dict(bounds=bounds, neighbors=neighbors[:6], resources=footprint_obstacles(snapshot, point, kind),
+                 tight_food_edge=tight_food)
+    if kind != "farm":
+        gaps = [(edge, row) for row in neighbors if row["gap_tiles"] <= 1 and not row["overlaps"]
+                and (edge := facing_edge(bounds, row["bounds"])) is not None]
+        if len({edge for edge, _ in gaps}) > 1:
+            space["passage_gaps"] = [row for _, row in gaps[:6]]
+        else:
+            space["passage_gaps"] = [row for _, row in gaps
+                                     if row["gap_tiles"] == 0 and row["kind"] in DROP_OFF_BUILDINGS][:6]
+    return space

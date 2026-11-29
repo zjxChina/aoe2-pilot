@@ -3,10 +3,16 @@
 from dataclasses import replace
 import unittest
 
+from aoe2_pilot.adapters.aoe2.xs.actions.action_feedback import ActionCheckError
+
 from aoe2_pilot.adapters.aoe2.xs.trials.build_evidence import evaluate_build
-from aoe2_pilot.adapters.aoe2.xs.actions.map_action_checks import build_site_review, local_activity, map_command, site_context
+from aoe2_pilot.adapters.aoe2.xs.actions.map_action_checks import (
+    build_site_review, local_activity, map_command, needs_site_review, site_context,
+)
 from aoe2_pilot.adapters.aoe2.xs.bridge.xs_bridge import BUILDINGS, END, MAGIC, PACKET, encode
 from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
+from aoe2_pilot.adapters.aoe2.xs.actions.build_site import resolve_build_site
+from aoe2_pilot.adapters.aoe2.xs.observation.site_review import site_review_feedback
 from xs_fixtures import entity, sample
 
 
@@ -23,7 +29,8 @@ class BuildTests(unittest.TestCase):
         snapshot = sample(10, center, away, *sparse)
         camp = dict(building="lumber_camp", resource_id=40, point=[173.5, 120.5])
         review = build_site_review(dict(camp, **site_context(camp, snapshot)))
-        self.assertEqual(review["checks"], ["possible_footprint_overlap", "small_tree_group"])
+        self.assertEqual(review["checks"], ["possible_footprint_overlap", "small_tree_group",
+                                            "small_wood_group_with_dropoff"])
         self.assertTrue(review["requires_confirmation"])
         self.assertEqual(review["site_resource"]["count"], 2)
         self.assertEqual(review["point"], camp["point"])
@@ -38,12 +45,30 @@ class BuildTests(unittest.TestCase):
         snapshot = sample(10, center)
         house = dict(building="house", resource_id=None, point=[170.5, 118.5])
         review = build_site_review(dict(house, **site_context(house, snapshot)))
-        self.assertEqual(review["checks"], ["tight_food_area_edge"])
-        self.assertFalse(review["requires_confirmation"])
+        self.assertEqual(review["checks"], ["limited_passage_space", "tight_food_area_edge"])
+        self.assertTrue(review["requires_confirmation"])
+        self.assertFalse(needs_site_review(review, review, True))
         self.assertEqual(review["site_space"]["bounds"], [169, 117, 171, 119])
         self.assertEqual(review["site_space"]["neighbors"][0]["gap_tiles"], 0)
+        self.assertIn("town_center 99 相隔 0 格", site_review_feedback(review))
         farm = dict(house, building="farm", point=[170.5, 118.5])
-        self.assertIsNone(build_site_review(dict(farm, **site_context(farm, snapshot))))
+        farm_context = site_context(farm, snapshot)
+        self.assertNotIn("passage_gaps", farm_context["site_space"])
+        self.assertIsNone(build_site_review(dict(farm, **farm_context)))
+
+    def test_nonfarm_passage_review_compares_facing_buildings_without_calling_corners_blocked(self):
+        left = entity(30, "house", position=(6, 9, 0))
+        right = entity(31, "house", position=(13, 9, 0))
+        corner = entity(32, "house", position=(7, 7, 0))
+        proposal = dict(building="barracks", resource_id=None, point=[9.5, 9.5])
+        snapshot = sample(10, left, right, corner)
+        decision = dict(proposal, **site_context(proposal, snapshot))
+        review = build_site_review(decision)
+        self.assertTrue(review["requires_confirmation"])
+        self.assertIsNone(review["blocked_by"])
+        self.assertEqual([(row["id"], row["gap_tiles"]) for row in review["site_space"]["passage_gaps"]],
+                         [(30, 1.0), (31, 1.0)])
+        self.assertIsNone(build_site_review(dict(proposal, **site_context(proposal, sample(10, corner)))))
 
     def test_site_review_accepts_a_forest_edge_far_from_the_town_center(self):
         center = entity(99, "town_center", position=(15, 15, 0))
@@ -73,6 +98,46 @@ class BuildTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "appropriate kind"):
             parse_decision(dict(answer, building="mill"), view.entities, map_actions=True)
 
+    def test_same_area_foundation_requires_review_and_allows_explicit_acceptance(self):
+        trees = [entity(40 + i, "wood", wood=100, position=(16.5, 14.5 + i, 0)) for i in range(5)]
+        foundation = camp(1, 20, (14, 15, 0))
+        snapshot = sample(10, foundation, *trees)
+        proposed = dict(building="lumber_camp", resource_id=40, point=[19, 14])
+        pending = dict(building="lumber_camp", point=[20, 17], state="sent_pending", service_source_ids=[40])
+        failed = dict(pending, point=[20, 16], state="no_foundation_seen")
+        review = build_site_review(dict(proposed, **site_context(proposed, snapshot, construction=[pending, failed])))
+        choices = review["site_resource"]["same_area_buildings"]
+        self.assertEqual({row["state"] for row in choices}, {"foundation_seen", "sent_pending"})
+        self.assertEqual(choices[0]["point"], [20, 17])
+        self.assertIn("same_area_dropoff", review["checks"])
+        self.assertTrue(review["requires_confirmation"])
+        self.assertIsNone(review["blocked_by"])
+        self.assertTrue(needs_site_review(review, None, True))
+        self.assertFalse(needs_site_review(review, review, True))
+        complete = sample(11, camp(35, 600, (14, 15, 0)), *trees)
+        changed = build_site_review(dict(proposed, **site_context(proposed, complete, construction=[pending])))
+        self.assertTrue(needs_site_review(changed, review, True))
+
+    def test_unbound_mill_can_be_confirmed_after_a_layout_review(self):
+        town_center = entity(99, "town_center", position=(4, 5, 0))
+        snapshot = sample(20, entity(11), town_center)
+        request = dict(action="build", building="mill", actors=[11], point=[8, 5], site=None)
+        sizes = (1616, 909)
+        for purpose in ("prerequisite", "prebuild"):
+            with self.subTest(purpose=purpose), self.assertRaises(ActionCheckError) as rejected:
+                resolve_build_site(dict(request, unbound_purpose=purpose), snapshot.entities, snapshot, sizes, {})
+            self.assertEqual(rejected.exception.reason_code, "service_area_required")
+        decision = resolve_build_site(dict(request, unbound_purpose="farm_area"),
+                                      snapshot.entities, snapshot, sizes, {}, resource_report={})
+        review = build_site_review(dict(decision, **site_context(decision, snapshot, sizes)))
+        self.assertIn("unbound_mill_layout", review["checks"])
+        self.assertTrue(review["requires_confirmation"])
+        self.assertIsNone(review["blocked_by"])
+        self.assertEqual(review["nearest_food_dropoff"]["id"], 99)
+        self.assertIn("现有交粮点", site_review_feedback(review))
+        self.assertTrue(needs_site_review(review, None, True))
+        self.assertFalse(needs_site_review(review, review, True))
+
     def test_build_packet_serializes_chosen_builder_and_site(self):
         raw = encode(123, 10, 3, BUILDINGS["lumber_camp"], [11], [9, 10])
         self.assertEqual(PACKET.unpack(raw),
@@ -86,7 +151,7 @@ class BuildTests(unittest.TestCase):
                   "point": [5, 5]}
         decision = parse_decision(answer, observed.entities, map_actions=True)
         self.assertEqual(map_command(decision, observed, observed, (1621, 909)), 3)
-        with self.assertRaisesRegex(ValueError, "空闲村民"):
+        with self.assertRaisesRegex(ValueError, "未确认空闲"):
             map_command(decision, observed, sample(5, tree, entity(11, action=609)), (1621, 909))
         with self.assertRaisesRegex(ValueError, "可确认地面之外"):
             map_command(dict(decision, point=[200, 200]), observed, observed, (1621, 909))
@@ -104,7 +169,7 @@ class BuildTests(unittest.TestCase):
         answer.pop("reassign")
         self.assertTrue(parse_decision(answer, observed.entities, map_actions=True)["reassign"])
         constructing = sample(5, tree, dict(worker, action=602, order=702))
-        with self.assertRaisesRegex(ValueError, "仍在施工"):
+        with self.assertRaisesRegex(ValueError, "正在施工"):
             map_command(decision, observed, constructing, (1621, 909))
 
     def test_camera_can_center_a_current_resource_at_the_edge(self):

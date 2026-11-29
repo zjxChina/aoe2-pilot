@@ -4,13 +4,14 @@ from math import dist
 from statistics import median
 
 from ..trials.build_evidence import STOCKS, complete, deposit
-from .building_space import existing_delivery, farm_dropoff, finished_dropoffs, site_space
-from .build_site import BASE_BUILDINGS, EXTRA_OCCUPANCY_BUILDINGS, base_layout, farm_view_error, footprint_clear
+from .building_space import existing_delivery, farm_dropoff, finished_dropoffs, footprint_bounds, footprint_relation, site_space
+from .build_site import BASE_BUILDINGS, EXTRA_OCCUPANCY_BUILDINGS, area_anchor, base_layout, farm_view_error, footprint_clear
+from .build_site import resource_grounding
 from .build_site import layout_for_point, occupied_tiles, overlaps_resource_tiles, recent_resource_obstacles
 from .action_feedback import ActionCheckError
-from ..bridge.xs_bridge import RESOURCES, SCOUT_MOVE, available_worker
-from ..observation.game_observation import RESOURCE_QUANTITY, map_point_visible
-from ..observation.work_area import DELIVERY_HISTORY_GAME_S, MIN_FOREST_TREES, WORK_AREA_TILES
+from ..bridge.xs_bridge import LABELS, RESOURCES, SCOUT_MOVE, available_worker
+from ..observation.game_observation import RESOURCE_QUANTITY, entity_in_playfield, map_point_visible
+from ..observation.work_area import DELIVERY_HISTORY_GAME_S, MIN_FOREST_TREES, WORK_AREA_TILES, connected_trees
 
 
 REJECTIONS = {
@@ -23,6 +24,24 @@ REJECTIONS = {
 }
 
 LOCAL_VILLAGER_TRAVEL_TILES = 34
+
+
+def require_available_worker(actor, observed, current, reassign):
+    for snapshot in (observed, current):
+        worker = snapshot.entities.get(actor)
+        if not worker or worker["kind"] != "worker":
+            state = "unavailable"
+            message = f"村民 {actor} 在游戏 {snapshot.game_s} 秒的校验观察中不可用，请从新观察里选人。"
+        elif available_worker(worker, reassign):
+            continue
+        elif worker["action"] == 602 or worker["order"] == 702:
+            state, message = "building", f"村民 {actor} 正在施工，请等其完工或另选人。"
+        else:
+            state = "requires_reassign"
+            message = (f"村民 {actor} 未确认空闲。"
+                       "如果确定要调动这名村民，请附 reassign:true。")
+        raise ActionCheckError("worker_unavailable", message,
+                               details={"worker": {"id": actor, "state": state, "game_s": snapshot.game_s}})
 
 
 def check_villager_travel(decision, snapshot, point):
@@ -77,9 +96,7 @@ def map_command(decision, observed, current, size, *, samples=()):
         return 4
     actor = decision["actors"][0]
     reassign = decision.get("reassign", False)
-    if not all(actor in frame.entities and available_worker(frame.entities[actor], reassign)
-               for frame in (observed, current)):
-        raise ActionCheckError("worker_unavailable", "建造者当前不是空闲村民，或仍在施工。改派已有工作请显式设置 reassign。")
+    require_available_worker(actor, observed, current, reassign)
     check_villager_travel(decision, current, decision["point"])
     if decision["resource_id"] is not None:
         anchor = current.entities.get(decision["resource_id"])
@@ -95,7 +112,7 @@ def map_command(decision, observed, current, size, *, samples=()):
         if overlaps_resource_tiles(decision["point"], building, recent_resource_obstacles(current, samples)):
             raise ActionCheckError("recently_observed_resource_occupancy",
                                    "落点与最近看见的树木或矿物重叠，请另选空地或回查。")
-    if grounding:
+    if grounding and not grounding.get("explicit_point"):
         if grounding.get("dropoff") and all(row["id"] != grounding["dropoff"]["id"]
                                             for row in finished_dropoffs(current, "food")):
             raise ValueError("农田指定的交粮点已不可用，请重选")
@@ -128,11 +145,93 @@ def workers_targeting(snapshot, source_ids):
                for worker in snapshot.records("worker").values())
 
 
-def site_context(decision, snapshot, size=None, placements=(), *, previous_review=None):
+def current_bound_sources(decision, snapshot, size):
+    ids = decision["site_grounding"]["source_ids"]
+    sources = []
+    depleted = 0
+    for ident in ids:
+        row = snapshot.entities.get(ident)
+        if row is None or (size is not None and not entity_in_playfield(row, snapshot, size)):
+            continue
+        if row["kind"] == "farm":
+            if complete(row):
+                sources.append(row)
+        elif row[RESOURCE_QUANTITY[row["kind"]]] > 0:
+            sources.append(row)
+        else:
+            depleted += 1
+    if sources:
+        return sources
+    if ids and depleted == len(ids):
+        raise ActionCheckError("resource_depleted", "原先绑定的资源均已确认耗尽，请重新观察这片区域或另选服务区。")
+    raise ActionCheckError("site_resources_unconfirmed", "新画面暂未确认所选服务区的资源。请回查原区域。",
+                           details={"region": decision["site_grounding"]["region"], "source_ids": ids})
+
+
+def recheck_build_binding(decision, snapshot, size):
+    """Reuse the resolved sources rather than interpreting a work-area alias again."""
+    ground = decision.get("site_grounding") or {}
+    if "source_ids" not in ground:
+        return
+    sources = current_bound_sources(decision, snapshot, size)
+    anchor = next((row for row in sources if row["id"] == decision["resource_id"]), None)
+    if anchor is None:
+        anchor = area_anchor(ground["region"], sources, snapshot.entities)
+        decision.update(resource_id=anchor["id"] if anchor else None,
+                        resource=anchor["kind"] if anchor else None)
+    if decision["building"] == "lumber_camp" and (anchor is None or len(connected_trees(sources, anchor)) < 2):
+        raise ActionCheckError("woodline_unconfirmed", "执行前的新观察未能确认原先绑定的连片树林，请回查该资源区。",
+                               details={"region": ground["region"], "source_ids": ground["source_ids"]})
+
+
+def same_area_dropoffs(snapshot, building, group, construction):
+    source_ids = set(group["source_ids"])
+    points = [snapshot.entities[ident]["position"][:2] for ident in sorted(source_ids)]
+    existing = finished_dropoffs(snapshot, group["stock"])
+    refs = {row["id"]: row["nearest_for_sources"] for row in group["existing_dropoffs"]}
+    buildings = {}
+    for site in construction:
+        if (site["building"] != building or site["state"] == "no_foundation_seen"
+                or source_ids.isdisjoint(site.get("service_source_ids", ()))):
+            continue
+        ident = site.get("structure_id")
+        if ident is None:
+            if site["state"] == "sent_pending":
+                buildings[tuple(site["point"])] = dict(state="sent_pending", point=site["point"],
+                                                       relation="recorded_service_area")
+        elif ident in snapshot.entities:
+            row = snapshot.entities[ident]
+            buildings[ident] = dict(id=ident, state="completed" if complete(row) else "foundation_seen",
+                                    point=list(row["position"][:2]), relation="recorded_service_area")
+    for row in snapshot.records(building).values():
+        ident = row["id"]
+        if ident in buildings:
+            continue
+        point = row["position"][:2]
+        if complete(row):
+            if ident in refs:
+                buildings[ident] = dict(id=ident, state="completed", point=list(point), relation="nearest_completed")
+        elif any(dist(point, source) <= min((dist(other["position"][:2], source) for other in existing),
+                                            default=float("inf")) for source in points):
+            buildings[ident] = dict(id=ident, state="foundation_seen", point=list(point),
+                                    relation="potential_service_area")
+    return [dict(row, median_tiles=round(median(dist(row["point"], point) for point in points), 1),
+                 **({"nearest_for_sources": refs[row["id"]]} if row.get("id") in refs else {}))
+            for row in buildings.values()]
+
+
+def site_context(decision, snapshot, size=None, placements=(), *, previous_review=None, construction=None):
     point = decision["point"]
     context = dict(site_activity=local_activity(snapshot, point),
                    site_space=site_space(snapshot, point, decision["building"]),
                    site_wood_cost=snapshot.building_cost(decision["building"]), site_observed_game_s=snapshot.game_s)
+    if decision.get("service_area_unbound"):
+        existing = min(finished_dropoffs(snapshot, "food"),
+                       key=lambda row: (dist(point, row["position"][:2]), row["id"]), default=None)
+        return dict(context, site_resource_status="no_declared_service_area",
+                    nearest_food_dropoff=None if existing is None else
+                    dict(id=existing["id"], kind=existing["kind"],
+                         straight_tiles=round(dist(point, existing["position"][:2]), 1)))
     grounded = decision.get("site_grounding", {})
     if decision["building"] in BASE_BUILDINGS and size is not None:
         context["site_layout"] = grounded.get("layout") or layout_for_point(
@@ -141,13 +240,13 @@ def site_context(decision, snapshot, size=None, placements=(), *, previous_revie
         dropoffs = [farm_dropoff(point, row) for row in finished_dropoffs(snapshot, "food")]
         context["site_dropoff"] = min(dropoffs, key=lambda row: (row["gap_tiles"], row["straight_tiles"]), default=None)
     if "source_ids" in grounded:
-        context["site_resource"] = {key: grounded[key] for key in ("nearest_tiles", "median_tiles", "existing_median_tiles")}
-        context["site_resource"]["count"] = len(grounded["source_ids"])
-        context["site_resource"]["source_ids"] = grounded["source_ids"]
-        context["site_resource"]["stock"] = grounded.get("stock")
-        context["site_resource"]["remaining"] = grounded.get("remaining_resource")
-        context["site_resource"]["existing_dropoffs"] = grounded.get("existing_dropoffs", [])
-        context["site_resource"]["workers_on_sources"] = workers_targeting(snapshot, grounded["source_ids"])
+        sources = current_bound_sources(decision, snapshot, size)
+        group = resource_grounding(decision["building"], point, sources, snapshot)
+        group["remaining"] = group.pop("remaining_resource")
+        group["region"] = grounded["region"]
+        group["count"] = len(sources)
+        group["workers_on_sources"] = workers_targeting(snapshot, group["source_ids"])
+        context.update(site_resource=group, visible_group=group["source_ids"])
     anchor = snapshot.entities.get(decision["resource_id"])
     if decision["resource_id"] is None and "source_ids" not in grounded and same_site(decision, previous_review):
         previous_group = previous_review.get("site_resource") or {}
@@ -166,14 +265,14 @@ def site_context(decision, snapshot, size=None, placements=(), *, previous_revie
     if anchor is None:
         if decision["building"] in RESOURCES:
             context["site_resource_status"] = "estimated" if "source_ids" in grounded else "not_assessed"
-    else:
+    elif "source_ids" not in grounded:
         kind = anchor["kind"]
         group = [unit for unit in snapshot.records(kind).values() if unit[RESOURCE_QUANTITY[kind]] > 0
                  and dist(unit["position"][:2], anchor["position"][:2]) <= WORK_AREA_TILES
-                 and (size is None or map_point_visible(unit["position"][:2], snapshot, size))]
-        context.update(resource_position=list(anchor["position"][:2]),
-                       visible_group=grounded.get("source_ids", sorted(unit["id"] for unit in group)))
-        if group and "source_ids" not in grounded:
+                 and (size is None or entity_in_playfield(unit, snapshot, size))]
+        context["resource_position"] = list(anchor["position"][:2])
+        context["visible_group"] = sorted(unit["id"] for unit in group)
+        if group:
             proposed = [dist(point, unit["position"][:2]) for unit in group]
             stock = STOCKS[kind]
             existing, references = existing_delivery(snapshot, stock, [unit["position"][:2] for unit in group])
@@ -187,9 +286,16 @@ def site_context(decision, snapshot, size=None, placements=(), *, previous_revie
                                             existing_dropoffs=references)
     group = context.get("site_resource")
     if group:
+        if anchor is not None and anchor["id"] in group["source_ids"]:
+            context["resource_position"] = list(anchor["position"][:2])
+            group["anchor_id"] = anchor["id"]
+            group["anchor_tiles"] = round(dist(point, anchor["position"][:2]), 1)
+        construction = placements if construction is None else construction
+        group["same_area_buildings"] = same_area_dropoffs(snapshot, decision["building"], group, construction)
         served = {row["id"] for row in group["existing_dropoffs"]}
+        served.update(row["id"] for row in group["same_area_buildings"] if row["state"] == "completed")
         group["confirmed_dropoffs"] = [
-            dict(id=row["structure_id"], **row["delivery"]) for row in placements
+            dict(id=row["structure_id"], **row["delivery"]) for row in construction
             if row.get("structure_id") in served and row.get("delivery")
             and row["delivery"]["resource"] == group["stock"]]
     return context
@@ -221,6 +327,8 @@ def refresh_dropoff_review(review, snapshot, size, samples):
     existing, dropoffs = existing_delivery(snapshot, stock, points)
     prior_ids = {row["id"] for row in group.get("existing_dropoffs", ())}
     new_ids = {row["id"] for row in dropoffs} - prior_ids
+    if not new_ids:
+        return None
     confirmed = {row["id"] for row in group.get("confirmed_dropoffs", ())}
     start = max(since, snapshot.game_s - DELIVERY_HISTORY_GAME_S)
     recent = [sample for sample in samples if start <= sample.game_s < snapshot.game_s] + [snapshot]
@@ -232,8 +340,6 @@ def refresh_dropoff_review(review, snapshot, size, samples):
                            source_ids=source_ids, newest_first=True)
         if evidence:
             deliveries.append(dict(id=row["id"], worker_id=evidence["worker_id"], game_s=evidence["game_s"]))
-    if not new_ids and not deliveries:
-        return None
     proposed = round(median(dist(point, review["point"]) for point in points), 1)
     return dict(building=review["building"], point=review["point"], stock=stock, visible_sources=len(sources),
                 existing_dropoffs=dropoffs, confirmed_deliveries=deliveries,
@@ -245,7 +351,7 @@ def resource_options(decision, report):
     group = decision.get("site_resource") or {}
     stock = group.get("stock") or STOCKS.get(decision.get("resource"))
     compatible = {STOCKS[kind] for kind in RESOURCES.get(decision["building"], ())}
-    anchor = decision.get("resource_position") or (decision.get("site_grounding") or {}).get("region") or decision["point"]
+    anchor = group.get("region") or decision.get("resource_position") or decision["point"]
     options = []
     for kind, resource in report.items():
         if kind not in compatible or (stock is not None and kind != stock):
@@ -262,16 +368,33 @@ def resource_options(decision, report):
 def build_site_review(decision, *, resource_report=None):
     """Evaluate placement constraints and flag tradeoffs for review."""
     group = decision.get("site_resource")
+    report = resource_report or {}
+    if group and group.get("region"):
+        site = decision["site_grounding"].get("site")
+        labels = {f"{LABELS[kind]}{ident}" for kind in RESOURCES[decision["building"]] for ident in group["source_ids"]}
+        known_sites = report.get(group["stock"], {}).get("sites", ())
+        history = next((item for item in known_sites if item["site"] == site), None)
+        if history is None:
+            history = next((item for item in known_sites if item.get("build_anchor") in labels), None)
+        if history:
+            group = dict(group, area_history={
+                key: history[key] for key in ("site", "known_resources", "bushes_seen", "sighting_game_s",
+                                              "last_seen_game_s", "last_seen_remaining", "camera_action")
+                if key in history
+            })
     activity = decision["site_activity"]
     space = decision["site_space"]
     farm_delivery = decision.get("site_dropoff")
     checks = []
-    blocked_by = None
     if space["resources"] or any(row["overlaps"] for row in space["neighbors"]):
         checks.append("possible_footprint_overlap")
+    if space.get("passage_gaps"):
+        checks.append("limited_passage_space")
     if decision["building"] in (*BASE_BUILDINGS, "lumber_camp", "mining_camp") and space["tight_food_edge"]:
         checks.append("tight_food_area_edge")
     layout = decision.get("site_layout")
+    if decision.get("service_area_unbound"):
+        checks.append("unbound_mill_layout")
     if layout and layout["food_work_tiles"]:
         checks.append("near_active_food_work")
     if layout and layout["farm_space_tiles"]:
@@ -284,20 +407,16 @@ def build_site_review(decision, *, resource_report=None):
     if (decision["building"] == "lumber_camp" and "visible_group" in decision
             and len(decision["visible_group"]) < MIN_FOREST_TREES):
         checks.append("small_tree_group")
-        old_distance = group.get("existing_median_tiles") if group else None
-        if (old_distance is not None and old_distance <= WORK_AREA_TILES) or space["tight_food_edge"]:
-            checks.append("small_wood_group_with_nearby_dropoff" if old_distance is not None
-                          and old_distance <= WORK_AREA_TILES else "small_wood_group_at_food_edge")
-        if old_distance is not None and old_distance <= WORK_AREA_TILES:
-            town_center_sources = sum(row["nearest_for_sources"] for row in group.get("existing_dropoffs", ())
-                                      if row["kind"] == "town_center")
-            if town_center_sources >= group["count"]:
-                blocked_by = "sparse_wood_near_town_center"
-                checks.append(blocked_by)
+        if group and group.get("existing_dropoffs"):
+            checks.append("small_wood_group_with_dropoff")
+        if space["tight_food_edge"]:
+            checks.append("small_wood_group_at_food_edge")
     if group and group["nearest_tiles"] > 4.5:
         checks.append("far_from_resource_group")
     if group and group["existing_median_tiles"] is not None and group["median_tiles"] >= group["existing_median_tiles"]:
         checks.append("does_not_shorten_dropoff")
+    if group and group.get("same_area_buildings"):
+        checks.append("same_area_dropoff")
     if group and any(row["id"] == neighbor["id"] and row["kind"] == decision["building"]
                      and neighbor["gap_tiles"] == 0 and not neighbor["overlaps"]
                      for row in group.get("existing_dropoffs", ()) for neighbor in space["neighbors"]):
@@ -307,37 +426,78 @@ def build_site_review(decision, *, resource_report=None):
         checks.append("far_from_current_economy")
     if decision["building"] == "lumber_camp" and decision.get("site_resource_status") == "not_assessed":
         checks.append("no_confirmed_wood_at_site")
-    if not checks:
+    if not checks and not (group and group.get("region")):
         return None
     review = dict(building=decision["building"], point=decision["point"], resource_id=decision["resource_id"],
                   wood_cost=decision.get("site_wood_cost"), observed_game_s=decision.get("site_observed_game_s"),
-                  blocked_by=blocked_by,
+                  blocked_by=None,
                   checks=checks, requires_confirmation=(farm_delivery is not None
                                                         and farm_delivery["gap_tiles"] > WORK_AREA_TILES)
                   or any(check in checks for check in (
-                      "possible_footprint_overlap", "small_wood_group_with_nearby_dropoff",
+                      "possible_footprint_overlap", "small_tree_group",
                       "small_wood_group_at_food_edge", "mill_tight_to_town_center", "no_confirmed_wood_at_site",
-                      "does_not_shorten_dropoff", "near_active_food_work", "adjacent_dropoff_serves_same_area")),
+                      "does_not_shorten_dropoff", "near_active_food_work", "adjacent_dropoff_serves_same_area",
+                      "same_area_dropoff", "far_from_resource_group", "unbound_mill_layout",
+                      "limited_passage_space")),
                   site_activity=activity, site_resource=group, site_space=space,
                   site_dropoff=farm_delivery, site_grounding=decision.get("site_grounding"), site_layout=layout,
-                  resource_options=resource_options(decision, resource_report or {}))
+                  resource_options=resource_options(decision, report),
+                  **({"unbound_purpose": decision["unbound_purpose"],
+                      "nearest_food_dropoff": decision["nearest_food_dropoff"]}
+                     if decision.get("service_area_unbound") else {}))
     return review
 
 
+def same_service_area(review, previous):
+    current = review.get("site_resource") or {}
+    old = previous.get("site_resource") or {}
+    if current.get("stock") != old.get("stock") or not current.get("region") or not old.get("region"):
+        return False
+    return (dist(current["region"], old["region"]) <= WORK_AREA_TILES
+            and not set(current["source_ids"]).isdisjoint(old["source_ids"]))
+
+
 def needs_site_review(review, previous, accept_tradeoff):
-    if review.get("blocked_by") or not accept_tradeoff or not same_site(review, previous):
+    if review.get("blocked_by") or not accept_tradeoff or previous is None:
+        return True
+    current_group = review.get("site_resource") or {}
+    previous_group = previous.get("site_resource") or {}
+    bound = bool(current_group.get("region") or previous_group.get("region"))
+    if bound:
+        if review["building"] != previous["building"] or not same_service_area(review, previous):
+            return True
+        if review["point"] != previous["point"]:
+            _, overlaps = footprint_relation(footprint_bounds(review["point"], review["building"]),
+                                             footprint_bounds(previous["point"], previous["building"]))
+            if not overlaps or "possible_footprint_overlap" in review["checks"]:
+                return True
+    elif not same_site(review, previous):
+        return True
+    if (review.get("unbound_purpose") != previous.get("unbound_purpose")
+            or review.get("nearest_food_dropoff") != previous.get("nearest_food_dropoff")):
         return True
     if set(review["checks"]) - set(previous["checks"]):
         return True
-    previous_stock = (previous.get("site_resource") or {}).get("stock")
-    current_stock = (review.get("site_resource") or {}).get("stock")
-    if previous_stock != current_stock:
+    if previous_group.get("stock") != current_group.get("stock"):
         return True
-    previous_ids = {row["id"] for row in (previous.get("site_resource") or {}).get("existing_dropoffs", ())}
-    current_ids = {row["id"] for row in (review.get("site_resource") or {}).get("existing_dropoffs", ())}
+    previous_ground = previous.get("site_grounding") or {}
+    current_ground = review.get("site_grounding") or {}
+    if not bound and (previous_ground.get("site") != current_ground.get("site")
+            or (current_ground.get("site") is not None and "source_ids" in current_ground
+                and previous_ground.get("region") != current_ground.get("region"))):
+        return True
+    if not bound and current_group and current_ground.get("site") is None:
+        if previous_group.get("anchor_id", previous["resource_id"]) != current_group.get("anchor_id", review["resource_id"]):
+            return True
+    previous_ids = {row["id"] for row in previous_group.get("existing_dropoffs", ())}
+    current_ids = {row["id"] for row in current_group.get("existing_dropoffs", ())}
     if previous_ids != current_ids:
+        return True
+    def buildings(group):
+        return {(row.get("id"), row["state"], tuple(row["point"])) for row in group.get("same_area_buildings", ())}
+
+    if buildings(current_group) != buildings(previous_group):
         return True
     if "possible_footprint_overlap" not in review["checks"]:
         return False
-    return (previous["resource_id"] != review["resource_id"]
-            or (previous.get("site_grounding") or {}).get("site") != (review.get("site_grounding") or {}).get("site"))
+    return previous["resource_id"] != review["resource_id"]

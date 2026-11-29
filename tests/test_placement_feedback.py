@@ -1,10 +1,56 @@
+from dataclasses import replace
 import unittest
+from unittest.mock import patch
 
-from aoe2_pilot.adapters.aoe2.xs.trials.placement_feedback import pending_duplicate, recent_placements
+from aoe2_pilot.adapters.aoe2.xs.actions.action_feedback import ActionCheckError
+from aoe2_pilot.adapters.aoe2.xs.actions.build_site import occupied_tiles, resolve_build_site
+from aoe2_pilot.adapters.aoe2.xs.trials.placement_feedback import pending_duplicate, placement_constraints
+from aoe2_pilot.adapters.aoe2.xs.trials.placement_feedback import placement_history, recent_placements, summarize_placements
 from xs_fixtures import entity, sample
 
 
 class PlacementFeedbackTests(unittest.TestCase):
+    def test_pending_footprints_outside_summary_are_still_reserved(self):
+        orders = [dict(action="build", building="farm", point=[index, 8.5], actors=[21], game_s=10 + index)
+                  for index in (6, 10, 14)]
+        current = sample(25, entity(21))
+        history = placement_history(current, [], orders)
+        recent = summarize_placements(history)
+        pending = [row for row in history if row["state"] == "sent_pending"]
+        self.assertNotIn((6, 8), occupied_tiles(current, recent))
+        self.assertIn((6, 8), occupied_tiles(current, placement_constraints(recent, pending, [])))
+
+    def test_batch_reserves_accepted_plots_even_with_foundation_in_newer_sample(self):
+        center = entity(10, "town_center", position=(20, 20, 0))
+        observed = replace(sample(10, center, entity(21), entity(22), entity(23), wood=200), camera=(20, 20, 0))
+        size = (1280, 720)
+        def resolve(worker, reservations=()):
+            return resolve_build_site(dict(action="build", building="farm", site="T10", actors=[worker]),
+                                      observed.entities, observed, size, {}, reservations)
+
+        first = dict(resolve(21), game_s=11)
+        foundation = dict(entity(41, "farm", position=(*first["point"], 0)), build_points=0,
+                          required_points=15, hit_points=1, max_hit_points=480)
+        fresh = replace(observed, game_s=11, entities={**observed.entities, 41: foundation})
+        recent = recent_placements(fresh, [observed], [first])
+        self.assertEqual(recent[0]["state"], "foundation_seen")
+        self.assertEqual(resolve(22, recent)["point"], first["point"])
+        sent = [first]
+        for worker in (22, 23):
+            constraints = placement_constraints(recent, [], sent)
+            decision = resolve(worker, constraints)
+            self.assertEqual(decision["actors"], [worker])
+            self.assertEqual(decision["site_grounding"]["site"], 10)
+            tiles = occupied_tiles(observed, [dict(state="sent_pending", **decision)]) - occupied_tiles(observed)
+            self.assertTrue(tiles.isdisjoint(occupied_tiles(observed, constraints)))
+            sent.append(decision)
+
+        with patch("aoe2_pilot.adapters.aoe2.xs.actions.build_site.nearby_points", return_value=[first["point"]]):
+            with self.assertRaises(ActionCheckError) as rejected:
+                resolve(22, placement_constraints(recent, [], [first]))
+            self.assertEqual(rejected.exception.reason_code, "no_clear_site")
+            self.assertEqual(rejected.exception.details["dropoff_id"], 10)
+
     def test_failed_dropoff_stays_visible_after_many_newer_farm_attempts(self):
         camp = dict(action="build", building="lumber_camp", point=[7.5, 8], actors=[21], game_s=10,
                     resource_position=[7.5, 8.5], visible_group=[71, 72])

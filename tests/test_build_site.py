@@ -8,7 +8,7 @@ from unittest.mock import patch
 from aoe2_pilot.adapters.aoe2.xs.actions.action_feedback import ActionCheckError
 from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
 from aoe2_pilot.adapters.aoe2.xs.actions.map_action_checks import build_site_review, map_command, needs_site_review
-from aoe2_pilot.adapters.aoe2.xs.actions.map_action_checks import refresh_dropoff_review, site_context
+from aoe2_pilot.adapters.aoe2.xs.actions.map_action_checks import recheck_build_binding, refresh_dropoff_review, site_context
 from aoe2_pilot.adapters.aoe2.xs.actions.build_site import better_base_site, overlaps_resource_tiles
 from aoe2_pilot.adapters.aoe2.xs.actions.build_site import recent_resource_obstacles, resolve_build_site
 from aoe2_pilot.adapters.aoe2.xs.actions.building_space import footprint_bounds
@@ -50,7 +50,8 @@ class BuildSiteTests(unittest.TestCase):
             with self.subTest(building=building):
                 worker = entity(11, position=(19, 20, 0))
                 anchor = entity(40, resource, wood=100, position=(20.5, 20.5, 0))
-                view = replace(sample(30, worker, anchor), camera=(20, 20, 0))
+                adjacent = entity(42, resource, wood=100, position=(21.5, 20.5, 0))
+                view = replace(sample(30, worker, anchor, adjacent), camera=(20, 20, 0))
                 answer = dict(action="build", building=building, actors=[11], resource_id=40)
                 original = resolve_build_site(answer, view.entities, view, self.size, {})
                 left, top, *_ = footprint_bounds(original["point"], building)
@@ -66,12 +67,12 @@ class BuildSiteTests(unittest.TestCase):
                 depleted = replace(earlier, game_s=29, entities={41: dict(obstacle, wood=0)})
                 self.assertFalse(recent_resource_obstacles(view, [earlier, depleted, view]))
 
-    def test_sparse_camp_by_town_center_stays_blocked_after_confirmation(self):
+    def test_sparse_camp_has_the_same_confirmable_review_around_six_tiles(self):
         center = entity(10, "town_center", position=(24, 94, 0))
         mill = dict(entity(12, "mill", position=(21, 94, 0)), build_points=10, required_points=35,
                     hit_points=172, max_hit_points=600)
         worker = entity(11, position=(20, 92, 0))
-        trees = [entity(40, "wood", wood=100, position=(19.5, 94.5, 0)),
+        trees = [entity(40, "wood", wood=100, position=(19.5, 92.5, 0)),
                  entity(41, "wood", wood=71, position=(19.5, 91.5, 0))]
         view = replace(sample(30, center, mill, worker, *trees), camera=(24, 94, 0))
         area = dict(site="W1", tile=[19.5, 91.5], current_resource_ids=[40, 41])
@@ -82,11 +83,15 @@ class BuildSiteTests(unittest.TestCase):
         self.assertEqual(context["site_resource"]["remaining"], 171)
         review = build_site_review(dict(decision, **context))
         self.assertTrue(review["requires_confirmation"])
-        self.assertIn("small_wood_group_with_nearby_dropoff", review["checks"])
-        self.assertEqual(review["blocked_by"], "sparse_wood_near_town_center")
+        self.assertIn("small_wood_group_with_dropoff", review["checks"])
+        self.assertIsNone(review["blocked_by"])
         self.assertTrue(needs_site_review(review, None, False))
-        explicit = dict(review, site_grounding=None, resource_id=41)
-        self.assertTrue(needs_site_review(explicit, review, True))
+        for distance in (5.9, 6.0, 6.1):
+            group = dict(context["site_resource"], existing_median_tiles=distance)
+            checked = build_site_review(dict(decision, **(context | {"site_resource": group})))
+            self.assertEqual(checked["checks"], review["checks"])
+            self.assertIsNone(checked["blocked_by"])
+            self.assertFalse(needs_site_review(checked, review, True))
 
         manual = dict(action="build", building="lumber_camp", point=decision["point"], resource_id=None)
         choice = dict(site="forest-90", tile=[25, 81], state="recheck",
@@ -96,15 +101,49 @@ class BuildSiteTests(unittest.TestCase):
                                     resource_report={"wood": {"sites": [choice]}})
         self.assertEqual(checked["site_resource"]["count"], 2)
         self.assertEqual(checked["resource_options"], [dict(choice, stock="wood")])
-        self.assertTrue(needs_site_review(checked, checked, True))
+        self.assertFalse(needs_site_review(checked, checked, True))
         feedback = site_review_feedback(checked)
-        self.assertNotIn("accept_site_tradeoff", feedback)
-        self.assertIn("先向城镇中心交付", feedback)
+        self.assertIn("accept_site_tradeoff", feedback)
         self.assertIn("剩余 171", feedback)
         self.assertIn("forest-90（wood）曾见 32 个、当时余量 3200（游戏 20 秒）", feedback)
         self.assertIn("先回查是否适合接班", feedback)
         self.assertIn('{"action":"camera","site":"forest-90"}', feedback)
         self.assertLess(feedback.index("曾见 32 个"), feedback.index("直线距离中位数"))
+
+    def test_work_area_binding_survives_its_anchor_but_rejects_approval_for_another_forest(self):
+        first = entity(40, "wood", wood=100, position=(18.5, 20.5, 0))
+        second = entity(41, "wood", wood=80, position=(19.5, 20.5, 0))
+        third = entity(42, "wood", wood=90, position=(20.5, 20.5, 0))
+        other = entity(51, "wood", wood=100, position=(32.5, 20.5, 0))
+        other_neighbor = entity(52, "wood", wood=100, position=(33.5, 20.5, 0))
+        worker = entity(11, position=(22, 21, 0))
+        view = replace(sample(10, first, second, third, other, other_neighbor, worker), camera=(24, 21, 0))
+        area = dict(site="W1", tile=[18.5, 20.5], current_resource_ids=[40, 41, 42])
+        request = dict(action="build", building="lumber_camp", actors=[11], site="W1")
+        manual = resolve_build_site(dict(request, point=[21, 22]), view.entities, view, self.size, {"wood": area})
+        delegated = resolve_build_site(request, view.entities, view, self.size, {"wood": area})
+        self.assertEqual(manual["site_grounding"]["source_ids"], delegated["site_grounding"]["source_ids"])
+        before = build_site_review(dict(manual, **site_context(manual, view, self.size)))
+        after = replace(view, game_s=11, entities={41: second, 42: third, 51: other, 52: other_neighbor, 11: worker})
+        recheck_build_binding(manual, after, self.size)
+        self.assertEqual(manual["resource_id"], 41)
+        current = build_site_review(dict(manual, **site_context(manual, after, self.size)))
+        self.assertEqual(current["site_resource"]["source_ids"], [41, 42])
+        self.assertEqual(current["site_resource"]["remaining"], 170)
+        self.assertFalse(needs_site_review(current, before, True))
+        nudged = dict(manual, point=[21, 23])
+        nearby = build_site_review(dict(nudged, **site_context(nudged, after, self.size)))
+        self.assertFalse(needs_site_review(nearby, before, True))
+
+        moved = dict(area, tile=[32.5, 20.5], current_resource_ids=[51])
+        changed = resolve_build_site(dict(request, point=manual["point"]), after.entities, after,
+                                     self.size, {"wood": moved})
+        changed_review = build_site_review(dict(changed, **site_context(changed, after, self.size)))
+        self.assertTrue(needs_site_review(changed_review, before, True))
+        missing = replace(after, entities={51: other, 11: worker})
+        with self.assertRaises(ActionCheckError) as failure:
+            recheck_build_binding(manual, missing, self.size)
+        self.assertEqual(failure.exception.reason_code, "site_resources_unconfirmed")
 
     def test_large_woods_near_town_center_can_still_be_considered(self):
         center = entity(10, "town_center", position=(24, 94, 0))
@@ -116,6 +155,24 @@ class BuildSiteTests(unittest.TestCase):
         review = build_site_review(dict(decision, **site_context(decision, view)))
         self.assertIsNone((review or {}).get("blocked_by"))
         self.assertEqual(map_command(decision, view, view, self.size), 3)
+
+    def test_disconnected_trees_cannot_override_the_selected_lumber_service_area(self):
+        worker = entity(11, position=(20, 20, 0))
+        isolated = entity(40, "wood", wood=100, position=(19.5, 19.5, 0))
+        trees = [entity(41 + i, "wood", wood=100, position=(22.5 + i, 21.5, 0)) for i in range(3)]
+        view = replace(sample(30, worker, isolated, *trees), camera=(20, 20, 0))
+        option = dict(site="forest-41", tile=[22.5, 21.5], state="visible", build_anchor="W41")
+        report = {"wood": {"sites": [option]}}
+        selected = dict(action="build", building="lumber_camp", actors=[11], accept_site_tradeoff=True)
+        for point in ({}, {"point": [18, 19]}):
+            with self.subTest(point=point), self.assertRaises(ActionCheckError) as rejected:
+                resolve_build_site(dict(selected, resource_id=40, **point), view.entities,
+                                   view, self.size, {}, resource_report=report)
+            self.assertEqual(rejected.exception.reason_code, "woodline_unconfirmed")
+            self.assertEqual(rejected.exception.details["resource_options"], [option])
+        plan = resolve_build_site(dict(selected, site="forest-41"), view.entities,
+                                  view, self.size, {}, resource_report=report)
+        self.assertEqual(plan["site_grounding"]["source_ids"], [41, 42, 43])
 
     def test_mill_prefers_clearance_even_when_it_has_a_food_anchor(self):
         center = entity(10, "town_center", position=(24, 94, 0))
@@ -296,10 +353,14 @@ class BuildSiteTests(unittest.TestCase):
 
     def test_explicit_points_preserved_and_new_blocker_prevents_dispatch(self):
         explicit = dict(self.answer, point=[31, 22])
-        with self.assertRaisesRegex(ValueError, "二选一"):
-            self.resolve(answer=explicit)
+        self.assertEqual(self.resolve(answer=explicit)["point"], explicit["point"])
+        self.assertEqual(self.resolve(answer=explicit)["site"], explicit["site"])
+        with self.assertRaisesRegex(ValueError, "请勿再给 resource_id"):
+            self.resolve(answer=dict(explicit, resource_id=41))
         del explicit["site"]
-        self.assertIsNone(self.resolve(answer=explicit))
+        with self.assertRaises(ActionCheckError) as error:
+            self.resolve(answer=explicit)
+        self.assertEqual(error.exception.reason_code, "service_area_required")
         decision = self.resolve()
         blocker = entity(50, "house", position=(*decision["point"], 0))
         current = replace(self.view, entities=dict(self.view.entities) | {50: blocker})

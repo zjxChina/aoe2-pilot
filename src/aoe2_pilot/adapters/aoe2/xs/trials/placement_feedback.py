@@ -14,6 +14,13 @@ def tile(point):
     return tuple(floor(value) for value in point[:2])
 
 
+def service_sources(order):
+    source_ids = (order.get("site_resource") or {}).get("source_ids") or order.get("visible_group")
+    if not source_ids and order.get("resource_id") is not None:
+        source_ids = [order["resource_id"]]
+    return source_ids or []
+
+
 def placement_record(snapshot, history, kind, site, attempts):
     first, latest = attempts[0], attempts[-1]
     prior_ids = set()
@@ -44,6 +51,8 @@ def placement_record(snapshot, history, kind, site, attempts):
 
     record = dict(building=kind, point=latest["point"], tile=site, attempts=len(attempts),
                   last_sent_game_s=latest["game_s"], checked_attempts=matured, state=state)
+    if kind in BUILDINGS and (source_ids := service_sources(latest)):
+        record["service_source_ids"] = source_ids
     if latest.get("resource_position") is not None:
         record["resource_anchor_distance"] = round(dist(latest["point"], latest["resource_position"]), 1)
         record["nearby_visible_resources"] = len(latest.get("visible_group", ()))
@@ -73,16 +82,18 @@ def pending_duplicate(snapshot, samples, commands, decision):
     return record if record["state"] == "sent_pending" else None
 
 
-def recent_placements(snapshot, samples, commands):
+def placement_history(snapshot, samples, commands):
     sites = {}
     for order in commands:
         if order["action"] == "build" and order["game_s"] <= snapshot.game_s:
             sites.setdefault((order["building"], tile(order["point"])), []).append(order)
 
     history = [sample for sample in samples if sample.game_s < snapshot.game_s] + [snapshot]
-    feedback = [placement_record(snapshot, history, kind, site, attempts)
-                for (kind, site), attempts in sites.items()]
+    return [placement_record(snapshot, history, kind, site, attempts)
+            for (kind, site), attempts in sites.items()]
 
+
+def summarize_placements(feedback):
     # Group repeat attempts at each tile. Keep older failed sites alongside recent placements.
     failed = [row for row in feedback if row["state"] == "no_foundation_seen"]
     failed.sort(key=lambda row: (row["last_sent_game_s"], row["attempts"]), reverse=True)
@@ -100,3 +111,19 @@ def recent_placements(snapshot, samples, commands):
         if row["building"] in BUILDINGS:
             active_dropoffs.setdefault(row["building"], row)
     return (prioritized + remaining)[:4] + active[:2] + [row for row in active_dropoffs.values() if row not in active[:2]]
+
+
+def recent_placements(snapshot, samples, commands):
+    return summarize_placements(placement_history(snapshot, samples, commands))
+
+
+def placement_constraints(recent, pending, sent):
+    """Keep all pending footprints and every accepted build in the current batch."""
+    batch = []
+    for order in sent:
+        if order["action"] == "build":
+            site = dict(building=order["building"], point=order["point"], state="sent_pending")
+            if source_ids := service_sources(order):
+                site["service_source_ids"] = source_ids
+            batch.append(site)
+    return [*(site for site in recent if site["state"] != "sent_pending"), *pending, *batch]

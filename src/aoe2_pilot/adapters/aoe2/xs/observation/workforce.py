@@ -11,8 +11,8 @@ from .game_observation import RESOURCE_QUANTITY
 STALL_SECONDS = 20
 
 
-def gathering_workers(snapshot, samples, workers):
-    """Group workers by current orders or loads, using sightings only to resolve target types."""
+def worker_target_kinds(snapshot, samples, workers):
+    """Resolve worker target types from current and earlier sightings."""
     targets = {ident for row in workers.values() for ident in (row["target"], row.get("secondary_target", -1))
                if ident >= 0}
     known = {}
@@ -24,7 +24,12 @@ def gathering_workers(snapshot, samples, workers):
         targets -= found
         if not targets:
             break
+    return known
 
+
+def gathering_workers(snapshot, samples, workers):
+    """Group workers by current orders or loads, using sightings only to resolve target types."""
+    known = worker_target_kinds(snapshot, samples, workers)
     groups = {resource: [] for resource in SOURCES}
     other = 0
     for row in workers.values():
@@ -154,6 +159,8 @@ def staffing_context(workforce, production, allocation, farm_targets):
                                  incoming_confirmed=food["income_seen"],
                                  spent_confirmed=food["spending_seen"],
                                  training_spent_confirmed=food["spending_by_action"].get("train", 0)),
+                resource_balance={resource: {key: data[key] for key in ("stock", "net", "workers") if key in data}
+                                  for resource, data in allocation["resources"].items()},
                 open_farm_ids=list(farm_targets),
                 current_gather_targets={resource: [tag for tag in data["current_targets"]
                                                    if tag not in farm_targets

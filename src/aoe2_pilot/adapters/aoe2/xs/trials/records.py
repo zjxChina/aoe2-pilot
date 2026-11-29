@@ -68,6 +68,17 @@ def trial_records(output):
     return samples, events, commands
 
 
+def staffing_review_history(events):
+    """Recover the last staffing checkpoint and deliveries recorded after it."""
+    delivered = []
+    for row in reversed(events):
+        if "staffing_review_state" in row:
+            return row["staffing_review_state"], delivered
+        if row.get("event") == "staffing_review_delivered":
+            delivered.extend(row["notice_ids"])
+    return None, ()
+
+
 def resume_history(args):
     history, events, commands = trial_records(args.output)
     magic, token, sent, *_ = PACKET.unpack((args.profile / INBOX).read_bytes())
@@ -121,7 +132,8 @@ def resume_history(args):
                                      action_id=event.get("action_id"))
     return (token, confirmed, history, next_turn, commands, last_model_choice,
             auto_scout_result, resource_views, search_intent, food_plan, previous_work_areas, knowledge_plan,
-            action_feedback, decision_reasons, pending_items, pending_event.get("feedback", ()))
+            action_feedback, decision_reasons, pending_items, pending_event.get("feedback", ()),
+            staffing_review_history(events))
 
 
 def audit(output, build_dropoffs=False, feudal=False, *, castle=False):

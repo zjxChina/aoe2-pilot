@@ -37,6 +37,7 @@ LABELS = {"wood": "W", "berries": "B", "livestock": "F", "hunt": "D", "worker": 
           "house": "H", "barracks": "A", "farm": "P", "scout": "E",
           "market": "K", "blacksmith": "J", "archery_range": "Q", "stable": "U"}
 VIEW_SCOPES = {0: "legacy", 1: "compact", 2: "full", 3: "focused"}
+VIEW_RESPONSE_TIMEOUT = 8
 SCOUT_MOVE = 9
 AUTO_SCOUT_ACTION, AUTO_SCOUT_ORDER = 701, 801
 KINDS = {2: "worker", 3: "wood", 4: "berries", 5: "livestock", 6: "town_center",
@@ -273,17 +274,26 @@ class Collector:
         request = self._view_request
         scope = "full" if target is None else "focused"
         start = len(samples)
-        deadline = time.monotonic() + timeout
-        publish(self.view_path, VIEW_PACKET.pack(MAGIC, self.token, request, -1 if target is None else target, END))
+        started = time.monotonic()
+        deadline = started + timeout
+        retry_at = started + timeout / 2
+        target_id = -1 if target is None else target
+        publish(self.view_path, VIEW_PACKET.pack(MAGIC, self.token, request, target_id, END))
         while time.monotonic() < deadline:
-            for sample in self.samples()[start:]:
-                if sample.view_request == request and sample.view_scope == scope:
+            observations = self.samples()
+            for sample in observations[start:]:
+                if request <= sample.view_request <= self._view_request and sample.view_scope == scope:
                     return sample
+            start = len(observations)
+            if self._view_request == request and time.monotonic() >= retry_at:
+                self._view_request += 1
+                publish(self.view_path, VIEW_PACKET.pack(MAGIC, self.token, self._view_request, target_id, END))
             self._stop.wait(0.08)
         raise TimeoutError(f"No {scope} observation from the XS listener")
 
     def _collect(self):
         last_game_s = self._samples[-1].game_s if self._samples else -1
+        last_view_request = max((sample.view_request for sample in self._samples), default=0)
         try:
             with self.journal.open("a" if self._samples else "x", encoding="utf-8") as log:
                 while not self._stop.is_set():
@@ -291,8 +301,11 @@ class Collector:
                         snapshot = decode(self.path.read_bytes(), self.token)
                     except (FileNotFoundError, PermissionError):
                         snapshot = None
-                    if snapshot is not None and snapshot.game_s > last_game_s:
+                    if snapshot is not None and (snapshot.game_s > last_game_s
+                                                 or (snapshot.game_s == last_game_s
+                                                     and snapshot.view_request > last_view_request)):
                         last_game_s = snapshot.game_s
+                        last_view_request = max(last_view_request, snapshot.view_request)
                         log.write(json.dumps(snapshot.__dict__, ensure_ascii=False) + "\n")
                         log.flush()
                         with self._lock:

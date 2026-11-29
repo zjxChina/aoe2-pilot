@@ -7,7 +7,7 @@ from PIL import Image
 from aoe2_pilot.adapters.aoe2.xs.trials.feudal_goal import feudal_prompt
 from aoe2_pilot.adapters.aoe2.xs.bridge.xs_bridge import encode
 from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
-from aoe2_pilot.adapters.aoe2.xs.observation.resource_ledger import resource_ledger
+from aoe2_pilot.adapters.aoe2.xs.observation.resource_ledger import resource_comparison, resource_ledger
 from aoe2_pilot.adapters.aoe2.xs.observation.turn_observation import describe_feudal_turn, observe_turn
 from aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch import command_from
 from aoe2_pilot.adapters.aoe2.xs.observation.workforce import resource_allocation, staffing_context, workforce_context
@@ -15,19 +15,49 @@ from xs_fixtures import entity, sample
 
 
 class ResourceLedgerTests(unittest.TestCase):
+    def test_resource_comparison_distinguishes_known_costs_and_current_work_for_every_stock(self):
+        stocks = {"food": 359, "wood": 1285, "gold": 100, "stone": None}
+        targets = {"food": ["B51"], "wood": ["W52", "W52"], "gold": [], "stone": ["S53"]}
+        allocation = dict(resources={kind: dict(stock=stock, workers=i, current_targets=targets[kind])
+                                     for i, (kind, stock) in enumerate(stocks.items())})
+        allocation["resources"]["food"]["recently_rejected_targets"] = ["B51"]
+        ledger = dict(window_game_s=180, resources={
+            kind: dict(observed_income=10, observed_spending=spending, orders_without_confirmed_cost={})
+            for kind, spending in zip(stocks, (100, 25, 0, 0))})
+        ledger["resources"]["wood"]["orders_without_confirmed_cost"] = {"build_lumber_camp": 1}
+        comparison = resource_comparison(ledger, allocation, {"food": 500, "wood": 120, "gold": 200, "stone": 750})
+        rows = comparison["resources"]
+        self.assertEqual(comparison["window_game_s"], 180)
+        self.assertEqual(rows["food"]["known_plan_shortfall"], 141)
+        self.assertEqual(rows["food"]["available_target_count"], 0)
+        self.assertEqual(rows["wood"]["stock_as_multiple_of_confirmed_spending"], 51.4)
+        self.assertEqual(rows["wood"]["known_plan_shortfall"], 0)
+        self.assertEqual(rows["wood"]["available_target_count"], 1)
+        self.assertEqual(rows["wood"]["orders_without_confirmed_cost"], {"build_lumber_camp": 1})
+        self.assertEqual(rows["gold"]["known_plan_shortfall"], 100)
+        self.assertNotIn("stock_as_multiple_of_confirmed_spending", rows["gold"])
+        self.assertEqual(rows["stone"]["known_plan_cost"], 750)
+        self.assertNotIn("known_plan_shortfall", rows["stone"])
+
     def test_staffing_pairs_unassigned_workers_with_pending_births_and_food(self):
         workforce = dict(idle_ids=[11], stalled_ids=[12, 13], stall_window_game_s=20)
         production = dict(centers=[dict(id=10, accepted_pending_birth_at_least=2),
                                    dict(id=20, accepted_pending_birth_at_least=None)],
                           population_room=5, villager_food_cost=50)
-        food = dict(net=-40, income_seen=60, spending_seen=100, spending_by_action={"train": 100},
+        food = dict(stock=110, workers=3, net=-40, income_seen=60, spending_seen=100, spending_by_action={"train": 100},
                     current_targets=["P50", "B56", "F70"], recently_rejected_targets=["F70"])
-        context = staffing_context(workforce, production, dict(window_game_s=30, resources={"food": food}), ["P50"])
+        wood = dict(stock=3200, workers=23, net=160, current_targets=["W90"])
+        allocation = dict(window_game_s=30, resources={"food": food, "wood": wood})
+        context = staffing_context(workforce, production, allocation, ["P50"])
         self.assertEqual(context["waiting_for_work"], 3)
         self.assertEqual(context["pending_births_at_least"], 2)
         self.assertEqual(context["centers_with_unknown_pending_births"], [20])
         self.assertEqual(context["food_window"]["training_spent_confirmed"], 100)
-        self.assertEqual(context["current_gather_targets"], {"food": ["B56"]})
+        self.assertEqual(context["current_gather_targets"], {"food": ["B56"], "wood": ["W90"]})
+        self.assertEqual(context["resource_balance"], {"food": {"stock": 110, "net": -40, "workers": 3},
+                                                       "wood": {"stock": 3200, "net": 160, "workers": 23}})
+        prompt = feudal_prompt(sample(30), [], {}, [], None, allocation=dict(allocation, staffing=context))
+        self.assertLess(prompt.index('"resource_balance"'), prompt.index('"resources"'))
 
     def test_economy_distinguishes_old_jobs_from_confirmed_sources_and_tracks_transfer(self):
         deer = dict(entity(51, "hunt", food=40), predator=False)

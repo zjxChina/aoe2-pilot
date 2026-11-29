@@ -128,7 +128,7 @@ def food_context(snapshot, samples, commands, actionable, *, camera_steps=None):
     for kind in FOOD_KINDS:
         known = snapshot.records(kind).values()
         rows = [row for row in known if row["id"] in actionable and row["food"] > 0]
-        wild_food[kind] = dict(targets=len(rows), remaining=sum(row["food"] for row in rows))
+        wild_food[kind] = dict(targets=len(rows), remaining=sum(row["food"] for row in rows) if rows else None)
         for row in rows:
             risky = kind == "hunt" and row.get("predator") and row.get("life_state") != "dead"
             entry = dict(target=f"{LABELS[kind]}{row['id']}", kind=kind, remaining=row["food"])

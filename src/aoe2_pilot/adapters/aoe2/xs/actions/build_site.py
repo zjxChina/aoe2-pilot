@@ -10,11 +10,12 @@ from .building_space import existing_delivery, footprint_bounds, footprint_relat
 from ..bridge.xs_bridge import CASTLE_BUILDINGS, RESOURCES
 from .action_protocol import entity_reference, parse_decision
 from .action_feedback import ActionCheckError
-from ..observation.game_observation import RESOURCE_QUANTITY, map_point_visible
-from ..observation.work_area import WORK_AREAS, WORK_AREA_TILES
+from ..observation.game_observation import RESOURCE_QUANTITY, entity_in_playfield, map_point_visible
+from ..observation.work_area import WORK_AREAS, WORK_AREA_TILES, connected_trees
 
 
 AREA_BUILDINGS = {site: building for site, building in WORK_AREAS.values()}
+AREA_RESOURCES = {"lumber_camp": ("wood",), "mill": ("food",), "mining_camp": ("gold", "stone")}
 BASE_BUILDINGS = {"house", "barracks", *CASTLE_BUILDINGS}
 MAX_EDGE_TILES = 4.5
 VIEW_REACH_TILES = 17
@@ -97,9 +98,23 @@ def layout_for_point(point, building, layout):
                 crowded_edge_tiles=len(margin & occupied))
 
 
-def resource_area(building, site, anchor_id, targets, snapshot, size, work_areas):
+def service_area_option(area):
+    option = {key: area[key] for key in ("site", "tile", "state", "build_anchor", "camera_action",
+                                        "known_resources", "current_target_count") if key in area}
+    if (area.get("state") in (None, "reviewed_no_current_target")
+            and (area.get("camera_reachable") or area.get("toward"))):
+        option["camera_action"] = dict(action="camera", site=area["site"])
+    return option
+
+
+def resource_area(building, site, anchor_id, targets, snapshot, size, work_areas, known_sites=()):
     kinds = RESOURCES[building]
-    if site is not None:
+    known = next(((stock, row) for stock, row in known_sites if row["site"] == site), None)
+    if known is not None:
+        stock, area = known
+        center = area["tile"]
+        kinds = {"berries" if stock == "food" else stock}
+    elif site is not None:
         area = next((current for row in work_areas.values() for current in (row, row.get("other_area"))
                      if current is not None and current["site"] == site), None)
         if area is None:
@@ -124,11 +139,45 @@ def resource_area(building, site, anchor_id, targets, snapshot, size, work_areas
     sources = [row for row in snapshot.entities.values() if row["kind"] in kinds
                and (complete(row) if row["kind"] == "farm" else row[RESOURCE_QUANTITY[row["kind"]]] > 0)
                and dist(center, row["position"][:2]) <= WORK_AREA_TILES
-               and map_point_visible(row["position"][:2], snapshot, size)]
+               and entity_in_playfield(row, snapshot, size)]
     if not sources or (anchor_id is not None and all(row["id"] != anchor_id for row in sources)):
-        raise ActionCheckError("site_resources_unconfirmed", "指定区域没有当前画面可确认的资源，请移镜头回看该处",
-                               stage="site_resolution")
+        raise ActionCheckError("site_resources_unconfirmed", "指定区域没有当前画面可确认的资源，可移镜头回查或派单位补视野。",
+                               stage="site_resolution", details=service_area_option(area) if site is not None else None)
+    if building == "lumber_camp":
+        reported_anchor = entity_reference(known[1].get("build_anchor"), targets) if known else None
+        selected = next((row for row in sources if row["id"] == (anchor_id or reported_anchor)), None)
+        selected = selected or area_anchor(center, sources, targets)
+        group = connected_trees(sources, selected) if selected else []
+        if len(group) < 2:
+            options = [option for _, row in known_sites
+                       if (option := service_area_option(row)).get("camera_action")
+                       or (row["site"] != site and option.get("build_anchor"))]
+            raise ActionCheckError(
+                "woodline_unconfirmed", "所选区域目前只确认到散树，伐木场需要绑定当前可确认的连片树林。"
+                "可先用城镇中心交木，也可回查或另选林区。风险确认不能替代服务区证据。",
+                stage="site_resolution",
+                details={"selected_site": site, "source_ids": [row["id"] for row in sources],
+                         "resource_options": options})
+        sources = group
     return center, sources
+
+
+def area_anchor(center, sources, targets):
+    return min((row for row in sources if row["kind"] != "farm" and row["id"] in targets),
+               key=lambda row: (dist(center, row["position"][:2]), row["id"]), default=None)
+
+
+def resource_grounding(building, point, sources, snapshot):
+    positions = [row["position"][:2] for row in sources]
+    distances = [dist(point, position) for position in positions]
+    stock = "food" if building == "mill" else STOCKS[sources[0]["kind"]]
+    existing, references = existing_delivery(snapshot, stock, positions)
+    return dict(source_ids=sorted(row["id"] for row in sources), stock=stock,
+                remaining_resource=sum(row[RESOURCE_QUANTITY[row["kind"]]] for row in sources)
+                if all(row["kind"] != "farm" for row in sources) else None,
+                nearest_tiles=round(min(distances), 1), median_tiles=round(median(distances), 1),
+                existing_median_tiles=None if existing is None else round(existing, 1),
+                existing_dropoffs=references)
 
 
 def farm_view_error(snapshot, point, *, dropoff=None, stage=None):
@@ -164,15 +213,57 @@ def farm_search_options(dropoff, radius, targets, snapshot, size, occupied):
     return sorted(options, key=lambda option: (option.get("site") != dropoff["id"], "site" not in option))[:3]
 
 
-def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(), *, samples=(), farm_failures=None):
+def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(), *, samples=(), farm_failures=None,
+                       resource_report=None):
     """Resolve the selected site and pass the resulting coordinates through the regular parser."""
     if not isinstance(answer, dict) or answer.get("action") != "build":
         return None
     building, site, anchor_id = (answer.get(key) for key in ("building", "site", "resource_id"))
+    known_sites = []
+    resource_building = isinstance(building, str) and building in RESOURCES
+    purpose = answer.get("unbound_purpose")
+    if building == "mill" and purpose is not None:
+        if (purpose != "farm_area" or "site" not in answer or site is not None
+                or anchor_id is not None or answer.get("point") is None):
+            raise ActionCheckError("service_area_required",
+                                   '磨坊需要绑定可核对的采食区。计划在拟建磨坊周围造田时，才可用 point、site:null 和 unbound_purpose:"farm_area"。',
+                                   stage="site_resolution")
+        decision = parse_decision(answer, targets, map_actions=True, feudal=True)
+        return dict(decision, service_area_unbound=True, unbound_purpose=purpose)
+    if resource_building:
+        known_sites = [(stock, row) for stock in AREA_RESOURCES[building]
+                       for row in (resource_report or {}).get(stock, {}).get("sites", ())]
+        if site is None and anchor_id is None:
+            working_sites = [area for row in work_areas.values() for area in (row, row.get("other_area"))
+                             if area and area.get("dropoff_building", AREA_BUILDINGS.get(area["site"])) == building]
+            options = [service_area_option(row) for row in (*working_sites, *(row for _, row in known_sites))]
+            message = ("磨坊须用 site 或本轮 resource_id 绑定采食区。"
+                       '计划在磨坊周围造田时可用 unbound_purpose:"farm_area"。' if building == "mill" else
+                       "伐木场和采矿营地须用 site 或本轮 resource_id 绑定服务区，用作升级前置时也一样。"
+                       "可保留原 point。如还没确认合适的资源区，可以回查，或选择另一种前置建筑。")
+            raise ActionCheckError("service_area_required", message,
+                                   stage="site_resolution", details={"resource_options": options})
+        if purpose is not None:
+            raise ValueError("unbound_purpose 仅用于没有指定服务区的磨坊。")
     if answer.get("point") is not None:
-        if site is not None or any(key in answer for key in
-                                   ("search_radius", "allow_farther_resource_site", "preserve_farm_space")):
+        if any(key in answer for key in ("search_radius", "allow_farther_resource_site", "preserve_farm_space")):
             raise ValueError("自选落点请给 point，与委托选址参数二选一")
+        if site is not None and (not resource_building or anchor_id is not None):
+            raise ValueError("只有资源建筑可以用 point 和 site 同时声明落点与服务区，请勿再给 resource_id。")
+        if resource_building and (site is not None or anchor_id is not None):
+            decision = parse_decision(answer, targets, map_actions=True, feudal=True)
+            center, sources = resource_area(building, site, decision["resource_id"], targets, snapshot, size,
+                                            work_areas, known_sites)
+            anchor = area_anchor(center, sources, targets) if site is not None else targets[decision["resource_id"]]
+            if anchor is None and building != "mill":
+                raise ActionCheckError("site_resources_unconfirmed", "这片资源区没有当前可用的锚点，请重新观察。")
+            if anchor is not None:
+                decision.update(resource_id=anchor["id"], resource=anchor["kind"])
+            if site is not None:
+                decision["site"] = site
+            decision["site_grounding"] = dict(site=site, region=list(center), explicit_point=True,
+                                               **resource_grounding(building, decision["point"], sources, snapshot))
+            return decision
         return None
     if site is None and anchor_id is None:
         return None
@@ -212,7 +303,7 @@ def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(
             anchor_id = entity_reference(anchor_id, targets)
             if anchor_id is None:
                 raise ValueError("找空地需要该建筑对应的当前资源 ID 或画面标签")
-        center, sources = resource_area(building, site, anchor_id, targets, snapshot, size, work_areas)
+        center, sources = resource_area(building, site, anchor_id, targets, snapshot, size, work_areas, known_sites)
 
     occupied = occupied_tiles(snapshot, placements)
     recent_obstacles = recent_resource_obstacles(snapshot, samples) if building in EXTRA_OCCUPANCY_BUILDINGS else ()
@@ -293,10 +384,10 @@ def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(
 
     _, score, point = min(candidates)
     if sources and anchor_id is None:
-        nearby = [row for row in sources if row["kind"] != "farm" and row["id"] in targets]
-        anchor_id = min(nearby, key=lambda row: (dist(point, row["position"][:2]), row["id"]))["id"] if nearby else None
-        if anchor_id is None and building != "mill":
-            raise ValueError("当前没有可供复核的区域资源，请用新画面确认该区域。")
+        anchor = area_anchor(center, sources, targets)
+        if anchor is None and building != "mill":
+            raise ActionCheckError("site_resources_unconfirmed", "这片资源区没有当前可用的锚点，请重新观察。")
+        anchor_id = anchor["id"] if anchor else None
     resolved = parse_decision(dict(answer, point=list(point), resource_id=anchor_id), targets,
                               map_actions=True, feudal=True)
     grounding = dict(site=site, region=list(center), candidate_count=len(candidates), search_radius=radius,
@@ -305,22 +396,16 @@ def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(
     if prior:
         grounding["previous_attempt"] = dict(status=prior["state"], game_s=prior.get("last_sent_game_s"),
                                              observed_obstacles=prior.get("known_obstacles", []))
+    if resource_building and site is not None:
+        resolved["site"] = site
     if builder:
         grounding["preserve_farm_space"] = preserve_farm_space
         grounding["layout"] = dict(layout_for_point(point, building, layout), builder_tiles=round(score[2], 1))
     elif chosen_dropoff:
         grounding["dropoff"] = farm_dropoff(point, chosen_dropoff)
     else:
-        proposed_median, nearest, _ = score
-        stock = "food" if building == "mill" else STOCKS[sources[0]["kind"]]
-        existing, references = existing_delivery(snapshot, stock, source_points)
-        grounding.update(source_ids=sorted(row["id"] for row in sources), stock=stock,
-                         near_edge_preference=prefer_near, farther_candidates=farther_candidates,
-                         remaining_resource=sum(row[RESOURCE_QUANTITY[row["kind"]]] for row in sources)
-                         if all(row["kind"] != "farm" for row in sources) else None,
-                         nearest_tiles=round(nearest, 1), median_tiles=round(proposed_median, 1),
-                         existing_median_tiles=None if existing is None else round(existing, 1),
-                         existing_dropoffs=references)
+        grounding.update(resource_grounding(building, point, sources, snapshot),
+                         near_edge_preference=prefer_near, farther_candidates=farther_candidates)
     resolved["site_grounding"] = grounding
     return resolved
 

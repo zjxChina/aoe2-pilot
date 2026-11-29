@@ -2,7 +2,7 @@
 
 from collections import Counter
 from itertools import pairwise
-from math import dist
+from math import dist, floor
 
 from ..trials.build_evidence import DROP_OFFS, STOCKS, complete, deposit
 from ..bridge.xs_bridge import available_worker
@@ -16,6 +16,20 @@ DELIVERY_HISTORY_GAME_S = 100
 CAMERA_REACH_TILES = 17
 WORK_AREAS = {"wood": ("W1", "lumber_camp"), "food": ("F1", "mill"),
               "gold": ("gold", "mining_camp"), "stone": ("stone", "mining_camp")}
+
+
+def connected_trees(trees, anchor):
+    """Find the visible stand containing the chosen tree, using touching map tiles."""
+    by_tile = {tuple(map(floor, row["position"][:2])): row for row in trees}
+    origin = tuple(map(floor, anchor["position"][:2]))
+    remaining = set(by_tile) - {origin}
+    group = [origin]
+    for x, y in group:
+        neighbors = [(x + dx, y + dy) for dx in (-1, 0, 1) for dy in (-1, 0, 1)
+                     if (x + dx, y + dy) in remaining]
+        group.extend(neighbors)
+        remaining.difference_update(neighbors)
+    return [by_tile[tile] for tile in group]
 
 
 def unseen_sources(snapshot, recent, known, resource):
@@ -99,18 +113,20 @@ def resource_work_area(snapshot, samples, actionable, previous=None, *, resource
                       if (evidence := deposit(recent, building, resource, recent[0].game_s, worker_ids=workers,
                                               source_ids=local_sources, newest_first=True)) is not None]
         delivery = max(deliveries, key=lambda row: row["game_s"], default=None)
-        visible = sorted(ident for ident in local_sources & actionable if ident in snapshot.entities)
+        observed = local_sources & snapshot.entities.keys()
+        visible = sorted(observed & actionable)
         remaining = Counter()
-        for ident in visible:
+        for ident in sorted(observed):
             row = snapshot.entities[ident]
             quantity = RESOURCE_QUANTITY.get(row["kind"])
-            if quantity is not None:
+            if quantity is not None and row[quantity] >= 0:
                 remaining[row["kind"]] += row[quantity]
         area = dict(site=site_id, resource=resource, tile=point, worker_ids=sorted(workers),
                     on_site_worker_ids=sorted(local_workers), off_site_worker_ids=sorted(workers.keys() - local_workers),
                     work_sources=dict(sorted(Counter(workers.values()).items())),
                     last_seen_game_s=max(sources[ident][0] for ident in group),
-                    current_resource_ids=visible, current_resource_remaining=dict(remaining),
+                    current_resource_ids=visible, observed_resource_count=len(observed),
+                    current_resource_remaining=dict(remaining),
                     dropoff_building=building, dropoff_wood_cost=cost, can_afford_dropoff=snapshot.wood >= cost,
                     camera_reachable=all(abs(a - b) <= CAMERA_REACH_TILES for a, b in zip(point, snapshot.camera)))
         if resource in ("gold", "stone"):

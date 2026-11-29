@@ -3,7 +3,7 @@
 TRACKED_ACTIONS = ("train", "cancel_villager", "gather", "assign_farm", "build",
                    "research_feudal", "research_castle", "camera")
 ACTION_PARAMETERS = ("actors", "actor", "resource", "resource_id", "building", "point", "site", "direction",
-                     "reassign", "training_intent")
+                     "reassign", "training_intent", "additional_market_purpose", "unbound_purpose")
 
 
 class ActionCheckError(ValueError):

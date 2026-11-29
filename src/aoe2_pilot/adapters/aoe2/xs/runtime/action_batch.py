@@ -5,11 +5,14 @@ from ..actions.action_protocol import require_decision_action
 
 MAX_BATCH_ACTIONS = 3
 BATCH_ACTIONS = {"gather", "assign_farm", "build", "train", "research_feudal", "research_castle", "scout", "camera"}
+OPENING_ACTIONS = BATCH_ACTIONS | {"auto_scout", "cancel_villager", "observe"}
 
 
 def decision_actions(answer, *, allow_batch=False):
     action = require_decision_action(answer)
     if action != "batch":
+        if allow_batch and action not in OPENING_ACTIONS:
+            raise ValueError(f"未知动作 {action!r}，请提交本轮支持的动作或 observe。")
         return (answer,)
     if not allow_batch:
         raise ValueError("当前模式不支持批次，请提交单条动作。")

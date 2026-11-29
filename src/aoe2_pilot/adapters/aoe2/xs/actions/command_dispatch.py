@@ -7,10 +7,10 @@ from ..trials.feudal_goal import REJECTIONS as RESEARCH_REJECTIONS
 from ..observation.game_observation import RESOURCE_QUANTITY, mark_site
 from ..observation.production import town_center_targets, training_conditions
 from .action_feedback import ActionCheckError
-from .map_action_checks import REJECTIONS, check_villager_travel
+from .map_action_checks import REJECTIONS, check_villager_travel, require_available_worker
 from ..trials.records import append
 from ..bridge.transport import publish
-from ..bridge.xs_bridge import ACCEPTED_CODES, INBOX, MAP_RESOURCES, available_worker, encode
+from ..bridge.xs_bridge import ACCEPTED_CODES, INBOX, MAP_RESOURCES, encode
 
 
 ACCEPTED_FEEDBACK = {
@@ -88,10 +88,7 @@ def command_from(decision, observed, current):
         validate_farm_gather(target["id"], decision["actors"], current, observed)
     reassign = decision.get("reassign", False)
     for actor in decision["actors"]:
-        old = observed.entities.get(actor)
-        latest = current.entities.get(actor)
-        if not old or not latest or not all(available_worker(row, reassign) for row in (old, latest)):
-            raise ActionCheckError("worker_unavailable", f"Worker {actor} is not confirmed idle")
+        require_available_worker(actor, observed, current, reassign)
     check_villager_travel(decision, current, target["position"])
     return 5 if reassign else 1
 

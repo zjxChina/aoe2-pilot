@@ -103,6 +103,25 @@ class XSBridgeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "本轮己方城镇中心"):
             parse_decision({"action": "train", "target": 99}, {})
 
+    def test_observation_can_retry_once_without_writing_gameplay_orders(self):
+        with TemporaryDirectory() as directory:
+            profile = Path(directory)
+            collector = Collector(profile, 42, profile / "log")
+            recent = replace(sample(8), view_scope="focused")
+            calls = []
+
+            def respond(path, data):
+                _, _, request, target, _ = VIEW_PACKET.unpack(data)
+                self.assertEqual((path, target), (collector.view_path, 51))
+                calls.append(request)
+                if len(calls) == 2:
+                    collector._samples.append(replace(recent, view_request=request))
+
+            with patch("aoe2_pilot.adapters.aoe2.xs.bridge.xs_bridge.publish", side_effect=respond):
+                self.assertEqual(collector.request_view(timeout=0.5, target=51).view_request, 2)
+            self.assertEqual(calls, [1, 2])
+            self.assertFalse((profile / INBOX).exists())
+
     def test_gather_checks_resource_in_the_focused_response(self):
         tree = entity(51, "wood", wood=100)
         worker = entity(11)
@@ -149,7 +168,7 @@ class XSBridgeTests(unittest.TestCase):
         decision = parse_decision({"action": "gather", "actors": [11, 12], "target": 51}, observed.entities)
         self.assertEqual(command_from(decision, observed, observed), 1)
         latest = sample(5, entity(11, action=613, target=52), entity(12), tree)
-        with self.assertRaisesRegex(ValueError, "11 is not confirmed idle"):
+        with self.assertRaisesRegex(ValueError, "村民 11 未确认空闲.*reassign:true"):
             command_from(decision, observed, latest)
 
     def test_new_worker_is_available_on_the_first_observation_after_birth(self):
@@ -157,7 +176,7 @@ class XSBridgeTests(unittest.TestCase):
         before = sample(4, entity(11), tree)
         current = sample(5, entity(11), entity(42), tree)
         decision = parse_decision({"action": "gather", "actors": [42], "target": 51}, current.entities)
-        with self.assertRaisesRegex(ValueError, "42 is not confirmed idle"):
+        with self.assertRaisesRegex(ValueError, "村民 42 在游戏 4 秒的校验观察中不可用"):
             command_from(decision, before, current)
         self.assertEqual(command_from(decision, current, current), 1)
 

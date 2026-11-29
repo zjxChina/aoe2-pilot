@@ -26,6 +26,7 @@ def main(argv=None):
     play_parser.add_argument("--model-seconds", type=float, help="Wall-clock timeout per model decision")
     play_parser.add_argument("--listen-wait", type=float, help="Wall-clock wait for the game to connect")
     play_parser.add_argument("--window-title", default="Age of Empires II: Definitive Edition")
+    play_parser.add_argument("--window-handle", type=int, help="Use this window when the title matches multiple windows")
     play_parser.add_argument("--provider", choices=("deepseek", "openai-compatible"), default="deepseek",
                              help="Model API (default: deepseek)")
     play_parser.add_argument("--api-base-url", help="Base URL for an OpenAI-compatible Chat Completions API")
@@ -41,7 +42,7 @@ def main(argv=None):
     play_parser.add_argument("--resume", action="store_true", help="Continue this live match and log")
     play_parser.add_argument("--post-feudal-game-seconds", type=int,
                              help="Continue a resumed Feudal match for this many in-game seconds")
-    play_parser.set_defaults(window_handle=None, window_wait=3, wgc_timeout=6, capture_backend="wgc")
+    play_parser.set_defaults(window_wait=3, wgc_timeout=6, capture_backend="wgc")
     audit_parser = modes.add_parser("audit")
     audit_parser.add_argument("directory", type=Path)
     audit_trial = audit_parser.add_mutually_exclusive_group(required=True)

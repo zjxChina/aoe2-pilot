@@ -8,6 +8,7 @@ from aoe2_pilot.adapters.aoe2.xs.trials.feudal_goal import feudal_prompt
 from aoe2_pilot.adapters.aoe2.xs.observation.food_transition import food_context, food_status, update_food_plan
 from aoe2_pilot.adapters.aoe2.xs.observation.resource_ledger import resource_ledger
 from aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch import command_from
+from aoe2_pilot.adapters.aoe2.xs.actions.action_feedback import ActionCheckError
 from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
 from aoe2_pilot.adapters.aoe2.xs.observation.workforce import dispatch_descriptions, resource_allocation, workforce_context
 from xs_fixtures import entity, sample
@@ -50,6 +51,19 @@ class FoodTransitionTests(unittest.TestCase):
         self.assertEqual(assignments[45], dict(state="uncertain", workers=[], possible_workers=[22]))
         with self.assertRaisesRegex(ValueError, "无法确认空置"):
             command_from(order, occupied, delivering)
+
+    def test_farm_rejection_reports_the_observed_target_state(self):
+        farm = dict(entity(45, "farm"), build_points=15, required_points=15, hit_points=480, max_hit_points=480)
+        worker = entity(21)
+        occupied = full(10, farm, worker, entity(22, target=45))
+        building = full(10, dict(farm, build_points=2, hit_points=10), worker)
+        answer = dict(action="gather", actors=[21], target="P45")
+        for snapshot, code in ((occupied, "farm_occupied"), (building, "farm_under_construction")):
+            with self.subTest(code=code):
+                with self.assertRaises(ActionCheckError) as rejected:
+                    parse_decision(answer, snapshot.entities, feudal=True, farm_states=farm_assignments(snapshot))
+                self.assertEqual(rejected.exception.reason_code, code)
+                self.assertEqual(rejected.exception.details["farm"]["id"], 45)
 
     def test_farm_action_takes_one_villager_and_only_an_offered_farm(self):
         farm = dict(entity(45, "farm"), build_points=15, required_points=15, hit_points=480, max_hit_points=480)

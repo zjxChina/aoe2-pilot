@@ -149,9 +149,10 @@ class WorkAreaTests(unittest.TestCase):
     def test_secondary_site_can_be_selected_without_changing_the_main_group(self):
         near = entity(51, "wood", wood=100, position=(30.5, 30.5, 0))
         far = entity(52, "wood", wood=100, position=(40.5, 30.5, 0))
+        neighbor = entity(53, "wood", wood=100, position=(41.5, 30.5, 0))
         workers = [entity(11, target=51), entity(12, target=51), entity(13, target=52)]
-        view = replace(sample(15, near, far, *workers), camera=(35, 30, 0))
-        area = resource_work_area(view, [], {51, 52}, resource="wood")
+        view = replace(sample(15, near, far, neighbor, *workers), camera=(35, 30, 0))
+        area = resource_work_area(view, [], {51, 52, 53}, resource="wood")
         self.assertEqual(area["assigned_count"], 3)
         self.assertEqual(area["worker_ids"], [11, 12])
         self.assertEqual(area["outside_main_worker_ids"], [13])
