@@ -18,7 +18,7 @@ from ..observation.economy_knowledge import knowledge_choice
 from ..observation.action_evidence import action_facts
 from ..trials.smoke_trial import evaluate, smoke_prompt
 from .knowledge_decision import KnowledgeDecision
-from .action_batch import decision_actions, run_batch
+from .action_batch import action_id, decision_actions, run_batch
 
 
 def window_matches(first, current):
@@ -405,7 +405,6 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                 else:
                     answer = model.ask(images=images, prompt=prompt, timeout_seconds=model_budget, record_usage=record)
                 model_timeouts = 0
-                actions = decision_actions(answer, allow_batch=feudal_trial)
             except (ValueError, RuntimeError, TimeoutError) as error:
                 previous_error = f"{type(error).__name__}: {error}"
                 append(log, dict(turn=turn, frame=frame.frame_id, game_s=observed.game_s, answer=answer,
@@ -419,11 +418,11 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                         stop = "model_timeout"
                         break
                 continue
-            if answer["action"] == "observe":
-                acknowledge_staffing_review()
             if post_feudal and collector.samples()[-1].game_s >= economy_end:
                 break
-            if feudal_trial:
+            food_plan_changed = False
+            if feudal_trial and isinstance(answer, dict):
+                # Intent updates are independent of whether the proposed game actions can be sent.
                 pending_items, pending_feedback = update_pending_items(
                     answer, pending_items, pending_sites(economy_observation), turn,
                     worker_ids=observed.records("worker"))
@@ -435,8 +434,20 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                 if updated_plan != food_plan:
                     food_plan = updated_plan
                     append(log, dict(event="food_plan", turn=turn, game_s=observed.game_s, plan=food_plan))
-            else:
-                food_plan_changed = False
+            try:
+                actions, deferred = decision_actions(answer, allow_batch=feudal_trial)
+            except ValueError as error:
+                previous_error = f"{type(error).__name__}: {error}"
+                append(log, dict(turn=turn, frame=frame.frame_id, game_s=observed.game_s, answer=answer,
+                                 elapsed_s=round(time.monotonic() - requested, 3), error=previous_error))
+                if feudal_trial and isinstance(answer, dict) and answer.get("action") == "batch":
+                    recorder(answer, f"{turn}.batch")(
+                        current=collector.samples()[-1], stage="batch", reason_code="invalid_batch",
+                        message=f"整批发出 0 条动作。{error}", details={"sent_actions": 0})
+                    previous_error = None
+                continue
+            if answer["action"] == "observe":
+                acknowledge_staffing_review()
             previous_error = None
             end_run = False
             sent = []
@@ -452,6 +463,13 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                 append(log, dict(event="batch_decision", turn=turn, frame=frame.frame_id, game_s=observed.game_s,
                                  batch=answer, elapsed_s=round(time.monotonic() - requested, 3)))
             run_batch(actions, turn, execute_step, skip_step)
+            if deferred:
+                unsent = [dict(action_id=action_id(turn, index), delivery="not_sent", proposal=request)
+                          for index, request in enumerate(deferred, len(actions) + 1)]
+                recorder(answer, f"{turn}.batch")(
+                    current=collector.samples()[-1], stage="batch", reason_code="batch_budget_exceeded",
+                    message="以下动作超出本轮执行预算，未发送。可根据新观察重提仍需要的动作。",
+                    details=dict(max_actions=len(actions), unsent_actions=unsent))
             if feudal_trial and choices:
                 last_model_choice = choices
             if end_run:

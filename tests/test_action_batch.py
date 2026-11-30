@@ -36,17 +36,38 @@ class ActionBatchTests(TestCase):
 
     def test_batch_order_and_observation_boundary(self):
         answers = [dict(action="gather"), dict(action="build"), dict(action="camera")]
-        actions = decision_actions(dict(action="batch", actions=answers), allow_batch=True)
+        actions, deferred = decision_actions(dict(action="batch", actions=answers), allow_batch=True)
+        self.assertEqual(deferred, ())
         execute = Mock(side_effect=[None, None, "camera_requires_new_view"])
         skipped = Mock()
         run_batch(actions, 171, execute, skipped)
         self.assertEqual([call.args for call in execute.call_args_list],
                          list(zip(answers, ["171.1", "171.2", "171.3"])))
         skipped.assert_not_called()
-        for bad in ([answers[2], answers[0]], [answers[0]] * 4, [dict(action="cancel_villager")]):
+        for bad in ([answers[2], answers[0]], [], [dict(action="cancel_villager")]):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 decision_actions(dict(action="batch", actions=bad), allow_batch=True)
-        self.assertEqual(decision_actions(answers[0], allow_batch=True), (answers[0],))
+        self.assertEqual(decision_actions(answers[0], allow_batch=True), ((answers[0],), ()))
+
+    def test_batch_budget_preserves_order_and_defers_the_rest(self):
+        first = [dict(action="build", building="farm"), dict(action="build", building="farm"),
+                 dict(action="build", building="mining_camp")]
+        rest = [dict(action="gather", target="G27326"), None]
+        actions, deferred = decision_actions(dict(action="batch", actions=[*first, *rest]), allow_batch=True)
+        self.assertEqual(actions, tuple(first))
+        self.assertEqual(deferred, tuple(rest))
+        execute = Mock(return_value=None)
+        skipped = Mock()
+        run_batch(actions, 122, execute, skipped)
+        self.assertEqual([call.args for call in execute.call_args_list],
+                         list(zip(first, ["122.1", "122.2", "122.3"])))
+        skipped.assert_not_called()
+
+        camera = dict(action="camera")
+        actions, deferred = decision_actions(dict(action="batch", actions=[*first[:2], camera, *rest]),
+                                            allow_batch=True)
+        self.assertEqual(actions[-1], camera)
+        self.assertEqual(deferred, tuple(rest))
 
     def test_uncertain_receipt_leaves_remaining_steps_unattempted(self):
         actions = [dict(action="train"), dict(action="build"), dict(action="camera")]

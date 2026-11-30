@@ -81,9 +81,9 @@ def farm_job_context(view, staffing, construction):
                                     if state["state"] == "under_construction"],
                 pending_foundations=sum(row["building"] == "farm" and row["state"] == "sent_pending"
                                         for row in construction))
-    if staffing["open_farm_ids"] or staffing["current_gather_targets"]["food"]:
-        return jobs
     snapshot = view.snapshot
+    if snapshot.farm_available is not True and (staffing["open_farm_ids"] or staffing["current_gather_targets"]["food"]):
+        return jobs
     cost = snapshot.building_cost("farm")
     build = dict(unlocked=snapshot.farm_available, wood=snapshot.wood, wood_cost=cost, dropoff_sites=[])
     if (build["unlocked"] is True and build["wood"] >= cost
@@ -213,7 +213,8 @@ def prepare_feudal_prompt(view, context, evidence, commands, previous_error, *,
     report = context.allocation["resource_report"]
     dropoff_resources = dropoff_focus(report, context.work_areas, pending_site_review)
     comparisons = dropoff_comparisons(report, context.work_areas, dropoff_resources,
-                                      resources=allocation["resources"], research_costs=research_costs)
+                                      resources=allocation["resources"], research_costs=research_costs,
+                                      snapshot=observed)
     mine_review = mining_survey_feedback(view, report, commands)
     cards = select_economy_cards(last_model_choice, search_intent=search_intent,
                                  dropoff_resources=dropoff_resources,

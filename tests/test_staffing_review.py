@@ -291,9 +291,10 @@ class StaffingReviewTests(unittest.TestCase):
     def test_visible_farm_opportunity_joins_known_gaps_and_pending_jobs(self):
         center = entity(99, "town_center", position=(20, 20, 0))
         worker = entity(11, position=(21, 21, 0))
+        berries = entity(21, "berries", position=(24, 22, 0), food=20)
         farm = dict(entity(50, "farm", position=(23.5, 24.5, 0)), build_points=5,
                     required_points=15, hit_points=50, max_hit_points=480)
-        snapshot = replace(sample(20, center, worker, farm, wood=90), camera=(20, 20, 0),
+        snapshot = replace(sample(20, center, worker, farm, berries, wood=90), camera=(20, 20, 0),
                            farm_available=True, building_wood_costs={"farm": 75})
         accepted = dict(action="build", building="farm", target=50, point=[16.5, 20.5], game_s=18,
                         actors=[11], code=4, sequence=1)
@@ -309,6 +310,7 @@ class StaffingReviewTests(unittest.TestCase):
                 allocation = dict(context.allocation, comparison=comparison)
                 staffing = allocation["staffing"]
                 self.assertEqual(staffing["open_farm_ids"], [])
+                self.assertIn("B21", staffing["current_gather_targets"]["food"])
                 jobs = staffing["farm_jobs"]
                 self.assertEqual((jobs["under_construction"], jobs["pending_foundations"]), (["P50"], 1))
                 prompt = feudal_prompt(current, (), {}, [], None, allocation=allocation, include_instructions=False)
@@ -434,11 +436,13 @@ class StaffingReviewTests(unittest.TestCase):
 
         collector.request_view.side_effect = capture_view
         collector.samples.side_effect = lambda: list(history)
+        food_plan = {"purpose": "接续食物收入", "next_step": "回看磨坊旁田位", "review_when": "本批过后"}
         model = Mock()
         model.ask.side_effect = [
             {"action": "observe"},
             ModelError("model_timeout", "test timeout"),
-            {"action": "invalid_action"},
+            {"action": "batch", "actions": [], "food_plan": food_plan,
+             "pending_items": [{"status": "active", "purpose": "安排原采果者", "next_step": "核对田位"}]},
             {"action": "train"},
             {"action": "observe"},
             {"action": "observe"},
@@ -459,9 +463,18 @@ class StaffingReviewTests(unittest.TestCase):
             result = play(args, collector, model, start, time.monotonic() + 30, initial={11})
             events = [json.loads(line) for line in (output / "actions.jsonl").read_text(encoding="utf-8").splitlines()]
         self.assertEqual(result["status"], "turn_budget")
-        self.assertEqual([call.kwargs["prompt"].count("本轮分工复核") for call in model.ask.call_args_list],
+        prompts = [call.kwargs["prompt"] for call in model.ask.call_args_list]
+        self.assertEqual([prompt.count("本轮分工复核") for prompt in prompts],
                          [0, 1, 1, 1, 1, 0])
         self.assertEqual([row["turn"] for row in events if row.get("event") == "staffing_review_delivered"], [5])
+        rejection = next(row for row in events if row.get("reason_code") == "invalid_batch")
+        self.assertEqual((rejection["turn"], rejection["delivery"], rejection["receipt_status"]),
+                         (3, "not_sent", "not_applicable"))
+        self.assertEqual(rejection["details"], dict(sent_actions=0))
+        self.assertEqual(result["commands"], [])
+        self.assertIn("整批发出 0 条动作", prompts[3])
+        self.assertIn("回看磨坊旁田位", prompts[3])
+        self.assertIn("安排原采果者", prompts[3])
 
     def test_resume_keeps_pending_deliveries_and_restores_acknowledgment(self):
         tracker = StaffingReview()

@@ -28,7 +28,7 @@ ECONOMY_GOAL = "你是游戏 Agent，操作《帝国时代 II：决定版》蓝�
 RESEARCH_TOOL = ('\n{"action":"research_feudal","target":城镇中心编号,"reason":"依据"}。target 从本轮 town_center_production.centers 取 tag 或 id。'
                  'research_available 为 true 时才可尝试，游戏正常扣费和计时。')
 TOOLS = """\n每轮只返回一个JSON对象。action 是本轮请求执行的操作，reason 用一句话解释同一个决定，批次内逐项适用。决定等待时用 observe；以后再做的事可写进待办，由你在后续轮次决定是否下令。工具：
-需要连续执行当前视野中已经明确的独立操作时，可提交 {"action":"batch","actions":[一到三条完整动作]}，按你给的顺序逐条发令。不同村民的派工和建造可以一起提交。同一个村民或斥候本批只分配一次。后项不能依赖前项尚未完成的施工、出生或研发。camera 只能是最后一条；需要去新视野继续的事项写入待办。observe、auto_scout 和取消村民单独提交。
+需要连续执行当前视野中已经明确的独立操作时，可提交 {"action":"batch","actions":[一到三条完整动作]}，按你给的顺序逐条发令。每轮只处理前三条，超出的动作会逐条反馈为未发送。不同村民的派工和建造可以一起提交。同一个村民或斥候本批只分配一次。后项不能依赖前项尚未完成的施工、出生或研发。camera 只能是本轮执行的最后一条；需要去新视野继续的事项写入待办。observe、auto_scout 和取消村民单独提交。
 {"action":"gather","actors":[村民ID],"resource":"food","target":"B10352","reassign":true,"reason":"依据"}。用于野生食物、木材、黄金和石料。resource 可省略，也可写与目标匹配的资源大类或具体类型。target 从本轮 current_targets 选标签，标注图只画其中一部分编号，approx_screen 提供画面坐标。每次最多发6人。整组改派可列出按优先顺序排列的完整名单。dispatch 记录请求、已发送和未发送的人选以及游戏回执。未发送的人由你在新画面重新决定。reassign 表示明确改派当前工作。
 {"action":"build","building":"mill","actors":[一名村民ID],"point":[地图X,地图Y],"reason":"依据"}。建筑可选 mill、lumber_camp、mining_camp、house、barracks、farm。资源建筑的服务区见下一条。木材费用见 costs.building_wood。用原图选空地，用标注图白色十字确认中心坐标，允许半格。build 改变施工者的工作。房屋与资源营地占2×2格，兵营和农田3×3格。
 伐木场、采矿营地、磨坊须用本轮 resource_id 或 site 绑定要服务的资源区，即使用作升级前置也需要绑定。伐木场要确认连片树林，单株或不相连的散树可继续采集，但不能当作林区绑定。采矿营地可绑定当前矿点及其所在矿区。site 可用 resource_report 的区域编号或本轮工作区 F1、F2、W1、gold、stone。工作区编号会随分工变化，继续建设前要核对实际区域。可同时给 point 自选落点，也可省略 point 让工具找空地。只知道历史位置时先回查或补视野。磨坊若用于在周围发展农田，可给 point、site:null 和 unbound_purpose:"farm_area"，在 reason 写明准备在哪里造田，先复核周围空间和已有交粮点。
@@ -464,6 +464,8 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
         decision_focus += ("\n分别判断升级库存和已有工人的交付安排。research_budget 只核对当前未支付的升级费用。"
                            "库存够用时，仍可单独评估现有工人会在该区工作多久、现在往哪里交、"
                            "以及建新交付点的花费和其他木材用途，再决定维持、建造或另行安排。"
+                           "visible_sites 也列出还没有人开采的当前资源区、已确认余量和最近的兼容交付点。"
+                           "如决定新建，可用该项的 building 和 site 委托选址，具体落点以选址结果为准。"
                            "current_delivery 区分本区已到场人数和已分配人数。交付距离是直线估计，"
                            "observed_delivery 有交付记录，nearest_estimate 只表示最近的交付点。"
                            "delivery_history 按建筑统计本区现有人手在最近采样窗口内获证的交付。"

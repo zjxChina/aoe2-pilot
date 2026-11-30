@@ -6,7 +6,7 @@ from math import dist, floor
 from ..actions.building_space import finished_dropoffs
 from ..bridge.xs_bridge import LABELS, STOCK_BY_SOURCE
 from .game_observation import RESOURCE_QUANTITY, map_point_visible
-from .work_area import CAMERA_REACH_TILES, MIN_FOREST_TREES, WORK_AREA_TILES, connected_trees
+from .work_area import CAMERA_REACH_TILES, MIN_FOREST_TREES, WORK_AREAS, WORK_AREA_TILES, connected_trees
 
 
 def mining_survey_feedback(view, report, commands):
@@ -83,12 +83,12 @@ def dropoff_focus(report, work_areas, review=None):
     return focus
 
 
-def dropoff_comparisons(report, work_areas, focus, *, resources=None, research_costs=None):
-    """Present unpaid research costs and current delivery evidence independently."""
+def dropoff_comparisons(report, work_areas, focus, *, resources=None, research_costs=None, snapshot=None):
+    """Present visible resource sites alongside current delivery and unpaid research costs."""
     resources = resources or {}
     research_costs = research_costs or {}
     comparisons = {}
-    for stock in sorted(focus | work_areas.keys() | research_costs.keys()):
+    for stock in sorted(focus | work_areas.keys() | research_costs.keys() | report.keys()):
         area = work_areas.get(stock)
         sites = report[stock]["sites"]
         work = [delivery_comparison(item, sites) for item in (area, (area or {}).get("other_area")) if item]
@@ -103,6 +103,18 @@ def dropoff_comparisons(report, work_areas, focus, *, resources=None, research_c
                                                  covered=None if shortfall is None else shortfall == 0)
         if work:
             comparison["current_delivery"] = work
+        if snapshot is not None:
+            building = WORK_AREAS[stock][1]
+            cost = snapshot.building_cost(building)
+            visible = [dict(site=site["site"], build_anchor=site["build_anchor"],
+                            current_target_count=site["current_target_count"],
+                            confirmed_remaining=site["current_remaining"],
+                            nearest_dropoff=site.get("nearest_dropoff"),
+                            new_dropoff=dict(building=building, wood_cost=cost,
+                                             can_afford_wood=snapshot.wood >= cost))
+                       for site in sites if site.get("build_anchor")]
+            if visible:
+                comparison["visible_sites"] = visible
         if alternatives:
             comparison["can_recheck"] = alternatives[:2]
         if comparison:
