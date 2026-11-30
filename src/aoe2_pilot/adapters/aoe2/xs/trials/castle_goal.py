@@ -9,10 +9,10 @@ CASTLE_GOAL = "你是《帝国时代 II：决定版》的蓝方玩家。唯一�
 CASTLE_TOOL = (
     '\n{"action":"research_castle","target":城镇中心编号,"reason":"依据"}。'
     '从本轮 town_center_production.centers 选择目标，在 castle_research_available 为 true 时可尝试。'
-    'costs 提供本局食物与黄金费用，completed 和 under_construction 帮你区分完工和在建。'
+    'research_conditions 提供本局费用及常规前置进度，能否研发以游戏状态为准。'
     'build 还支持 market（市场，4×4格）、blacksmith（铁匠铺，3×3格）、'
     'archery_range（射箭场，3×3格）、stable（马厩，3×3格）。'
-    '从 buildable_feudal_buildings 核对当前开放的类型，可以用 point 或 site 选址。'
+    'building_progress.currently_buildable 列出本轮开放的类别，可以用 point 或 site 选址。'
 )
 
 

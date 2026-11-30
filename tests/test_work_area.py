@@ -72,6 +72,40 @@ class WorkAreaTests(unittest.TestCase):
         self.assertEqual(order["site_grounding"]["source_ids"], [41])
         self.assertEqual(order["site_grounding"]["stock"], "stone")
 
+    def test_counts_each_observed_delivery_and_reports_compatible_finished_alternatives(self):
+        center = entity(10, "town_center", position=(10, 10, 0))
+        for resource, source_kind, facility in (
+                ("wood", "wood", "lumber_camp"), ("food", "berries", "mill"),
+                ("gold", "gold", "mining_camp"), ("stone", "stone", "mining_camp")):
+            with self.subTest(resource=resource):
+                source = entity(51, source_kind, position=(20, 10, 0), wood=200, food=200)
+                near = dict(entity(20, facility, position=(19, 10, 0)), build_points=30, required_points=30)
+                in_progress = dict(near, id=21, position=(18, 10, 0), build_points=5)
+                unrelated = dict(near, id=22, kind="house")
+                workers = [entity(ident, target=51, position=(11, 10, 0)) for ident in (11, 12)]
+
+                def tick(second, bank, first, second_worker):
+                    a, b = (dict(worker, secondary_target=10, **{resource: load})
+                            for worker, load in zip(workers, (first, second_worker)))
+                    state = sample(second, center, near, in_progress, unrelated, source, a, b)
+                    if resource in ("wood", "food"):
+                        return replace(state, **{resource: bank})
+                    return replace(state, minerals={resource: bank})
+
+                samples = [tick(10, 100, 10, 0), tick(11, 110, 0, 0),
+                           tick(11, 110, 0, 10), tick(11, 120, 0, 0),
+                           tick(12, 120, 10, 10), tick(13, 140, 0, 0), tick(14, 140, 10, 10)]
+                # A stock increase of ten cannot corroborate both workers unloading ten each.
+                now = tick(15, 150, 0, 0)
+                future = tick(16, 170, 0, 0)
+                area = resource_work_area(now, [*samples, future], {51}, resource=resource)
+                self.assertEqual(area["confirmed_delivery"]["game_s"], 13)
+                work = dropoff_comparisons({resource: {"sites": []}}, {resource: area}, set())[resource]["current_delivery"][0]
+                self.assertEqual(work["delivery_history"], dict(window_game_s=100, by_dropoff=[dict(
+                    id=10, kind="town_center", delivery_count=3, worker_ids=[11, 12],
+                    first_game_s=11, last_game_s=13, observed_span_game_s=2)]))
+                self.assertEqual(work["nearest_other_dropoffs"], [dict(id=20, kind=facility, straight_tiles=1.0)])
+
     def test_offscreen_wood_workers_remain_visible_as_a_revisit_option(self):
         center = entity(10, "town_center", position=(31, 30, 0))
         visible_tree = entity(50, "wood", wood=100, position=(42.5, 29.5, 0))

@@ -119,6 +119,10 @@ def delivery_comparison(area, sites):
                 current_target_count=len(area["current_resource_ids"]))
     if dropoff is not None:
         info["distance_basis"] = "observed_delivery" if delivery else "nearest_estimate"
+    if history := area.get("delivery_history"):
+        info["delivery_history"] = history
+    if alternatives := area.get("nearest_other_dropoffs"):
+        info["nearest_other_dropoffs"] = alternatives
     if "dropoff_building" in area:
         info["new_dropoff"] = dict(building=area["dropoff_building"], wood_cost=area.get("dropoff_wood_cost"),
                                    can_afford_wood=area.get("can_afford_dropoff"))

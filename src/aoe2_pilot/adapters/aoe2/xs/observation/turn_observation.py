@@ -222,8 +222,10 @@ def prepare_feudal_prompt(view, context, evidence, commands, previous_error, *,
     action_feedback = observed_action_feedback(view, context, commands, action_feedback, samples=samples)
     action_summary = recent_action_summary(commands, action_feedback, decision_reasons)
     stage = prerequisite_stage(observed, post_feudal=post_feudal, castle_trial=castle_trial)
-    building_progress = (prerequisite_building_progress(stage, owned_buildings, context.construction, action_summary)
-                         if stage else None)
+    building_progress = (prerequisite_building_progress(
+        stage, owned_buildings, context.construction, action_summary,
+        buildable=observed.buildable_castle_buildings if stage == "castle" else None,
+    ) if stage else None)
     review = (staffing_review.observe(observed, allocation, context.production, action_summary, turn=turn, samples=samples)
               if staffing_review is not None else {})
     sites = pending_sites(context)

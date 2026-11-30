@@ -157,10 +157,11 @@ class BuildSiteTests(unittest.TestCase):
         self.assertEqual(checked["resource_options"], [dict(choice, stock="wood")])
         self.assertFalse(needs_site_review(checked, checked, True))
         feedback = site_review_feedback(checked)
-        self.assertIn("accept_site_tradeoff", feedback)
+        self.assertIn("此提案等待确认选址取舍", feedback)
+        self.assertNotIn("accept_site_tradeoff", feedback)
         self.assertIn("剩余 171", feedback)
         self.assertIn("forest-90（wood）曾见 32 个、当时余量 3200（游戏 20 秒）", feedback)
-        self.assertIn("先回查是否适合接班", feedback)
+        self.assertNotIn("先回查是否适合接班", feedback)
         self.assertIn('{"action":"camera","site":"forest-90"}', feedback)
         self.assertLess(feedback.index("曾见 32 个"), feedback.index("直线距离中位数"))
 

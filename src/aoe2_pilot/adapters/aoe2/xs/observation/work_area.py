@@ -4,9 +4,10 @@ from collections import Counter
 from itertools import pairwise
 from math import dist, floor
 
-from ..trials.build_evidence import DROP_OFFS, STOCKS, complete, deposit
+from ..trials.build_evidence import STOCKS, available_dropoff, complete, iter_deposits
 from ..bridge.xs_bridge import available_worker
 from .game_observation import RESOURCE_QUANTITY
+from .resource_ledger import carried_drops, stocks
 
 
 WORK_AREA_TILES = 6
@@ -56,6 +57,29 @@ def unseen_sources(snapshot, recent, known, resource):
     return estimates
 
 
+def reconciled_delivery_intervals(samples, resource):
+    """Require the stock increase to cover all visible unloading in a sample interval."""
+    intervals = set()
+    for index, (before, after) in enumerate(pairwise(samples)):
+        if not 0 < after.game_s - before.game_s <= 2:
+            continue
+        previous, current = stocks(before).get(resource), stocks(after).get(resource)
+        if previous is None or current is None or current <= previous:
+            continue
+        unloaded = sum(amount for _, _, amount in carried_drops(before, after, resource))
+        if 0 < unloaded <= current - previous:
+            intervals.add(index)
+    return intervals
+
+
+def summarize_deliveries(events):
+    """Count each worker once per sampled second, and report the observed span."""
+    observed = {(event["game_s"], event["worker_id"]) for event in events}
+    first, last = min(observed)[0], max(observed)[0]
+    return dict(delivery_count=len(observed), worker_ids=sorted({worker for _, worker in observed}),
+                first_game_s=first, last_game_s=last, observed_span_game_s=last - first)
+
+
 def resource_work_area(snapshot, samples, actionable, previous=None, *, resource, camera_steps=None):
     history = [sample for sample in samples if sample.game_s < snapshot.game_s] + [snapshot]
     recent = [sample for sample in history if snapshot.game_s - sample.game_s <= DELIVERY_HISTORY_GAME_S]
@@ -97,8 +121,8 @@ def resource_work_area(snapshot, samples, actionable, previous=None, *, resource
     anchor = max(groups, key=lambda ident: (sum(on_site_counts[target] for target in groups[ident]),
                                            sum(counts[target] for target in groups[ident]),
                                            len(groups[ident]), sources[ident][0]))
-    dropoffs = [row for row in snapshot.entities.values() if row["kind"] in DROP_OFFS[resource]
-                and (row["kind"] == "town_center" or complete(row))]
+    dropoffs = [row for row in snapshot.entities.values() if available_dropoff(row, resource)]
+    delivery_intervals = reconciled_delivery_intervals(recent, resource) if dropoffs else set()
     site, building = WORK_AREAS[resource]
     cost = snapshot.building_cost(building)
 
@@ -108,11 +132,18 @@ def resource_work_area(snapshot, samples, actionable, previous=None, *, resource
         local_workers = workers.keys() & on_site
         local_sources = {ident for ident, (_, row) in sources.items()
                          if dist(point, row["position"][:2]) <= WORK_AREA_TILES}
-        closest = min(dropoffs, key=lambda row: dist(point, row["position"][:2]), default=None)
-        deliveries = [evidence for building in dropoffs
-                      if (evidence := deposit(recent, building, resource, recent[0].game_s, worker_ids=workers,
-                                              source_ids=local_sources, newest_first=True)) is not None]
-        delivery = max(deliveries, key=lambda row: row["game_s"], default=None)
+        nearby = sorted(dropoffs, key=lambda row: dist(point, row["position"][:2]))
+        delivery_sites = []
+        delivery = None
+        for destination in nearby:
+            confirmed = list(iter_deposits(recent, destination, resource, recent[0].game_s, worker_ids=workers,
+                                           source_ids=local_sources, newest_first=True,
+                                           interval_indices=delivery_intervals))
+            if confirmed:
+                delivery_sites.append(dict(id=destination["id"], kind=destination["kind"],
+                                           **summarize_deliveries(confirmed)))
+                if delivery is None or confirmed[0]["game_s"] > delivery["game_s"]:
+                    delivery = confirmed[0]
         observed = local_sources & snapshot.entities.keys()
         visible = sorted(observed & actionable)
         remaining = Counter()
@@ -137,9 +168,13 @@ def resource_work_area(snapshot, samples, actionable, previous=None, *, resource
                                                     {row["target"], row.get("secondary_target")} & dropoff_ids))
         if area_anchor in estimates:
             area["estimated_tile"] = True
-        if closest is not None:
-            area["nearest_dropoff"] = dict(id=closest["id"], kind=closest["kind"],
-                                          straight_tiles=round(dist(point, closest["position"][:2]), 1))
+        if nearby:
+            facilities = [dict(id=row["id"], kind=row["kind"], straight_tiles=round(dist(point, row["position"][:2]), 1))
+                          for row in nearby]
+            area["nearest_dropoff"] = facilities[0]
+            primary = delivery["building_id"] if delivery else facilities[0]["id"]
+            area["nearest_other_dropoffs"] = [row for row in facilities if row["id"] != primary][:2]
+        area["delivery_history"] = dict(window_game_s=DELIVERY_HISTORY_GAME_S, by_dropoff=delivery_sites)
         if delivery is not None:
             area["confirmed_delivery"] = dict(id=delivery["building_id"],
                                               kind=snapshot.entities[delivery["building_id"]]["kind"],

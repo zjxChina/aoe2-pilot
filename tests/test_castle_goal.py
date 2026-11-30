@@ -44,12 +44,18 @@ class CastleGoalTests(unittest.TestCase):
         attempt = dict(action="build", building="market", game_s=98, delivery="not_sent", reason_code="placement_pending")
         prompt = feudal_prompt(current, [], {}, [], None, castle_trial=True,
                                placements=[placement, older], action_summary=[attempt])
-        self.assertIn("按常规城堡前置，已完工类别 blacksmith，还差 1 类", prompt)
-        self.assertIn("在建且完工后可计入城堡前置的类别有 market", prompt)
-        self.assertIn("兵营本身不计入常规城堡前置", prompt)
+        self.assertNotIn("按常规城堡前置，已完工类别", prompt)
+        self.assertNotIn("在建且完工后可计入城堡前置的类别", prompt)
+        self.assertEqual(prompt.count('"distinct_types_remaining"'), 1)
+        self.assertEqual(prompt.count('"currently_buildable"'), 1)
         economy = json.loads(next(line.split("：", 1)[1] for line in prompt.splitlines()
                                   if line.startswith("当前调配表：")))
         progress = economy["research_conditions"]["building_progress"]
+        self.assertEqual(progress["completed_types"], ["blacksmith"])
+        self.assertEqual(progress["under_construction_types"], ["market"])
+        self.assertEqual(progress["distinct_types_remaining"], 1)
+        self.assertEqual(progress["currently_buildable"], ["market"])
+        self.assertEqual(economy["owned_buildings"]["completed"]["barracks"], 1)
         self.assertEqual(progress["latest_placement"], placement)
         self.assertEqual(progress["latest_attempt"]["reason_code"], "placement_pending")
 

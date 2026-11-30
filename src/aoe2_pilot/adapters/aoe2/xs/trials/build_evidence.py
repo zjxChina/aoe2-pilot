@@ -28,9 +28,18 @@ def available_dropoff(unit, resource):
 
 
 def deposit(samples, building, resource, completed_at, *, worker_ids=None, source_ids=None, newest_first=False):
+    return next(iter_deposits(samples, building, resource, completed_at, worker_ids=worker_ids,
+                              source_ids=source_ids, newest_first=newest_first), None)
+
+
+def iter_deposits(samples, building, resource, completed_at, *, worker_ids=None, source_ids=None,
+                  newest_first=False, interval_indices=None):
+    """Yield each worker's observed unloading event for this compatible building."""
     ident = building["id"]
-    pairs = zip(samples, samples[1:])
-    for before, after in reversed(list(pairs)) if newest_first else pairs:
+    pairs = enumerate(zip(samples, samples[1:]))
+    for index, (before, after) in reversed(list(pairs)) if newest_first else pairs:
+        if interval_indices is not None and index not in interval_indices:
+            continue
         increase = stock(after, resource) - stock(before, resource)
         if before.game_s < completed_at or after.game_s - before.game_s > 2 or increase <= 0:
             continue
@@ -62,13 +71,12 @@ def deposit(samples, building, resource, completed_at, *, worker_ids=None, sourc
             if not named and other < 6 and any(dist(position, new["position"][:2]) < distance + 2
                                                for position in alternatives):
                 continue
-            return dict(building_id=ident, worker_id=actor, resource=resource, game_s=after.game_s,
-                        carried_before=old[resource], carried_after=new.get(resource, 0),
-                        stock_before=stock(before, resource), stock_after=stock(after, resource),
-                        worker_position=new["position"], building_position=current_building["position"],
-                        nearest_alternative=round(other, 2), target=new["target"],
-                        secondary_target=new.get("secondary_target"))
-    return None
+            yield dict(building_id=ident, worker_id=actor, resource=resource, game_s=after.game_s,
+                       carried_before=old[resource], carried_after=new.get(resource, 0),
+                       stock_before=stock(before, resource), stock_after=stock(after, resource),
+                       worker_position=new["position"], building_position=current_building["position"],
+                       nearest_alternative=round(other, 2), target=new["target"],
+                       secondary_target=new.get("secondary_target"))
 
 
 def dropoff_delivery(samples, building, order, completed_at):

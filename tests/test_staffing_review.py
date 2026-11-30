@@ -283,10 +283,10 @@ class StaffingReviewTests(unittest.TestCase):
                                  current_gather_targets={"food": ["B21"]},
                                  centers_with_unknown_pending_births=[99])
         prompt = feudal_prompt(sample(20), [], {}, [], None, allocation=state, include_instructions=False)
-        line = next(text for text in prompt.splitlines() if text.startswith("出村前核对岗位。"))
-        self.assertIn("至少 3 名村民待出生，另有城镇中心的待出生人数未确认", line)
-        self.assertIn("当前待分工 1 人。可接手空田 P50", line)
-        self.assertIn("其他当前可派工食物目标示例 B21", line)
+        economy = json.loads(next(text.split("：", 1)[1] for text in prompt.splitlines()
+                                  if text.startswith("当前调配表：")))
+        self.assertEqual(economy["staffing"], state["staffing"])
+        self.assertNotIn("出村前核对岗位", prompt)
 
     def test_visible_farm_opportunity_joins_known_gaps_and_pending_jobs(self):
         center = entity(99, "town_center", position=(20, 20, 0))
@@ -312,18 +312,17 @@ class StaffingReviewTests(unittest.TestCase):
                 jobs = staffing["farm_jobs"]
                 self.assertEqual((jobs["under_construction"], jobs["pending_foundations"]), (["P50"], 1))
                 prompt = feudal_prompt(current, (), {}, [], None, allocation=allocation, include_instructions=False)
-                line = next(text for text in prompt.splitlines() if text.startswith("出村前核对岗位。"))
-                self.assertIn("已知计划缺口 食物 100、黄金 25。", line)
-                self.assertIn("石料 库存 125 可覆盖已知费用 100。", line)
-                self.assertNotIn("木材 库存", line)
-                self.assertIn("可接手空田 无", line)
-                self.assertIn("在建农田 P50。已下令但地基待确认 1 块。", line)
+                economy = json.loads(next(text.split("：", 1)[1] for text in prompt.splitlines()
+                                          if text.startswith("当前调配表：")))
+                self.assertEqual(economy["staffing"], staffing)
+                self.assertIn(json.dumps(comparison, ensure_ascii=False), prompt)
+                self.assertNotIn("已知计划缺口 食物", prompt)
+                self.assertEqual(jobs["new_farm"]["wood_cost"], 75)
+                self.assertEqual(jobs["new_farm"]["wood"], wood)
                 if wood >= 75:
                     self.assertEqual(jobs["new_farm"]["dropoff_sites"], ["T99"])
-                    self.assertIn("现在可尝试开新田，需 75 木。", line)
                 else:
                     self.assertEqual(jobs["new_farm"]["dropoff_sites"], [])
-                    self.assertIn("开新田需要 75 木，当前只有 70 木。", line)
 
     def test_lost_source_enters_same_prompt_and_journal_once(self):
         center = entity(99, "town_center")

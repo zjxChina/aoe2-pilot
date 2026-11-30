@@ -134,7 +134,7 @@ class BuildTests(unittest.TestCase):
         self.assertTrue(review["requires_confirmation"])
         self.assertIsNone(review["blocked_by"])
         self.assertEqual(review["nearest_food_dropoff"]["id"], 99)
-        self.assertIn("现有交粮点", site_review_feedback(review))
+        self.assertIn("已完工交粮点 town_center 99", site_review_feedback(review))
         self.assertTrue(needs_site_review(review, None, True))
         self.assertFalse(needs_site_review(review, review, True))
 

@@ -5,7 +5,7 @@ import json
 from ..actions.building_space import footprint_obstacles
 from ..observation.game_observation import scout_feedback
 from ..observation.production import training_observation
-from ..observation.site_review import site_review_feedback
+from ..observation.site_review import SITE_REVIEW_PROTOCOL, site_review_feedback
 
 
 GOAL = """你是游戏 Agent，操作《帝国时代 II：决定版》蓝方。依照真实截图和图中编号决定。任务：建立持续的木材收入，让伐木村民能就近交木。找一片可持续采的成片树林，选空闲村民和林缘空地建伐木场，然后让村民采木并交到那里。树的 nearby_trees 是附近仍可采的可见树数，用它区分成片树林和基地旁的零散树，再看原图选址。游戏 Agent自行选择资源、村民、落点和时机。
@@ -55,6 +55,6 @@ def build_prompt(snapshot, commands, evidence, targets, prior_error, *, look_opt
                    latest_scout=scout_feedback(snapshot, commands), town_center_production=training_observation(snapshot))
     if action_feedback:
         context["recent_action_feedback"] = action_feedback
-    return (GOAL + ("\n" + EXTENSIONS if evidence["verified"] else "") +
+    return (GOAL + SITE_REVIEW_PROTOCOL + ("\n" + EXTENSIONS if evidence["verified"] else "") +
             "\n当前状态：" + json.dumps(context, ensure_ascii=False) +
             "\n画面标记：" + json.dumps(targets, ensure_ascii=False) + site_review_feedback(site_review))
