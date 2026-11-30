@@ -9,6 +9,10 @@ from ..bridge.xs_bridge import auto_scouting
 from ..observation.game_observation import map_point_visible, view_point
 
 
+# The 1080p layout has a wider viewport but keeps the calibrated map tile scale at the same zoom.
+SCOUT_PROJECTION_WIDTH = {(1920, 1080): 1616}
+
+
 def enable_auto_scout(collector, target, captured, *, clock, deadline, recapture, clicker):
     def latest_scout():
         snapshot = collector.samples()[-1]
@@ -23,9 +27,11 @@ def enable_auto_scout(collector, target, captured, *, clock, deadline, recapture
             raise Blocked("already_active")
         if image.size not in AUTO_SCOUT_CLIENT_SIZES:
             raise Blocked("scout_panel_layout_unsupported")
-        if not map_point_visible(scout["position"][:2], snapshot, image.size):
+        projection_width = SCOUT_PROJECTION_WIDTH.get(image.size)
+        if not map_point_visible(scout["position"][:2], snapshot, image.size, projection_width=projection_width):
             raise Blocked("scout_off_screen")
-        x, feet_y = view_point(scout["position"], snapshot.camera, snapshot.zoom, image.size)
+        x, feet_y = view_point(scout["position"], snapshot.camera, snapshot.zoom, image.size,
+                               projection_width=projection_width)
         return x, feet_y - round(17 * snapshot.zoom)
 
     def command_point(_, image):

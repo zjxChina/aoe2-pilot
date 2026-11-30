@@ -145,6 +145,18 @@ def site_review_feedback(review):
         lines.append(f"占地涉及 {layout['food_work_tiles']} 格采食活动区域、{layout['farm_space_tiles']} 格潜在田位。")
     if alternative := review.get("alternative"):
         lines.append(f"可比较同一活动区域内的空地 {alternative['point']}。")
+    if option := review.get("same_area_option"):
+        if option["status"] == "candidate":
+            sources = "、".join(map(str, option["source_ids"]))
+            lines.append(f"同一服务区的候选落点 {option['point']}，占地 {option['footprint']}。"
+                         f"按同一组资源编号 {sources} 比较，直线距离中位数 {option['median_tiles']} 格。"
+                         "该点通过本次占地搜索，选择后仍按当前画面复核。")
+        elif option["status"] == "sources_changed":
+            lines.append("资源对象已变化，本次无法用同一组对象比较替代点。请根据新画面回查。")
+        elif option["status"] == "not_found":
+            lines.append("本次在所选服务区未搜到另一个符合占地检查的点。" + option["detail"])
+        else:
+            lines.append("本次无法完成同区候选搜索。" + option["detail"])
     if building in {"lumber_camp", "mining_camp"}:
         lines.append("说明这座营地服务哪片接下来会持续采的资源。若只是缺封建前置，请先比较其他建筑。")
     elif building in RESOURCES:

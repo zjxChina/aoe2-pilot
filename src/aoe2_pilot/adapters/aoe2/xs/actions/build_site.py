@@ -230,7 +230,7 @@ def farm_search_options(targets, snapshot, size, occupied, *, failed_dropoff=Non
 
 
 def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(), *, samples=(), farm_failures=None,
-                       resource_report=None):
+                       resource_report=None, excluded_footprint=None):
     """Resolve the selected site and pass the resulting coordinates through the regular parser."""
     if not isinstance(answer, dict) or answer.get("action") != "build":
         return None
@@ -367,6 +367,9 @@ def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(
         distance = dist(point, center)
         if site != "view" and distance > radius:
             continue
+        bounds = footprint_bounds(point, building)
+        if bounds == excluded_footprint:
+            continue
         if recent_obstacles and overlaps_resource_tiles(point, building, recent_obstacles):
             rejected["recently_observed_resource_occupancy"] += 1
             continue
@@ -374,7 +377,6 @@ def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(
             rejected["footprint_not_clear_in_view"] += 1
             continue
         farther = False
-        bounds = footprint_bounds(point, building)
         touches_food = any(footprint_relation(bounds, other)[0] < 1 for other in food_footprints)
         if builder:
             space = layout_for_point(point, building, layout)
@@ -437,6 +439,34 @@ def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(
                          near_edge_preference=prefer_near, farther_candidates=farther_candidates)
     resolved["site_grounding"] = grounding
     return resolved
+
+
+def same_area_build_option(request, review, targets, snapshot, size, work_areas, placements, *, samples=(),
+                           resource_report=None, comparison_snapshot=None):
+    """Search the chosen service area without changing the requested placement."""
+    group = review.get("site_resource")
+    if not group or not (review.get("site_grounding") or {}).get("explicit_point"):
+        return None
+    delegated = {key: request[key] for key in ("action", "building", "actors", "site", "resource_id", "reassign",
+                                              "allow_long_travel") if key in request}
+    bounds = footprint_bounds(review["point"], review["building"])
+    try:
+        alternate = resolve_build_site(delegated, targets, snapshot, size, work_areas, placements,
+                                       samples=samples, resource_report=resource_report, excluded_footprint=bounds)
+    except ValueError as error:
+        status = "not_found" if getattr(error, "reason_code", None) == "no_clear_site" else "unavailable"
+        return dict(status=status, detail=str(error))
+    source_ids = alternate["site_grounding"]["source_ids"]
+    if source_ids != sorted(group["source_ids"]):
+        return dict(status="sources_changed")
+    comparison = comparison_snapshot or snapshot
+    distances = resource_grounding(review["building"], alternate["point"],
+                                   [comparison.entities[ident] for ident in source_ids], comparison)
+    reference = {key: delegated[key] for key in ("site", "resource_id") if delegated.get(key) is not None}
+    return dict(status="candidate", point=alternate["point"], **reference,
+                footprint=footprint_bounds(alternate["point"], review["building"]),
+                source_ids=source_ids, median_tiles=distances["median_tiles"], nearest_tiles=distances["nearest_tiles"],
+                search_radius=alternate["site_grounding"]["search_radius"])
 
 
 def better_base_site(decision, targets, snapshot, size, placements):

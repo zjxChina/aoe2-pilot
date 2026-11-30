@@ -50,17 +50,17 @@ def owned_building_status(snapshot):
     return dict(completed=completed, under_construction=under_construction, sites=sites)
 
 
-def view_point(position, camera, zoom, size):
+def view_point(position, camera, zoom, size, *, projection_width=None):
     x, y = (value - center for value, center in zip(position[:2], camera[:2]))
     elevation = position[2] - max(0, camera[2])
     width, height = size
-    scale = width * 0.02975 * (zoom or 1.0)
+    scale = (width if projection_width is None else projection_width) * 0.02975 * (zoom or 1.0)
     return round(width / 2 + scale * (x + y)), round(height / 2 + scale / 2 * (-x + y) - scale * elevation)
 
 
-def map_point_visible(point, snapshot, size):
+def map_point_visible(point, snapshot, size, *, projection_width=None):
     width, height = size
-    x, y = view_point((*point, 0), snapshot.camera, snapshot.zoom, size)
+    x, y = view_point((*point, 0), snapshot.camera, snapshot.zoom, size, projection_width=projection_width)
     return (24 <= x < width - 24 and 72 <= y < height * 0.76
             and all(abs(value - center) <= 17 for value, center in zip(point, snapshot.camera)))
 

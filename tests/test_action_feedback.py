@@ -69,9 +69,19 @@ class DecisionContinuityTests(unittest.TestCase):
                                                    game_s=21))
         self.assertEqual((pending["status"], view["next_step"]), ("active", "核对工人交木"))
         self.assertNotIn("stage_review", pending)
-        for purpose in ("持续采木并核对交付", "用封建时代的马厩补城堡前置", "升封建后继续攒粮升城堡"):
+        earlier = dict(pending, purpose="建磨坊补黑暗时代前置并提供食物交付点")
+        self.assertNotIn("stage_review", pending_item_view(earlier, (), snapshot=replace(sample(20), age=0)))
+        self.assertEqual(pending_item_view(earlier, (), snapshot=feudal)["stage_review"]["target_age"], "封建")
+        for purpose in ("黑暗时代持续采木并核对交付", "用封建时代的马厩补城堡前置", "升封建后继续攒粮升城堡"):
             view = pending_item_view(dict(pending, purpose=purpose), (), snapshot=feudal)
             self.assertNotIn("stage_review", view)
+        castle_task = dict(pending, purpose="封建前置建筑：市场与铁匠铺", next_step="完工后计入城堡前置",
+                           stage_review={"target_age": "封建"})
+        self.assertNotIn("stage_review", pending_item_view(castle_task, (), snapshot=feudal))
+        castle = replace(sample(30), age=2)
+        self.assertEqual(pending_item_view(castle_task, (), snapshot=castle)["stage_review"]["target_age"], "城堡")
+        housing = dict(pending, purpose="升城堡后再补住房", next_step="观察人口余量")
+        self.assertNotIn("stage_review", pending_item_view(housing, (), snapshot=castle))
         updated = update_pending_item({"pending_item": {"status": "active", "purpose": "核对新伐木场是否有人交木",
                                                        "reason": "已到封建，继续核对当前经济"}}, pending)
         self.assertNotIn("stage_review", pending_item_view(updated, (), snapshot=feudal))

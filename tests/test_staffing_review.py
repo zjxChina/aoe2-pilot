@@ -53,12 +53,14 @@ class StaffingReviewTests(unittest.TestCase):
                 tracker.acknowledge()
                 state["resources"][stock]["worker_ids"] = [11]
                 state["resources"][stock]["workers"] = 1
+                state["resources"][stock]["worker_source_status"] = {"target_depleted": [11], "source_unconfirmed": [13]}
                 result = tracker.observe(replace(current, game_s=30), state, {}, [dict(action, turn=2, actors=[12])],
                                          turn=3)
                 reminder, = result["stocked_dispatches"]
                 self.assertEqual((reminder["resource"], reminder["actors"]), (stock, [11, 12]))
                 self.assertEqual(reminder["dispatch_turns"], [1, 2])
-                self.assertEqual(reminder["observed_at_destination"], [11])
+                self.assertEqual(reminder["observed_resource_assignment_ids"], [11])
+                self.assertEqual(reminder["worker_source_status"], {"target_depleted": [11]})
                 self.assertEqual(reminder["coverage"], {"stock": 250, "confirmed_spending": 100})
                 shortage, = reminder["shortages"]
                 self.assertEqual((shortage["resource"], shortage["shortfall"]), (gap, 80))
@@ -238,6 +240,42 @@ class StaffingReviewTests(unittest.TestCase):
         self.assertEqual(opened["redirected_workers"], dispatched["redirected_workers"])
         tracker.acknowledge()
         self.assertNotIn("food_recovery", tracker.observe(replace(finished, game_s=21), shortage, {}, (), turn=6))
+
+    def test_wood_recheck_waits_for_food_work_and_preserves_the_original_cohort(self):
+        tracker = StaffingReview()
+        first = entity(11, action=609, target=31)
+        second = dict(first, id=12)
+        wood = entity(31, "wood", wood=5)
+        berries = entity(21, "berries", food=20)
+        current = allocation()
+        current["resources"]["wood"] = dict(worker_ids=[11, 12], workers=2, current_targets=["W31"])
+        camera = dict(action="camera", site="forest-41")
+        current["resource_report"]["wood"] = dict(sites=[
+            dict(site="forest-31", known_resources=2, build_anchor="W31", tile=[4, 4]),
+            dict(site="forest-41", known_resources=12, camera_action=camera, tile=[14, 14], state="recheck_only"),
+        ])
+        tracker.observe(sample(10, first, second, wood, berries), current, {}, (), turn=1)
+        sent = dict(turn=1, action="gather", receipt_status="accepted", resource="food", actors=[11, 12])
+        updated_first = dict(first, target=21)
+        updated_second = dict(second, target=21)
+        current["resources"].update(food=dict(worker_ids=[11, 12], workers=2, current_targets=["B21"]),
+                                    wood=dict(worker_ids=[], workers=0, current_targets=[]))
+        travelling = sample(12, updated_first, updated_second, berries)
+        self.assertNotIn("wood_recheck", tracker.observe(travelling, current, {}, [sent], turn=2))
+        collecting = sample(14, dict(updated_first, food=4), updated_second, berries)
+        review = tracker.observe(collecting, current, {}, (), turn=3)["wood_recheck"]
+        self.assertEqual(review["food_evidence"], dict(game_s=14, carrying_food_ids=[11]))
+        self.assertEqual(review["former_wood_workers"], [dict(actor=ident, turn=1, source_id=31, current_resource="food")
+                                                         for ident in (11, 12)])
+        self.assertEqual([site["camera_action"] for site in review["forest_options"]], [camera])
+        tracker = StaffingReview(json.loads(json.dumps(tracker.state())))
+        self.assertIn("wood_recheck", tracker.observe(replace(travelling, game_s=17), current, {}, (), turn=4))
+        self.assertEqual(tracker.acknowledge(), review["notice_ids"])
+        self.assertNotIn("wood_recheck", tracker.observe(replace(travelling, game_s=19), current, {}, (), turn=5))
+        current["resources"].update(food=dict(worker_ids=[12], workers=1, current_targets=["B21"]),
+                                    wood=dict(worker_ids=[11], workers=1, current_targets=["W31"]))
+        tracker.observe(sample(21, first, updated_second, berries, wood), current, {}, (), turn=6)
+        self.assertIsNone(tracker.state()["wood_recheck"])
 
     def test_training_context_pairs_current_job_openings_with_pending_births(self):
         state = allocation(pending=3)

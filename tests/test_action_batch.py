@@ -104,6 +104,33 @@ class ActionBatchTests(TestCase):
         self.assertEqual(feedback[0]["status"], "applied")
         self.assertEqual(list(pending), [first_id])
 
+    def test_existing_items_can_reuse_model_reason_with_precise_errors(self):
+        item = dict(status="active", purpose="建磨坊", next_step="确认旧地基")
+        items = {"todo-27-1": item}
+        edit = dict(id="todo-27-1", status="active", next_step="换人核对新点")
+        reason = "让空闲人去果丛，原人继续采木"
+        rejected, feedback = update_pending_items({"pending_items": [edit]}, items, (), 28)
+        self.assertEqual(rejected, items)
+        self.assertIn("pending_items[0].reason 缺失", feedback[0]["reason"])
+        saved, feedback = update_pending_items({"pending_items": [edit], "reason": reason}, items, (), 28)
+        self.assertEqual(saved["todo-27-1"], dict(item, next_step=edit["next_step"], reason=reason))
+        self.assertEqual(feedback[0]["reason_source"], "answer.reason")
+        self.assertNotIn("reason", edit)
+        items["todo-27-2"] = dict(item, purpose="复查交粮点")
+        second = dict(id="todo-27-2", status="active", next_step="去现有磨坊", reason="游戏已确认完工")
+        saved, feedback = update_pending_items({"pending_items": [edit, second], "reason": reason}, items, (), 28)
+        self.assertEqual([row["status"] for row in feedback], ["applied", "applied"])
+        self.assertEqual(saved["todo-27-1"]["reason"], reason)
+        self.assertEqual(feedback[0]["reason_source"], "answer.reason")
+        self.assertEqual(saved["todo-27-2"]["reason"], second["reason"])
+        self.assertNotIn("reason_source", feedback[1])
+        _, feedback = update_pending_items({"pending_items": [edit, second]}, items, (), 28)
+        self.assertEqual([row["status"] for row in feedback], ["invalid", "applied"])
+        self.assertIn("pending_items[0].reason 缺失", feedback[0]["reason"])
+        _, feedback = update_pending_items({"pending_items": [dict(edit, next_step=None)], "reason": reason},
+                                           items, (), 28)
+        self.assertIn("pending_items[0].next_step", feedback[0]["reason"])
+
     def test_temporary_work_keeps_model_selected_workers_and_reports_fresh_jobs_on_review(self):
         workers = list(range(21, 29))
         mine = dict(site="gold-70", tile=[25, 30], historical_mine_ids=[70, 71, 72])

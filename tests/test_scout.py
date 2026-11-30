@@ -19,6 +19,7 @@ from aoe2_pilot.adapters.aoe2.xs.observation.game_observation import retain_view
 from aoe2_pilot.adapters.aoe2.xs.observation.resource_report import mining_survey_feedback, resource_report
 from xs_fixtures import entity, sample
 from aoe2_pilot.adapters.aoe2.xs.actions.auto_scout import enable_auto_scout
+from aoe2_pilot.adapters.aoe2.xs.actions.scout_panel import auto_scout_button_point
 
 
 class ScoutTests(unittest.TestCase):
@@ -263,6 +264,47 @@ class ScoutTests(unittest.TestCase):
                 result = enable_auto_scout(collector, 51, object(), **arguments)
             self.assertEqual((result["status"], result["order_code"]), ("confirmed", 801))
             self.assertEqual(sent[-1], (194, 830))
+
+    def test_1080p_auto_scout_checks_scaled_panel_and_requires_the_correct_button(self):
+        image = Image.new("RGB", (1920, 1080))
+        # Hashes collected from the live command panel at this resolution.
+        native_hashes = {(43, 939): 0x1E4D461627570E8E, (137, 939): 0x2D6331312931B594,
+                         (183, 939): 0xBBD16933931AA341, (230, 986): 0x4CCC8D4D4D8CCC4C}
+
+        def hash_at_scaled_point(_, point, radius=14):
+            return native_hashes.get(point, 0) if radius == 17 else 0
+
+        with patch("aoe2_pilot.adapters.aoe2.xs.actions.scout_panel._command_icon_hash",
+                   side_effect=hash_at_scaled_point):
+            self.assertEqual(auto_scout_button_point(image), (230, 986))
+            native_hashes[(230, 986)] = 0
+            self.assertIsNone(auto_scout_button_point(image))
+        self.assertIsNone(auto_scout_button_point(image))
+
+    def test_1080p_auto_scout_uses_the_calibrated_map_scale_for_selection(self):
+        scout = entity(51, "scout", position=(48, 39, 0))
+        before = replace(sample(5, scout), camera=(48, 44, -1))
+        after = replace(before, game_s=6, entities={51: dict(scout, action=701, order=801)})
+        image = Image.new("RGB", (1920, 1080))
+        clicked = []
+
+        def guarded(**kwargs):
+            clicked.append(kwargs["resolve_point"](None, image))
+            return SimpleNamespace(status="sent"), object()
+
+        def wait(predicate, *, timeout):
+            self.assertFalse(predicate(before))
+            self.assertTrue(predicate(after))
+            return after
+
+        collector = SimpleNamespace(samples=lambda: [before], wait=wait)
+        with patch("aoe2_pilot.adapters.aoe2.xs.actions.auto_scout.guarded_input", side_effect=guarded), \
+                patch("aoe2_pilot.adapters.aoe2.xs.actions.auto_scout.time.sleep"), \
+                patch("aoe2_pilot.adapters.aoe2.xs.actions.auto_scout.auto_scout_button_point", return_value=(230, 986)):
+            result = enable_auto_scout(collector, 51, object(), clock=SimpleNamespace(monotonic=lambda: 0),
+                                       deadline=5, recapture=None, clicker=None)
+        self.assertEqual(clicked, [(720, 403), (230, 986)])
+        self.assertEqual(result["status"], "confirmed")
 
     def test_native_scout_row_and_map_command(self):
         head = ROW.pack(MAGIC, 42, 2, 1, 6, 1000, 7, 15, 150, 0, 5000, 5000, 0, 6, END)

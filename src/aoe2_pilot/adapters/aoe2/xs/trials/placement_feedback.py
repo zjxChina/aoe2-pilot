@@ -3,7 +3,7 @@
 from math import dist, floor
 
 from .build_evidence import complete, dropoff_delivery
-from ..actions.building_space import footprint_obstacles
+from ..actions.building_space import FOOTPRINT_WIDTHS, footprint_obstacles
 from ..bridge.xs_bridge import BUILDINGS
 
 
@@ -42,6 +42,13 @@ def placement_record(snapshot, history, kind, site, attempts):
     matured = sum(snapshot.game_s - order["game_s"] >= PLACEMENT_WAIT_GAME_S for order in attempts)
     latest_actor = snapshot.records("worker").get(latest["actors"][0], {})
     builder_busy = latest_actor.get("action") == 602 or latest_actor.get("order") == 702
+    other_structure = None
+    if builder_busy:
+        targets = [snapshot.entities.get(latest_actor.get(key), {}) for key in ("target", "secondary_target")]
+        structures = [row for row in targets if row.get("kind") in FOOTPRINT_WIDTHS]
+        if structures and all(row["kind"] != kind or tile(row["position"]) != site for row in structures):
+            other_structure = structures[0]["id"]
+            builder_busy = False
     if new_structure:
         state = "completed" if complete(new_structure) else "foundation_seen"
     elif waited >= PLACEMENT_WAIT_GAME_S and not builder_busy:
@@ -51,6 +58,7 @@ def placement_record(snapshot, history, kind, site, attempts):
 
     record = dict(building=kind, point=latest["point"], tile=site, attempts=len(attempts),
                   last_sent_game_s=latest["game_s"], checked_attempts=matured, state=state)
+    record.update({key: latest[key] for key in ("action_id", "sequence") if key in latest})
     if kind in BUILDINGS and (source_ids := service_sources(latest)):
         record["service_source_ids"] = source_ids
     if latest.get("resource_position") is not None:
@@ -68,6 +76,8 @@ def placement_record(snapshot, history, kind, site, attempts):
                                   if delivery else None)
     elif state == "no_foundation_seen":
         record["known_obstacles"] = footprint_obstacles(snapshot, latest["point"], kind)
+        if other_structure is not None:
+            record["builder_other_structure_id"] = other_structure
     return record
 
 

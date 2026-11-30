@@ -11,6 +11,7 @@ from aoe2_pilot.adapters.aoe2.xs.actions.map_action_checks import build_site_rev
 from aoe2_pilot.adapters.aoe2.xs.actions.map_action_checks import recheck_build_binding, refresh_dropoff_review, site_context
 from aoe2_pilot.adapters.aoe2.xs.actions.build_site import better_base_site, overlaps_resource_tiles
 from aoe2_pilot.adapters.aoe2.xs.actions.build_site import recent_resource_obstacles, resolve_build_site
+from aoe2_pilot.adapters.aoe2.xs.actions.build_site import same_area_build_option
 from aoe2_pilot.adapters.aoe2.xs.actions.building_space import footprint_bounds
 from aoe2_pilot.adapters.aoe2.xs.observation.action_evidence import recent_action_summary
 from aoe2_pilot.adapters.aoe2.xs.observation.site_review import site_review_feedback
@@ -45,6 +46,25 @@ class BuildSiteTests(unittest.TestCase):
         self.assertEqual(context["site_resource"]["workers_on_sources"], 1)
         self.assertLess(context["site_resource"]["median_tiles"], context["site_resource"]["existing_median_tiles"])
         self.assertEqual(map_command(decision, self.view, self.view, self.size), 6)
+
+    def test_manual_mill_review_can_compare_alternative_for_exactly_the_same_sources(self):
+        request = dict(self.answer, point=[23, 20])
+        decision = self.resolve(answer=request)
+        review = build_site_review(dict(decision, **site_context(decision, self.view, self.size)))
+        self.assertIn("far_from_resource_group", review["checks"])
+        args = (request, review, self.view.entities, self.view, self.size, {"food": self.area}, ())
+        option = same_area_build_option(*args)
+        self.assertEqual(option["status"], "candidate")
+        self.assertEqual(option["site"], "F1")
+        self.assertEqual(option["source_ids"], review["site_resource"]["source_ids"])
+        self.assertLess(option["median_tiles"], review["site_resource"]["median_tiles"])
+        self.assertEqual(decision["point"], request["point"])
+        self.assertNotEqual(option["footprint"], footprint_bounds(request["point"], "mill"))
+        self.assertIn("同一服务区的候选落点", site_review_feedback(dict(review, same_area_option=option)))
+        with patch("aoe2_pilot.adapters.aoe2.xs.actions.build_site.footprint_clear", return_value=False):
+            missing = same_area_build_option(*args)
+        self.assertEqual(missing["status"], "not_found")
+        self.assertIn("本次在所选服务区未搜到", site_review_feedback(dict(review, same_area_option=missing)))
 
     def test_camp_steers_around_resources_recently_lost_from_view(self):
         for building, resource in (("lumber_camp", "wood"), ("mining_camp", "gold")):

@@ -12,7 +12,7 @@ from xs_fixtures import entity, sample
 
 
 class WorkAreaTests(unittest.TestCase):
-    def test_distant_assigned_worker_does_not_make_a_delivery_opportunity(self):
+    def test_delivery_review_distinguishes_a_distant_assigned_worker_from_on_site_work(self):
         center = entity(10, "town_center", position=(40, 135, 0))
         worker = entity(11, position=(44, 141, 0), target=52, action=610)
         tree = entity(52, "wood", wood=100, position=(155.5, 158.5, 0))
@@ -23,7 +23,9 @@ class WorkAreaTests(unittest.TestCase):
         self.assertEqual(area["off_site_worker_ids"], [11])
         report = {"wood": {"sites": []}}
         self.assertEqual(dropoff_focus(report, {"wood": area}), set())
-        self.assertEqual(dropoff_comparisons(report, {"wood": area}, {"wood"}), {})
+        work = dropoff_comparisons(report, {"wood": area}, set())["wood"]["current_delivery"][0]
+        self.assertEqual((work["assigned_workers"], work["workers_on_site"]), (1, 0))
+        self.assertEqual(work["distance_basis"], "nearest_estimate")
 
     def test_long_trip_is_explicit_for_gathering_and_building(self):
         worker = entity(11, position=(40, 135, 0))

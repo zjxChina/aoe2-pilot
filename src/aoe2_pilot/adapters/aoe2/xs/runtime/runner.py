@@ -55,7 +55,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
     from ..actions.map_action_checks import (
         build_site_review, needs_site_review, refresh_dropoff_review, same_service_area, site_context,
     )
-    from ..actions.build_site import BASE_BUILDINGS, better_base_site, resolve_build_site
+    from ..actions.build_site import BASE_BUILDINGS, better_base_site, resolve_build_site, same_area_build_option
     from ..actions.train_queue import cancel_villager
     from ..observation.economy_knowledge import BASE_ECONOMY_CARD, load_economy_knowledge
     from ..trials.feudal_economy import evaluate_economy
@@ -246,6 +246,12 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                             break
                 if review and (review["requires_confirmation"] or (bound and accept_tradeoff)):
                     if needs_site_review(review, previous_review, accept_tradeoff):
+                        same_area = (same_area_build_option(
+                            request, review, view.targets, observed, view.capture_size, economy_observation.work_areas,
+                            placements, samples=samples, resource_report=report,
+                            comparison_snapshot=current) if feudal_trial and bound else None)
+                        if same_area is not None:
+                            review["same_area_option"] = same_area
                         if decision["building"] in BASE_BUILDINGS and not decision.get("site_grounding"):
                             alternative = better_base_site(decision, view.targets, observed, view.capture_size, placements)
                             if alternative is not None:
@@ -255,6 +261,9 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                         append(log, dict(metadata, event="build_site_review", decision=decision, review=review))
                         details = {"checks": review["checks"], "service_comparison": (
                             review.get("site_resource") or {}).get("same_area_buildings", [])}
+                        if same_area and same_area["status"] == "candidate":
+                            details["same_area_candidate"] = {key: same_area[key] for key in ("site", "resource_id", "point")
+                                                              if key in same_area}
                         if gaps := review["site_space"].get("passage_gaps"):
                             details["passage_gaps"] = [
                                 {key: row[key] for key in ("id", "kind", "gap_tiles")} for row in gaps]

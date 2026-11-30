@@ -39,9 +39,19 @@ class CastleGoalTests(unittest.TestCase):
         status = castle_research_blocker(current).details["castle_buildings"]
         self.assertEqual(status, dict(completed=["blacksmith"], under_construction=["market"],
                                       completed_barracks=True, currently_buildable=["market"]))
-        prompt = feudal_prompt(current, [], {}, [], None, castle_trial=True)
-        self.assertIn("已完工可计入 blacksmith，在建且完工后可计入 market", prompt)
+        placement = dict(building="market", last_sent_game_s=97, state="foundation_seen", structure_id=7)
+        older = dict(building="house", last_sent_game_s=99, state="completed")
+        attempt = dict(action="build", building="market", game_s=98, delivery="not_sent", reason_code="placement_pending")
+        prompt = feudal_prompt(current, [], {}, [], None, castle_trial=True,
+                               placements=[placement, older], action_summary=[attempt])
+        self.assertIn("按常规城堡前置，已完工类别 blacksmith，还差 1 类", prompt)
+        self.assertIn("在建且完工后可计入城堡前置的类别有 market", prompt)
         self.assertIn("兵营本身不计入常规城堡前置", prompt)
+        economy = json.loads(next(line.split("：", 1)[1] for line in prompt.splitlines()
+                                  if line.startswith("当前调配表：")))
+        progress = economy["research_conditions"]["building_progress"]
+        self.assertEqual(progress["latest_placement"], placement)
+        self.assertEqual(progress["latest_attempt"]["reason_code"], "placement_pending")
 
     def test_building_inventory_uses_current_owned_structures_not_recent_placements(self):
         market = dict(entity(7, "market", position=(100, 120, 0)),

@@ -7,7 +7,9 @@ import unittest
 
 from PIL import Image
 
-from aoe2_pilot.adapters.aoe2.xs.trials.feudal_goal import evaluate_feudal, feudal_prompt, feudal_queue_feedback
+from aoe2_pilot.adapters.aoe2.xs.trials.feudal_goal import (
+    evaluate_feudal, feudal_prompt, feudal_queue_feedback, prerequisite_building_progress,
+)
 from aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch import command_from, partial_gather_dispatch, record_action_failure
 from aoe2_pilot.adapters.aoe2.xs.bridge.xs_bridge import END, MAGIC, ROW, decode
 from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
@@ -114,9 +116,32 @@ class FeudalTests(unittest.TestCase):
         allocation = json.loads(next(line.split("：", 1)[1] for line in prompt.splitlines()
                                      if line.startswith("当前调配表：")))
         self.assertEqual(allocation["planned_building_budget"], dict(wood_stock=200, total_wood=225, additional_wood=25))
-        self.assertEqual(allocation["research_conditions"], dict(game_state="not_ready", food_stock=50, food_cost=500))
+        conditions = allocation["research_conditions"]
+        progress = conditions.pop("building_progress")
+        self.assertEqual(conditions,
+                         dict(target_age="封建", game_state="not_ready", food_stock=50, food_cost=500))
+        self.assertEqual(progress["under_construction_types"], ["mill"])
+        self.assertEqual(progress["distinct_types_remaining"], 2)
         self.assertNotIn("alternative_buildings_by_wood_cost", prompt)
         self.assertIn('"under_construction": {"mill": 1}', prompt)
+
+    def test_prerequisite_categories_and_latest_attempt_keep_distinct_evidence(self):
+        owned = dict(completed={"mill": 2, "house": 1, "farm": 3}, under_construction={"lumber_camp": 1})
+        last_placement = dict(building="lumber_camp", point=[40, 60], state="no_foundation_seen",
+                              last_sent_game_s=10, action_id="18.1")
+        last_attempt = dict(action="build", building="lumber_camp", game_s=20, action_id="20.2",
+                            delivery="not_sent", reason_code="site_resources_unconfirmed")
+        view = prerequisite_building_progress("feudal", owned, [last_placement], [last_attempt])
+        self.assertEqual(view["completed_types"], ["mill"])
+        self.assertEqual(view["under_construction_types"], ["lumber_camp"])
+        self.assertEqual(view["distinct_types_remaining"], 1)
+        self.assertEqual(view["latest_placement"], last_placement)
+        self.assertEqual(view["latest_attempt"]["delivery"], "not_sent")
+        self.assertEqual(view["latest_attempt"]["reason_code"], "site_resources_unconfirmed")
+        owned["completed"]["lumber_camp"] = 1
+        view = prerequisite_building_progress("feudal", owned, [], [])
+        self.assertEqual(view["completed_types"], ["mill", "lumber_camp"])
+        self.assertEqual(view["distinct_types_remaining"], 0)
 
     def test_upgrade_requires_a_model_selected_tc_ready_state_and_food(self):
         center = entity(99, "town_center")

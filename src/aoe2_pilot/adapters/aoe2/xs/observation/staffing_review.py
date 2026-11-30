@@ -6,6 +6,7 @@ from ..actions.building_space import finished_dropoffs
 from ..bridge.xs_bridge import LABELS, SOURCES, STOCK_BY_SOURCE, available_worker
 from ..trials.build_evidence import complete
 from .game_observation import RESOURCE_QUANTITY
+from .resource_report import dropoff_site_option
 from .workforce import worker_target_kinds
 
 
@@ -36,6 +37,11 @@ class StaffingReview:
             self.food_recovery = dict(self.food_recovery, redirected={
                 int(ident): order for ident, order in self.food_recovery["redirected"].items()
             })
+        self.wood_recheck = state.get("wood_recheck")
+        if self.wood_recheck is not None:
+            self.wood_recheck = dict(self.wood_recheck, workers={
+                int(ident): row for ident, row in self.wood_recheck["workers"].items()
+            })
         self.offered = []
 
     def state(self):
@@ -46,7 +52,7 @@ class StaffingReview:
                     waiting_newcomers=list(self.waiting_newcomers.values()),
                     stocked_dispatches=list(self.stocked_dispatches.values()),
                     recent_dispatches=self.recent_dispatches,
-                    food_recovery=self.food_recovery)
+                    food_recovery=self.food_recovery, wood_recheck=self.wood_recheck)
 
     def acknowledge(self, notice_ids=None):
         """Record delivery after a valid final reply, or reapply a delivery during resume."""
@@ -54,7 +60,7 @@ class StaffingReview:
         delivered = []
         for entry in (*self.interruptions.values(), *self.blocked_attempts.values(),
                       *self.waiting_newcomers.values(), *self.stocked_dispatches.values(),
-                      *([self.food_recovery] if self.food_recovery else [])):
+                      *(episode for episode in (self.food_recovery, self.wood_recheck) if episode)):
             if entry["notice_id"] in ids and not entry["delivered"]:
                 entry["delivered"] = True
                 delivered.append(entry["notice_id"])
@@ -76,6 +82,7 @@ class StaffingReview:
 
         former_food = {ident for ident, job in self.jobs.items() if job["resource"] == "food"}
         former_food.update(ident for ident, entry in self.interruptions.items() if entry["job"]["resource"] == "food")
+        former_wood = {ident: job for ident, job in self.jobs.items() if job["resource"] == "wood"}
         self.observe_interruptions(previous["game_s"], snapshot, samples, current_jobs)
         self.observe_blocked_attempts(allocation, workers, action_summary, previous["turn"], turn)
         self.observe_newcomers(previous, snapshot, staffing, intents, workers)
@@ -90,10 +97,65 @@ class StaffingReview:
             review["stocked_dispatches"] = dispatches
         if recovery := self.review_food_recovery(snapshot, allocation, action_summary, previous["turn"], turn, former_food):
             review["food_recovery"] = recovery
+        if recheck := self.review_wood_recheck(snapshot, allocation, action_summary, previous["turn"], turn, former_wood):
+            review["wood_recheck"] = recheck
         self.offered = [notice_id for section in review.values()
                         for row in (section if isinstance(section, list) else [section])
                         for notice_id in row["notice_ids"]]
         return review
+
+    def review_wood_recheck(self, snapshot, allocation, action_summary, old_turn, turn, former_wood):
+        wood = allocation["resources"].get("wood", {})
+        episode = self.wood_recheck
+        workers = snapshot.records("worker")
+        if episode and episode["observed_no_wood"] and wood.get("worker_ids"):
+            episode = self.wood_recheck = None
+        if episode:
+            cohort = {ident: row for ident, row in episode["workers"].items() if ident in workers
+                      and (episode["observed_no_wood"] or row["turn"] >= turn - DISPATCH_REVIEW_TURNS)}
+            if not cohort:
+                episode = self.wood_recheck = None
+            else:
+                episode["workers"] = cohort
+        for action_turn, stock, actors in accepted_dispatches(action_summary, old_turn, turn):
+            if stock != "food":
+                continue
+            transferred = former_wood.keys() & workers.keys() & set(actors)
+            if not transferred:
+                continue
+            if episode is None:
+                episode = self.wood_recheck = dict(workers={}, observed_no_wood=False, delivered=False,
+                                                 notice_id=f"wood-recheck:{action_turn}")
+            for ident in transferred:
+                episode["workers"][ident] = dict(turn=action_turn, source_id=former_wood[ident]["previous_source"])
+
+        if not episode or not wood or wood["worker_ids"]:
+            return None
+        episode["observed_no_wood"] = True
+        if episode["delivered"]:
+            return None
+        cohort = episode["workers"]
+        latest_transfer = max(row["turn"] for row in cohort.values())
+        collecting = [ident for ident, row in sorted(cohort.items()) if row["turn"] == latest_transfer
+                      and self.jobs.get(ident, {}).get("resource") == "food" and workers[ident].get("food", 0) > 0]
+        if collecting:
+            episode["food_evidence"] = dict(game_s=snapshot.game_s, carrying_food_ids=collecting)
+        if not episode.get("food_evidence"):
+            return None
+        old_sources = {row["source_id"] for row in cohort.values() if row["source_id"] is not None}
+        sites = [site for site in allocation["resource_report"].get("wood", {}).get("sites", ())
+                 if (site.get("build_anchor") or site.get("camera_action")) and (site.get("known_resources") or 0) > 1
+                 and all(site["site"] != f"forest-{ident}" and site.get("build_anchor") != f"W{ident}"
+                         for ident in old_sources)]
+        sites.sort(key=lambda site: (bool(site.get("build_anchor")), site["known_resources"]), reverse=True)
+        if not sites:
+            return None
+        return dict(wood_workers_now=wood["workers"], previous_wood_source_ids=sorted(old_sources),
+                    food_evidence=episode["food_evidence"], former_wood_workers=[
+                        dict(actor=ident, **row, current_resource=self.jobs.get(ident, {}).get("resource"))
+                        for ident, row in sorted(cohort.items())],
+                    forest_options=[dict(dropoff_site_option(site), state=site.get("state")) for site in sites[:2]],
+                    notice_ids=[episode["notice_id"]])
 
     def review_food_recovery(self, snapshot, allocation, action_summary, old_turn, turn, former_food):
         options = current_options(allocation, "food")
@@ -339,13 +401,20 @@ class StaffingReview:
             food["open_farm_ids"] = open_farms
             if construction["can_attempt"]:
                 food["farm_construction_option"] = {key: construction[key] for key in ("wood_cost", "dropoffs")}
-        return [dict(resource=entry["resource"], turn=entry["turn"], actors=entry["actors"],
-                     dispatch_turns=entry["dispatch_turns"],
-                     observed_at_destination=sorted(set(entry["actors"]) & set(
-                         allocation["resources"][entry["resource"]]["worker_ids"])),
-                     coverage=covered[entry["resource"]], spending_window_game_s=comparison["window_game_s"],
-                     workers_now=allocation["resources"][entry["resource"]]["workers"],
-                     shortages=gaps, notice_ids=[entry["notice_id"]]) for entry in pending]
+        notices = []
+        for entry in pending:
+            stock = entry["resource"]
+            work = allocation["resources"][stock]
+            assigned = set(entry["actors"]) & set(work["worker_ids"])
+            source_status = {state: sorted(assigned.intersection(actors))
+                             for state, actors in work.get("worker_source_status", {}).items()
+                             if assigned.intersection(actors)}
+            notices.append(dict(resource=stock, turn=entry["turn"], actors=entry["actors"],
+                                dispatch_turns=entry["dispatch_turns"], observed_resource_assignment_ids=sorted(assigned),
+                                worker_source_status=source_status, coverage=covered[stock],
+                                spending_window_game_s=comparison["window_game_s"], workers_now=work["workers"],
+                                shortages=gaps, notice_ids=[entry["notice_id"]]))
+        return notices
 
 
 def farm_construction(snapshot):

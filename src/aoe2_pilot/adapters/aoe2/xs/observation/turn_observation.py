@@ -7,7 +7,9 @@ from PIL.Image import Image
 from .action_evidence import observed_action_feedback, recent_action_summary
 from .economy_knowledge import cards_for_context, select_economy_cards
 from .farm_work import farm_assignments
-from ..trials.feudal_goal import feudal_prompt, feudal_queue_feedback, upcoming_research_costs
+from ..trials.feudal_goal import (
+    feudal_prompt, feudal_queue_feedback, prerequisite_building_progress, prerequisite_stage, upcoming_research_costs,
+)
 from .food_transition import food_context, food_status
 from .game_observation import build_observation, camera_result, camera_steps, encoded_image
 from .game_observation import map_point_visible, mark_failed_placements, mark_site, resource_search_context
@@ -202,14 +204,16 @@ def prepare_feudal_prompt(view, context, evidence, commands, previous_error, *,
     resource_stats = visible_resource_stats(observed, capture_size)
     owned_buildings = owned_building_status(observed)
     building_budget = planned_building_budget(observed, food_plan)
-    planned_costs = upcoming_research_costs(observed, post_feudal=post_feudal, castle_trial=castle_trial)
+    research_costs = upcoming_research_costs(observed, post_feudal=post_feudal, castle_trial=castle_trial)
+    planned_costs = dict(research_costs)
     if building_budget:
         planned_costs["wood"] = building_budget["total_wood"]
     comparison = resource_comparison(context.economy, context.allocation, planned_costs)
     allocation = dict(context.allocation, comparison=comparison)
     report = context.allocation["resource_report"]
     dropoff_resources = dropoff_focus(report, context.work_areas, pending_site_review)
-    comparisons = dropoff_comparisons(report, context.work_areas, dropoff_resources)
+    comparisons = dropoff_comparisons(report, context.work_areas, dropoff_resources,
+                                      resources=allocation["resources"], research_costs=research_costs)
     mine_review = mining_survey_feedback(view, report, commands)
     cards = select_economy_cards(last_model_choice, search_intent=search_intent,
                                  dropoff_resources=dropoff_resources,
@@ -217,6 +221,9 @@ def prepare_feudal_prompt(view, context, evidence, commands, previous_error, *,
                                  castle_not_ready=castle_trial and observed.age == 1 and observed.castle_state == 0)
     action_feedback = observed_action_feedback(view, context, commands, action_feedback, samples=samples)
     action_summary = recent_action_summary(commands, action_feedback, decision_reasons)
+    stage = prerequisite_stage(observed, post_feudal=post_feudal, castle_trial=castle_trial)
+    building_progress = (prerequisite_building_progress(stage, owned_buildings, context.construction, action_summary)
+                         if stage else None)
     review = (staffing_review.observe(observed, allocation, context.production, action_summary, turn=turn, samples=samples)
               if staffing_review is not None else {})
     sites = pending_sites(context)
@@ -244,7 +251,8 @@ def prepare_feudal_prompt(view, context, evidence, commands, previous_error, *,
                            dropoff_comparisons=comparisons, pending_items=item_view, pending_feedback=pending_feedback,
                            mining_survey=mine_review, site_review_updates=site_review_updates,
                            staffing_review=review,
-                           castle_trial=castle_trial, include_instructions=False, owned_buildings=owned_buildings)
+                           castle_trial=castle_trial, include_instructions=False, owned_buildings=owned_buildings,
+                           building_progress=building_progress)
     append(log, dict(event="food_observation", turn=turn, game_s=observed.game_s,
                      knowledge_cards=cards_for_context(cards, knowledge_plan), knowledge_plan=knowledge_plan,
                      dropoff_resources=sorted(dropoff_resources), dropoff_comparisons=comparisons,
@@ -252,6 +260,7 @@ def prepare_feudal_prompt(view, context, evidence, commands, previous_error, *,
                      food_transition=context.food, resource_ledger=context.economy, food_budget=context.budget,
                      resource_allocation=allocation, visible_resource_stats=resource_stats,
                      costs=observed.cost_context(), owned_buildings=owned_buildings,
+                     **({f"{stage}_prerequisite_progress": building_progress} if stage else {}),
                      recent_build_sites=context.placements, recent_action_failures=recent_failures,
                      recent_action_feedback=action_feedback, action_summary=action_summary, pending_items=item_view,
                      pending_feedback=pending_feedback,

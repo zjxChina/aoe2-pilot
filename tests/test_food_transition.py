@@ -183,10 +183,10 @@ class FoodTransitionTests(unittest.TestCase):
         self.assertEqual(select_economy_cards({"action": "observe"}, dropoff_resources=focus),
                          ("economy-allocation", "wood-income", "resource-dropoff"))
         comparisons = dropoff_comparisons(report, {"wood": area}, focus)
-        self.assertEqual(comparisons["wood"], dict(
-            current_work=dict(site="W1", workers=1, confirmed_sources=2, confirmed_remaining={"wood": 170}),
-            can_recheck=[dict(site="forest-1", last_seen_sources=22, last_seen_remaining=1900,
-                              last_seen_game_s=75, camera_action=camera)]))
+        self.assertEqual(comparisons["wood"]["current_delivery"][0]["confirmed_remaining"], {"wood": 170})
+        self.assertEqual(comparisons["wood"]["can_recheck"], [dict(
+            site="forest-1", last_seen_sources=22, last_seen_remaining=1900, last_seen_game_s=75,
+            camera_action=camera)])
         prompt = feudal_prompt(full(9), [], {}, [], None, dropoff_comparisons=comparisons)
         self.assertIn('"site": "forest-1"', prompt)
         self.assertLess(prompt.index("可回查的资源区"), prompt.index("当前对象"))
@@ -207,12 +207,13 @@ class FoodTransitionTests(unittest.TestCase):
                     current_resource_ids=[], current_resource_remaining={}, confirmed_delivery=delivery)
         report = {"wood": {"sites": [forest]}}
         comparisons = dropoff_comparisons(report, {"wood": area}, dropoff_focus(report, {"wood": area}))
-        work = comparisons["wood"]["long_delivery"][0]
-        self.assertEqual(work["workers"], 10)
+        work = comparisons["wood"]["current_delivery"][0]
+        self.assertEqual(work["workers_on_site"], 10)
         self.assertEqual(work["dropoff"], delivery)
         self.assertEqual(work["distance_basis"], "observed_delivery")
+        self.assertIsNone(work["confirmed_remaining"])
         self.assertEqual(work["nearby_resource_site"]["camera_action"], camera)
-        self.assertEqual(comparisons["wood"]["can_recheck"], [])
+        self.assertNotIn("can_recheck", comparisons["wood"])
 
     def test_nearby_town_center_is_not_a_long_wood_delivery(self):
         area = dict(site="W1", tile=[42.5, 140.5], worker_ids=[11, 12], current_resource_ids=[13, 14],
@@ -220,7 +221,30 @@ class FoodTransitionTests(unittest.TestCase):
                     nearest_dropoff={"id": 10, "kind": "town_center", "straight_tiles": 6.0})
         report = {"wood": {"sites": []}}
         self.assertEqual(dropoff_focus(report, {"wood": area}), set())
-        self.assertEqual(dropoff_comparisons(report, {"wood": area}, {"wood"}), {})
+        work = dropoff_comparisons(report, {"wood": area}, set())["wood"]["current_delivery"][0]
+        self.assertEqual(work["dropoff"], area["nearest_dropoff"])
+        self.assertEqual(work["distance_basis"], "nearest_estimate")
+
+    def test_research_budget_does_not_change_delivery_review_for_any_stock(self):
+        buildings = {"food": "mill", "wood": "lumber_camp", "gold": "mining_camp", "stone": "mining_camp"}
+        report = {stock: {"sites": []} for stock in buildings}
+        areas = {stock: dict(site=stock, worker_ids=[1, 2], on_site_worker_ids=[1], current_resource_ids=[3],
+                            current_resource_remaining={stock: 100}, nearest_dropoff={"straight_tiles": 3},
+                            dropoff_building=building, dropoff_wood_cost=50, can_afford_dropoff=True)
+                 for stock, building in buildings.items()}
+        costs = dict(food=800, gold=200)
+        short = dropoff_comparisons(report, areas, set(), resources={"gold": {"stock": 120}}, research_costs=costs)
+        covered = dropoff_comparisons(report, areas, set(), resources={"gold": {"stock": 240}}, research_costs=costs)
+        self.assertEqual(short["gold"]["research_budget"], dict(stock=120, cost=200, shortfall=80, covered=False))
+        self.assertEqual(covered["gold"]["research_budget"], dict(stock=240, cost=200, shortfall=0, covered=True))
+        self.assertEqual(covered["food"]["research_budget"], dict(stock=None, cost=800, shortfall=None, covered=None))
+        self.assertNotIn("research_budget", covered["wood"])
+        self.assertNotIn("research_budget", covered["stone"])
+        for stock, building in buildings.items():
+            work = covered[stock]["current_delivery"][0]
+            self.assertEqual(short[stock]["current_delivery"], [work])
+            self.assertEqual(work["new_dropoff"], dict(building=building, wood_cost=50, can_afford_wood=True))
+            self.assertEqual((work["workers_on_site"], work["assigned_workers"]), (1, 2))
 
     def test_remote_active_mines_get_their_own_income_cards_before_any_build(self):
         report = {stock: {"sites": []} for stock in ("gold", "stone", "food")}

@@ -91,6 +91,16 @@ class PlacementFeedbackTests(unittest.TestCase):
         self.assertEqual(recent_placements(sample(30), [before, started, finished], [order])[0]["state"],
                          "completed")
 
+    def test_builder_working_on_another_structure_does_not_extend_old_wait(self):
+        order = dict(action="build", action_id="24.1", sequence=17, building="mill",
+                     point=[8, 8], actors=[21], game_s=10)
+        house = dict(entity(41, "house", position=(18, 18, 0)), build_points=8, required_points=20)
+        worker = entity(21, action=602, target=41)
+        feedback, = recent_placements(sample(90, worker, house), [], [order])
+        self.assertEqual(feedback["state"], "no_foundation_seen")
+        self.assertEqual(feedback["builder_other_structure_id"], 41)
+        self.assertEqual((feedback["action_id"], feedback["sequence"]), ("24.1", 17))
+
     def test_completed_dropoff_reports_delivery_separately_and_preserves_chosen_area(self):
         order = dict(action="build", building="mill", point=[20, 20], actors=[21], game_s=10,
                      site_grounding=dict(site="F1", region=[21.5, 21.5], stock="food", source_ids=[45]))

@@ -17,22 +17,33 @@ def stock(snapshot, resource):
 
 
 def complete(unit):
-    return (unit["required_points"] > 0 and unit["build_points"] >= unit["required_points"] - 0.01
-            or unit["max_hit_points"] > 0 and unit["hit_points"] >= unit["max_hit_points"] - 0.01)
+    return (unit.get("required_points", 0) > 0 and unit.get("build_points", 0) >= unit["required_points"] - 0.01
+            or unit.get("max_hit_points", 0) > 0 and unit.get("hit_points", 0) >= unit["max_hit_points"] - 0.01)
+
+
+def available_dropoff(unit, resource):
+    # The XS town-center sample does not carry the construction fields used for camps and mills.
+    kind = unit.get("kind")
+    return kind in DROP_OFFS[resource] and (kind == "town_center" or complete(unit))
 
 
 def deposit(samples, building, resource, completed_at, *, worker_ids=None, source_ids=None, newest_first=False):
     ident = building["id"]
-    point = building["position"][:2]
     pairs = zip(samples, samples[1:])
     for before, after in reversed(list(pairs)) if newest_first else pairs:
         increase = stock(after, resource) - stock(before, resource)
         if before.game_s < completed_at or after.game_s - before.game_s > 2 or increase <= 0:
             continue
-        if ident not in after.entities:
+        prior_building = before.entities.get(ident, {})
+        current_building = after.entities.get(ident, {})
+        if (prior_building.get("kind") != building["kind"] or current_building.get("kind") != building["kind"]
+                or not available_dropoff(prior_building, resource) or not available_dropoff(current_building, resource)):
             continue
-        alternatives = [dist(point, row["position"][:2]) for row in after.entities.values()
-                        if row["id"] != ident and row["kind"] in DROP_OFFS[resource]]
+        point = current_building["position"][:2]
+        destinations = {row["id"]: row["position"][:2] for row in before.entities.values()
+                        if available_dropoff(row, resource)}
+        alternatives = [position for dropoff, position in destinations.items() if dropoff != ident]
+        other = min((dist(point, position) for position in alternatives), default=1000)
         for actor, old in before.records("worker").items():
             if worker_ids is not None and actor not in worker_ids:
                 continue
@@ -45,16 +56,16 @@ def deposit(samples, building, resource, completed_at, *, worker_ids=None, sourc
             distance = dist(point, new["position"][:2])
             if distance > 2.75 or increase < old[resource] - new.get(resource, 0):
                 continue
-            other = min(alternatives, default=1000)
-            if other < 6 and min(
-                (dist(row["position"][:2], new["position"][:2]) for row in after.entities.values()
-                 if row["id"] != ident and row["kind"] in DROP_OFFS[resource]), default=1000
-            ) < distance + 2:
+            named = {row.get(key) for row in (old, new) for key in ("target", "secondary_target")} & destinations.keys()
+            if named and named != {ident}:
+                continue
+            if not named and other < 6 and any(dist(position, new["position"][:2]) < distance + 2
+                                               for position in alternatives):
                 continue
             return dict(building_id=ident, worker_id=actor, resource=resource, game_s=after.game_s,
                         carried_before=old[resource], carried_after=new.get(resource, 0),
                         stock_before=stock(before, resource), stock_after=stock(after, resource),
-                        worker_position=new["position"], building_position=building["position"],
+                        worker_position=new["position"], building_position=current_building["position"],
                         nearest_alternative=round(other, 2), target=new["target"],
                         secondary_target=new.get("secondary_target"))
     return None

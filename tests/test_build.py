@@ -5,7 +5,7 @@ import unittest
 
 from aoe2_pilot.adapters.aoe2.xs.actions.action_feedback import ActionCheckError
 
-from aoe2_pilot.adapters.aoe2.xs.trials.build_evidence import evaluate_build
+from aoe2_pilot.adapters.aoe2.xs.trials.build_evidence import deposit, evaluate_build
 from aoe2_pilot.adapters.aoe2.xs.actions.map_action_checks import (
     build_site_review, local_activity, map_command, needs_site_review, site_context,
 )
@@ -199,6 +199,21 @@ class BuildTests(unittest.TestCase):
         self.assertFalse(evaluate_build(trace[:-1] + [tc_deposit], [command])["verified"])
         self.assertFalse(evaluate_build([trace[0], *trace[3:]], [command])["verified"])
         self.assertFalse(evaluate_build(trace, [dict(command, visible_group=[44])])["verified"])
+
+    def test_deposit_checks_completion_and_explicit_destination_in_the_event_window(self):
+        mill = dict(entity(80, "mill", position=(9, 9, 0)), build_points=35, required_points=35)
+        center = entity(12, "town_center", position=(17, 9, 0))
+        worker = dict(entity(13, food=10, position=(10, 9, 0)), secondary_target=12)
+        emptied = dict(worker, food=0, secondary_target=-1)
+        for previous, carrying in ((dict(mill, build_points=32), worker), (mill, worker),
+                                   (entity(80, "mill", position=mill["position"]), worker)):
+            with self.subTest(previous=previous):
+                before = sample(381, previous, center, carrying, food=110)
+                after = sample(383, mill, center, emptied, food=120)
+                self.assertIsNone(deposit([before, after], mill, "food", 380))
+        before = sample(422, mill, center, dict(worker, secondary_target=80), food=110)
+        after = sample(423, mill, center, emptied, food=120)
+        self.assertEqual(deposit([before, after], mill, "food", 380)["game_s"], 423)
 
 
 if __name__ == "__main__":

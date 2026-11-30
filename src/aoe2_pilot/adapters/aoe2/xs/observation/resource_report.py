@@ -83,46 +83,51 @@ def dropoff_focus(report, work_areas, review=None):
     return focus
 
 
-def dropoff_comparisons(report, work_areas, focus):
-    """Show a few actionable alternatives to the areas currently being worked."""
+def dropoff_comparisons(report, work_areas, focus, *, resources=None, research_costs=None):
+    """Present unpaid research costs and current delivery evidence independently."""
+    resources = resources or {}
+    research_costs = research_costs or {}
     comparisons = {}
-    for stock in sorted(focus):
+    for stock in sorted(focus | work_areas.keys() | research_costs.keys()):
         area = work_areas.get(stock)
         sites = report[stock]["sites"]
-        long_delivery = []
-        for work in (area, (area or {}).get("other_area")):
-            if not work:
-                continue
-            on_site = work.get("on_site_worker_ids", work["worker_ids"])
-            if not on_site:
-                continue
-            delivery = work.get("confirmed_delivery")
-            dropoff = delivery or work.get("nearest_dropoff")
-            if not dropoff or dropoff["straight_tiles"] <= WORK_AREA_TILES:
-                continue
-            candidate = min((site for site in sites if (site.get("camera_action") or site.get("build_anchor"))
-                             and dist(site["tile"], work["tile"]) <= WORK_AREA_TILES),
-                            key=lambda site: dist(site["tile"], work["tile"]), default=None)
-            problem = dict(work_site=work["site"], workers=len(on_site), assigned_workers=len(work["worker_ids"]),
-                           dropoff=dropoff, distance_basis="observed_delivery" if delivery else "nearest_estimate")
-            if candidate is not None:
-                problem["nearby_resource_site"] = dropoff_site_option(candidate)
-            long_delivery.append(problem)
-        alternatives = [site for site in sites if site.get("camera_action")
+        work = [delivery_comparison(item, sites) for item in (area, (area or {}).get("other_area")) if item]
+        alternatives = [dropoff_site_option(site) for site in sites if stock in focus and site.get("camera_action")
                         and (not area or dist(site["tile"], area["tile"]) > WORK_AREA_TILES)]
-        if not alternatives and not long_delivery:
-            continue
-        comparison = dict(
-            current_work=None if area is None else dict(
-                site=area["site"], workers=len(area["worker_ids"]),
-                confirmed_sources=len(area["current_resource_ids"]),
-                confirmed_remaining=area["current_resource_remaining"]),
-        )
-        if long_delivery:
-            comparison["long_delivery"] = long_delivery
-        comparison["can_recheck"] = [dropoff_site_option(site) for site in alternatives[:2]]
-        comparisons[stock] = comparison
+        comparison = {}
+        if stock in research_costs:
+            cost = research_costs[stock]
+            available = resources.get(stock, {}).get("stock")
+            shortfall = max(0, cost - available) if cost is not None and available is not None else None
+            comparison["research_budget"] = dict(stock=available, cost=cost, shortfall=shortfall,
+                                                 covered=None if shortfall is None else shortfall == 0)
+        if work:
+            comparison["current_delivery"] = work
+        if alternatives:
+            comparison["can_recheck"] = alternatives[:2]
+        if comparison:
+            comparisons[stock] = comparison
     return comparisons
+
+
+def delivery_comparison(area, sites):
+    delivery = area.get("confirmed_delivery")
+    dropoff = delivery or area.get("nearest_dropoff")
+    info = dict(work_site=area["site"], workers_on_site=len(area.get("on_site_worker_ids", area["worker_ids"])),
+                assigned_workers=len(area["worker_ids"]), dropoff=dropoff,
+                confirmed_remaining=area["current_resource_remaining"] or None,
+                current_target_count=len(area["current_resource_ids"]))
+    if dropoff is not None:
+        info["distance_basis"] = "observed_delivery" if delivery else "nearest_estimate"
+    if "dropoff_building" in area:
+        info["new_dropoff"] = dict(building=area["dropoff_building"], wood_cost=area.get("dropoff_wood_cost"),
+                                   can_afford_wood=area.get("can_afford_dropoff"))
+    candidate = min((site for site in sites if (site.get("camera_action") or site.get("build_anchor"))
+                     and dist(site["tile"], area["tile"]) <= WORK_AREA_TILES),
+                    key=lambda site: dist(site["tile"], area["tile"]), default=None)
+    if candidate is not None:
+        info["nearby_resource_site"] = dropoff_site_option(candidate)
+    return info
 
 
 def dropoff_site_option(site):

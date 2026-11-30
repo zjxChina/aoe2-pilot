@@ -8,6 +8,8 @@ COMMAND_COLUMNS = (36, 75, 115, 154, 194)
 
 
 COMMAND_ROWS_FROM_BOTTOM = (119, 79, 40)
+COMMAND_REFERENCE_HEIGHT = 909
+COMMAND_ICON_RADIUS = 14
 
 
 AUTO_SCOUT_BUTTON = "自动侦察"
@@ -17,7 +19,7 @@ AUTO_SCOUT_PANEL_HASHES = {"A1": 0x1F4D4E1727570A8E, "A3": 0x2D6331312931B5B4,
                           "A4": 0xBBD16933931AA301, "B5": 0xCC8C8D4D4D0CCCCC}
 
 
-AUTO_SCOUT_CLIENT_SIZES = {(1616, 909), (1621, 909), (1628, 909)}
+AUTO_SCOUT_CLIENT_SIZES = {(1616, 909), (1621, 909), (1628, 909), (1920, 1080)}
 
 
 COMMAND_PAGE_HASHES = {
@@ -43,16 +45,17 @@ COMMAND_PAGE_BUTTONS = {
 
 
 def _command_slots(size):
+    scale = size[1] / COMMAND_REFERENCE_HEIGHT
     return {
-        f"{row}{column}": (x, size[1] - offset)
+        f"{row}{column}": (round(x * scale), size[1] - round(offset * scale))
         for row, offset in zip("ABC", COMMAND_ROWS_FROM_BOTTOM)
         for column, x in enumerate(COMMAND_COLUMNS, 1)
     }
 
 
-def _command_icon_hash(image, point):
+def _command_icon_hash(image, point, radius=COMMAND_ICON_RADIUS):
     x, y = point
-    crop = image.crop((x - 14, y - 14, x + 14, y + 14))
+    crop = image.crop((x - radius, y - radius, x + radius, y + radius))
     pixels = np.asarray(crop.convert("L").resize((9, 8), Image.Resampling.LANCZOS))
     value = 0
     for bit in (pixels[:, :-1] > pixels[:, 1:]).flat:
@@ -73,7 +76,8 @@ def _command_page(image):
     if image.size not in ((1616, 909), (1621, 909)) or best > 24 or distances[1][0] - best < 24:
         name = "unknown"
     if name == "unknown" and image.size in AUTO_SCOUT_CLIENT_SIZES:
-        scout_distances = {slot: (_command_icon_hash(image, slots[slot]) ^ expected).bit_count()
+        radius = round(COMMAND_ICON_RADIUS * image.height / COMMAND_REFERENCE_HEIGHT)
+        scout_distances = {slot: (_command_icon_hash(image, slots[slot], radius) ^ expected).bit_count()
                            for slot, expected in AUTO_SCOUT_PANEL_HASHES.items()}
         if scout_distances["B5"] <= 9 and sum(bits <= 8 for bits in scout_distances.values()) >= 3:
             name, best = "scout", sum(scout_distances.values())

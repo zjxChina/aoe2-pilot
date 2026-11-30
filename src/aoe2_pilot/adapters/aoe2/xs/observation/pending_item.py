@@ -13,8 +13,8 @@ MAX_PENDING_ITEMS = 3
 ITEM_FIELDS = ("purpose", "next_step", "site", "temporary_work", "staffing_intent")
 STAGE_NAMES = ("黑暗", "封建", "城堡", "帝王")
 STAGE_PURPOSE = re.compile(
-    r"(?:升(?:级)?(?:到|至)?|进入|到达|迈入)\s*(封建|城堡|帝王)(?:时代)?"
-    r"|(封建|城堡|帝王)(?:时代)?前置"
+    r"(?:升(?:级)?(?:到|至)?|进入|到达|迈入|研发|研究)\s*(封建|城堡|帝王)(?:时代)?"
+    r"|(黑暗|封建|城堡|帝王)(?:时代)?前置"
 )
 
 
@@ -42,21 +42,25 @@ def update_pending_items(answer, items, sites, turn, *, worker_ids=None):
     result = dict(items)
     feedback = []
     for index, request in enumerate(updates, 1):
-        ident = request.get("id") if isinstance(request, dict) else None
-        if not isinstance(request, dict) or (ident is not None and
-                                              (not isinstance(ident, str) or ident not in result)):
-            feedback.append(dict(index=index, status="invalid", reason="请使用现有事项编号，新事项省略 id。"))
+        path = f"pending_items[{index - 1}]"
+        if not isinstance(request, dict):
+            feedback.append(dict(index=index, status="invalid", reason=f"{path} 必须是对象。"))
+            continue
+        ident = request.get("id")
+        if ident is not None and (not isinstance(ident, str) or ident not in result):
+            feedback.append(dict(index=index, status="invalid", reason=f"{path}.id 请使用现有事项编号，新事项省略 id。"))
             continue
         previous = result.get(ident)
-        item = update_pending_item({"pending_item": request}, previous, sites, worker_ids=worker_ids)
+        top_reason = answer.get("reason")
+        inherited_reason = ("pending_items" in answer and previous is not None
+                            and "reason" not in request
+                            and isinstance(top_reason, str) and bool(top_reason.strip()))
+        if inherited_reason:
+            request = dict(request, reason=top_reason)
+        item, problem = parse_pending_item(request, previous, sites, worker_ids=worker_ids)
         if item is None:
-            unchanged = (previous and request.get("status") == previous["status"]
-                         and all(request.get(key, previous.get(key)) == previous.get(key)
-                                 for key in ITEM_FIELDS)
-                         and ("reason" not in request or isinstance(request["reason"], str)))
-            feedback.append(dict(index=index, id=ident, status="unchanged" if unchanged else "invalid",
-                                 reason="原事项已保留。" if unchanged else
-                                 "事项未保存，请核对状态、目的、下一步、岗位意图、人选与修改理由。"))
+            feedback.append(dict(index=index, id=ident, status="invalid" if problem else "unchanged",
+                                 reason=f"{path}.{problem}，修改尚未保存。" if problem else "原事项已保留。"))
             continue
         matches = [old_id for old_id, old in result.items() if old_id != ident
                    and purpose_key(old["purpose"]) == purpose_key(item["purpose"])
@@ -73,7 +77,8 @@ def update_pending_items(answer, items, sites, turn, *, worker_ids=None):
             del result[ident]
         else:
             result[ident] = item
-        feedback.append(dict(index=index, id=ident, status="applied", item=item))
+        feedback.append(dict(index=index, id=ident, status="applied", item=item,
+                             **({"reason_source": "answer.reason"} if inherited_reason else {})))
     return result, feedback
 
 
@@ -88,12 +93,17 @@ def update_pending_item(answer, previous, sites=(), *, worker_ids=None):
     request = answer.get("pending_item")
     if not isinstance(request, dict):
         return None
+    item, _ = parse_pending_item(request, previous, sites, worker_ids=worker_ids)
+    return item
+
+
+def parse_pending_item(request, previous, sites, *, worker_ids=None):
     status = request.get("status")
     if status not in (*OPEN_STATUSES, *CLOSED_STATUSES):
-        return None
+        return None, "status 需使用 active、deferred、completed 或 closed"
     current = previous if previous and previous["status"] in OPEN_STATUSES else None
     if current is None and status != "active":
-        return None
+        return None, "status 在新建事项时必须为 active"
 
     item = {"status": status}
     for key, limit in (("purpose", 120), ("next_step", 160), ("reason", 120)):
@@ -101,39 +111,41 @@ def update_pending_item(answer, previous, sites=(), *, worker_ids=None):
         if isinstance(value, str) and value.strip():
             item[key] = value.strip()[:limit]
         elif key in request or key != "reason":
-            return None
+            return None, f"{key} 需提供非空文字"
     site = request.get("site", (current or {}).get("site"))
     if site is not None:
         if not isinstance(site, str) or not 1 <= len(site.strip()) <= 32:
-            return None
+            return None, "site 需为长度不超过 32 的非空区域编号，或为 null"
         item["site"] = site.strip()
     old_work = (current or {}).get("temporary_work")
     work = request.get("temporary_work", old_work)
     if work is not None:
         if not isinstance(work, dict):
-            return None
+            return None, "temporary_work 需为对象或 null"
         actors, resource, review_resource = (work.get(key) for key in ("actors", "resource", "review_resource"))
-        if (not actors or not valid_actors(actors, worker_ids, (old_work or {}).get("actors", ()))
-                or not isinstance(resource, str) or resource not in SOURCES
-                or not isinstance(review_resource, str) or review_resource not in SOURCES):
-            return None
+        if not actors or not valid_actors(actors, worker_ids, (old_work or {}).get("actors", ())):
+            return None, "temporary_work.actors 需提供有效且不重复的人选"
+        for field, value in (("resource", resource), ("review_resource", review_resource)):
+            if not isinstance(value, str) or value not in SOURCES:
+                return None, f"temporary_work.{field} 需为有效资源类型"
         item["temporary_work"] = dict(actors=list(actors), resource=resource, review_resource=review_resource)
     old_intent = (current or {}).get("staffing_intent")
     staffing = request.get("staffing_intent", old_intent)
     if staffing is not None:
         if not isinstance(staffing, dict):
-            return None
+            return None, "staffing_intent 需为对象或 null"
         resource = staffing.get("expected_resource")
         actors = staffing.get("actors", [])
-        if (not isinstance(resource, str) or resource not in SOURCES
-                or not valid_actors(actors, worker_ids, (old_intent or {}).get("actors", ()))):
-            return None
+        if not isinstance(resource, str) or resource not in SOURCES:
+            return None, "staffing_intent.expected_resource 需为有效资源类型"
+        if not valid_actors(actors, worker_ids, (old_intent or {}).get("actors", ())):
+            return None, "staffing_intent.actors 需提供有效且不重复的人选，尚未选人可用空列表"
         item["staffing_intent"] = dict(expected_resource=resource, actors=list(actors))
     if current:
         if all(current.get(key) == item.get(key) for key in (*ITEM_FIELDS, "status")):
-            return None
+            return None, None
         if "reason" not in item:
-            return None
+            return None, "reason 缺失"
     if item.get("site") is not None:
         same_site = current and item["site"] == current.get("site")
         if same_site and "site_tile" in current:
@@ -142,7 +154,7 @@ def update_pending_item(answer, previous, sites=(), *, worker_ids=None):
             anchor = next((row for row in sites if row["site"] == item["site"] and row.get("tile")), None)
             if anchor is not None:
                 item["site_tile"] = list(anchor["tile"])
-    return item
+    return item, None
 
 
 def pending_item_site(item, sites):
@@ -237,18 +249,29 @@ def temporary_work_review(item, site, snapshot, allocation):
                 current_targets=candidates, current_jobs=observed_actor_jobs(work["actors"], snapshot, allocation))
 
 
+def pending_target_age(item):
+    stages = []
+    for text in (item["purpose"], item["next_step"]):
+        for match in STAGE_PURPOSE.finditer(text):
+            upgrade, prerequisite = match.groups()
+            if upgrade and text[match.end():].lstrip().startswith(("后", "以后", "之后", "完成后", "完毕后")):
+                continue  # The age is a timing condition for a different task.
+            stages.append(1 if prerequisite == "黑暗" else STAGE_NAMES.index(upgrade or prerequisite))
+    # A more advanced explicit goal in either field can explain a lower-age building in the other.
+    return max(stages, default=None)
+
+
 def pending_item_view(item, sites, *, snapshot=None, allocation=None):
     if not item or item["status"] not in OPEN_STATUSES:
         return None
     site = pending_item_site(item, sites) if "site" in item else None
     result = dict(item)
+    result.pop("stage_review", None)
     if snapshot is not None and snapshot.age is not None and 0 <= snapshot.age < len(STAGE_NAMES):
-        stages = STAGE_PURPOSE.findall(item["purpose"])
-        if stages:
-            target_age = max(STAGE_NAMES.index(upgrade or prerequisite) for upgrade, prerequisite in stages)
-            if target_age <= snapshot.age:
-                result["stage_review"] = dict(status="needs_update", target_age=STAGE_NAMES[target_age],
-                                              observed_age=STAGE_NAMES[snapshot.age], game_s=snapshot.game_s)
+        target_age = pending_target_age(item)
+        if target_age is not None and target_age <= snapshot.age:
+            result["stage_review"] = dict(status="needs_update", target_age=STAGE_NAMES[target_age],
+                                          observed_age=STAGE_NAMES[snapshot.age], game_s=snapshot.game_s)
     keys = ("state", "last_seen_game_s", "sighting_game_s", "last_checked_game_s",
             "current_target_count", "known_resources", "camera_action", "build_anchor")
     if site:
