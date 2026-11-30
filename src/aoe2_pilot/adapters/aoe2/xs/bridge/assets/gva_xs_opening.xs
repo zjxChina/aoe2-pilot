@@ -13,6 +13,19 @@ const int openingBarracks = 12;
 const int openingFarm = 50;
 const int openingFeudalTech = 101;
 const int openingCastleTech = 102;
+const int openingLoom = 22;
+const int openingWheelbarrow = 213;
+const int openingHandCart = 249;
+const int openingHorseCollar = 14;
+const int openingHeavyPlow = 13;
+const int openingCropRotation = 12;
+const int openingDoubleBitAxe = 202;
+const int openingBowSaw = 203;
+const int openingTwoManSaw = 221;
+const int openingGoldMining = 55;
+const int openingGoldShaftMining = 182;
+const int openingStoneMining = 278;
+const int openingStoneShaftMining = 279;
 const int openingMarket = 84;
 const int openingBlacksmith = 103;
 const int openingArcheryRange = 87;
@@ -27,6 +40,7 @@ int lastTarget = -1;
 int lastFood = 0;
 int lastGold = 0;
 int lastWood = 0;
+int lastStone = 0;
 int lastCommandSecond = 0;
 int wantedView = 0;
 int reportedView = 0;
@@ -229,6 +243,32 @@ void openingResearch(int center = -1, int tech = 101) {
     }
 }
 
+void openingEconomicResearch(int building = -1, int tech = -1) {
+    lastCode = 10;
+    int objectId = -1;
+    if (tech == openingLoom || tech == openingWheelbarrow || tech == openingHandCart) {
+        objectId = townCenterObject;
+    } else if (tech == openingHorseCollar || tech == openingHeavyPlow || tech == openingCropRotation) {
+        objectId = openingMill;
+    } else if (tech == openingDoubleBitAxe || tech == openingBowSaw || tech == openingTwoManSaw) {
+        objectId = openingLumberCamp;
+    } else if (tech == openingGoldMining || tech == openingGoldShaftMining ||
+               tech == openingStoneMining || tech == openingStoneShaftMining) {
+        objectId = openingMiningCamp;
+    }
+    if (objectId < 0 || xsDoesUnitExist(building) == false || xsGetUnitOwner(building) != 1 ||
+        xsGetUnitObjectId(building) != objectId) {
+        return;
+    }
+    if (xsGetTechState(tech, 1) != cTechStateReady) {
+        lastCode = 11;
+        return;
+    }
+    if (xsInitiateResearch(building, tech)) {
+        lastCode = 9;
+    }
+}
+
 void openingRead() {
     if (xsOpenFile("gva_xs_opening_command") == false) {
         return;
@@ -261,6 +301,7 @@ void openingRead() {
     lastFood = xsPlayerAttribute(1, cAttributeFood);
     lastGold = xsPlayerAttribute(1, cAttributeGold);
     lastWood = xsPlayerAttribute(1, cAttributeWood);
+    lastStone = xsPlayerAttribute(1, cAttributeStone);
     lastCommandSecond = openingSecond;
     lastCode = 3;
     if (verb == 1 || verb == 5) {
@@ -307,6 +348,8 @@ void openingRead() {
         openingResearch(target, openingFeudalTech);
     } else if (verb == 10 && count == 0) {
         openingResearch(target, openingCastleTech);
+    } else if (verb == 11 && count == 0) {
+        openingEconomicResearch(target, xsArrayGetInt(requested, 0));
     }
 }
 
@@ -475,6 +518,19 @@ void openingCost(int kind = 0, int objectId = 0) {
                xsGetObjectAttribute(1, objectId, cDisabledFlag), xsGetObjectAttribute(1, objectId, cWoodCost) * 1000.0);
 }
 
+void openingTech(int tech = -1) {
+    int state = xsGetTechState(tech, 1);
+    if (state != cTechStateReady) {
+        openingRow(31, tech, state, -1);
+        return;
+    }
+    openingRow(31, tech, state, xsGetTechAttribute(1, tech, cTechResearchTime, 0), 0,
+               xsGetTechAttribute(1, tech, cTechCost, cAttributeWood),
+               xsGetTechAttribute(1, tech, cTechCost, cAttributeFood),
+               xsVectorSet(0, xsGetTechAttribute(1, tech, cTechCost, cAttributeGold),
+                           xsGetTechAttribute(1, tech, cTechCost, cAttributeStone)));
+}
+
 void openingSnapshot() {
     if (xsCreateFile(false) == false) {
         return;
@@ -509,6 +565,19 @@ void openingSnapshot() {
     openingRow(25, openingFeudalTech, villagerObject, xsGetTechAttribute(1, openingFeudalTech, cTechResearchTime, 0),
                0, xsGetTechAttribute(1, openingFeudalTech, cTechCost, cAttributeFood),
                xsGetObjectAttribute(1, villagerObject, cFoodCost) * 1000.0);
+    openingTech(openingLoom);
+    openingTech(openingWheelbarrow);
+    openingTech(openingHandCart);
+    openingTech(openingHorseCollar);
+    openingTech(openingHeavyPlow);
+    openingTech(openingCropRotation);
+    openingTech(openingDoubleBitAxe);
+    openingTech(openingBowSaw);
+    openingTech(openingTwoManSaw);
+    openingTech(openingGoldMining);
+    openingTech(openingGoldShaftMining);
+    openingTech(openingStoneMining);
+    openingTech(openingStoneShaftMining);
     workerIds = xsGetPlayerUnitIds(1, cVillagerClass, workerIds);
     centerIds = xsGetPlayerUnitIds(1, townCenterObject, centerIds);
     lumberCamps = xsGetPlayerUnitIds(1, openingLumberCamp, lumberCamps);
@@ -578,7 +647,7 @@ void openingSnapshot() {
     openingBuildings(stables, 30);
     if (lastSequence > 0) {
         openingRow(7, lastSequence, lastVerb, lastCode, lastTarget, lastCommandSecond, lastFood,
-                   xsVectorSet(lastWood, lastGold, 0));
+                   xsVectorSet(lastWood, lastGold, lastStone));
     }
     openingRow(8, frameRows, viewRequest, viewScope);
     xsCloseFile();

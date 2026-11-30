@@ -1,10 +1,11 @@
 """Parse model decisions against the current AoE2 observation."""
 
-from ..bridge.xs_bridge import BUILDINGS, FEUDAL_BUILDINGS, LABELS, MAP_RESOURCES, MAX_GATHER_ACTORS
+from ..bridge.xs_bridge import BUILDINGS, ECONOMIC_TECHS, FEUDAL_BUILDINGS, LABELS, MAP_RESOURCES, MAX_GATHER_ACTORS
 from ..bridge.xs_bridge import RESOURCES, STOCK_BY_SOURCE, available_worker, idle
 from ..observation.farm_work import require_open_farm
 from ..observation.production import town_center_targets, training_intent
 from .action_feedback import ActionCheckError
+from .economic_research import research_building
 
 
 def entity_reference(value, targets):
@@ -161,6 +162,14 @@ def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_s
             order["additional_market_purpose"] = purpose.strip()[:160]
         return order
     target = answer.get("target")
+    if feudal and action == "research":
+        technology = answer.get("technology")
+        if not isinstance(technology, str) or technology not in ECONOMIC_TECHS:
+            raise ActionCheckError("unsupported_technology", "请从 economic_research 选择当前科技。")
+        target = entity_reference(target, targets)
+        if not research_building(technology, targets.get(target, {})):
+            raise ActionCheckError("invalid_research_building", "请从该科技的 targets 选择对应的已完工己方建筑。")
+        return dict(action=action, target=target, technology=technology, actors=[])
     if action == "train" or (feudal and action in ("research_feudal", "cancel_villager")) or (
         castle and action == "research_castle"
     ):

@@ -4,8 +4,8 @@ from itertools import chain
 from math import dist
 
 from ..actions.action_protocol import entity_reference
-from ..bridge.xs_bridge import FEUDAL_BUILDINGS, MAX_GATHER_ACTORS
-from ..trials.feudal_goal import TECH_STATES
+from ..actions.economic_research import research_state
+from ..bridge.xs_bridge import FEUDAL_BUILDINGS, MAX_GATHER_ACTORS, TECH_STATES
 from ..trials.castle_goal import castle_building_status
 from .game_observation import RESOURCE_QUANTITY
 from .production import town_center_targets, training_observation
@@ -21,7 +21,8 @@ def recent_action_summary(commands, feedback, reasons=(), *, limit=6):
         action_id = order.get("action_id")
         key = ("action", action_id) if action_id else ("sequence", sequence) if sequence is not None else ("turn", turn)
         row = {key: order[key] for key in ("turn", "sequence", "action_id", "game_s", "action", "target", "actors",
-                                          "resource", "resource_id", "building", "point", "site", "site_advice")
+                                          "resource", "resource_id", "building", "point", "site", "site_advice",
+                                          "technology")
                if key in order and order[key] not in (None, [])}
         rows[key] = dict(row, delivery="sent", receipt_status="accepted")
         if turn is not None and not action_id:
@@ -52,7 +53,7 @@ def recent_action_summary(commands, feedback, reasons=(), *, limit=6):
             row["target"] = target
         params = entry.get("applied_parameters") or entry.get("requested_parameters", {})
         row.update({field: params[field] for field in ("actors", "actor", "resource", "resource_id", "building", "point", "site",
-                                                        "direction") if field in params and params[field] not in (None, [])})
+                                                        "direction", "technology") if field in params and params[field] not in (None, [])})
         if entry["receipt_status"] != "accepted":
             row.update(reason_code=entry["reason_code"], feedback=entry["message"])
         else:
@@ -61,9 +62,10 @@ def recent_action_summary(commands, feedback, reasons=(), *, limit=6):
         details = entry.get("details") or {}
         if recovery := details.get("camera_action"):
             row["camera_action"] = recovery
-        for key in ("farm_options", "castle_buildings", "farm", "worker", "conflicting_build",
+        for key in ("farm_options", "resource_options", "castle_buildings", "farm", "worker", "conflicting_build",
                     "existing_markets", "market_trade_supported", "passage_gaps",
-                    "footprint_blockers", "same_area_candidate", "max_actions", "unsent_actions"):
+                    "footprint_blockers", "same_area_candidate", "max_actions", "unsent_actions",
+                    "unaffordable"):
             if key in details:
                 row[key] = details[key]
         if entry.get("dispatch", {}).get("remaining_actors"):
@@ -98,6 +100,12 @@ def action_facts(request, snapshot):
                     food=snapshot.food, gold=snapshot.minerals.get("gold"),
                     required_food=snapshot.castle_food_cost, required_gold=snapshot.castle_gold_cost,
                     castle_buildings=castle_building_status(snapshot))
+    if action == "research":
+        technology = request.get("technology")
+        if isinstance(technology, str):
+            info = snapshot.economic_techs.get(technology, {})
+            return dict(tech_state=research_state(snapshot, technology), cost=info.get("cost"))
+        return {}
     if action == "camera":
         return dict(camera=snapshot.camera[:2], zoom=snapshot.zoom)
     facts = {}
@@ -177,6 +185,8 @@ def observed_effect(view, context, order):
         state = observed.castle_state if action == "research_castle" else observed.feudal_state
         return dict(state=TECH_STATES.get(state, "unknown"), age=observed.age,
                     queue=context.research_queue)
+    if action == "research":
+        return dict(state=research_state(observed, order["technology"]))
     if action == "camera" and view.last_camera and view.last_camera["sequence"] == order["sequence"]:
         return view.last_camera
     if action == "train":

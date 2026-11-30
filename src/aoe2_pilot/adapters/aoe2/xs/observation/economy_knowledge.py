@@ -7,7 +7,7 @@ from ..bridge.xs_bridge import RESOURCES, SOURCES, STOCK_BY_SOURCE
 BASE_ECONOMY_CARD = "economy-allocation"
 ECONOMY_CARDS = (BASE_ECONOMY_CARD, "food-income", "wood-income", "gold-income",
                  "stone-income", "resource-dropoff", "building-layout", "find-food-xs", "villager-production",
-                 "feudal-prerequisites", "castle-prerequisites")
+                 "feudal-prerequisites", "castle-prerequisites", "economic-research")
 
 CARD_TOPICS = (
     "按现有收入、库存和近期支出调整各资源分工",
@@ -21,6 +21,7 @@ CARD_TOPICS = (
     "比较村民训练、待出生队列、新人上岗与近期食物支出",
     "哪些建筑可用于升封建，如何根据建筑用途选择",
     "升城堡的资源、封建建筑前置和城镇中心研发条件",
+    "村民、农田、伐木、采金和采石科技的用途及研发队列取舍",
 )
 
 KNOWLEDGE_DIRECTORY = (

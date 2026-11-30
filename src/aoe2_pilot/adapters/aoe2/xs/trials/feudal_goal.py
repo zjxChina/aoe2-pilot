@@ -7,7 +7,7 @@ import json
 from ...knowledge import read_card
 from .castle_goal import CASTLE_GOAL, CASTLE_TOOL, castle_research_blocker
 from ..actions.action_feedback import ActionCheckError
-from ..bridge.xs_bridge import MAP_RESOURCES, STANDARD_FEUDAL_FOOD, STANDARD_FEUDAL_SECONDS
+from ..bridge.xs_bridge import MAP_RESOURCES, STANDARD_FEUDAL_FOOD, STANDARD_FEUDAL_SECONDS, TECH_STATES
 from ..observation.economy_knowledge import KNOWLEDGE_DIRECTORY
 from ..observation.game_observation import owned_building_status, scout_feedback
 from ..observation.production import pending_villager_births, town_center_production
@@ -15,8 +15,6 @@ from ..observation.resource_ledger import planned_building_budget
 from ..observation.site_review import SITE_REVIEW_PROTOCOL, site_review_feedback
 
 
-TECH_STATES = {-2: "invalid", -1: "disabled", 0: "not_ready", 1: "ready",
-               2: "researching", 3: "done", 4: "queued"}
 REJECTIONS = {
     10: "游戏没有接受这座城镇中心的升级指令。请核对队列和游戏状态。",
     11: "游戏当前未允许封建研发，或研发已经在队列中。请看游戏反馈。",
@@ -36,6 +34,7 @@ TOOLS = """\n每轮只返回一个JSON对象。action 是本轮请求执行的�
 农田也可以省略 point，用 {"action":"build","building":"farm","actors":[村民ID],"site":已完工的城镇中心或磨坊ID}，工具在该交粮点旁找空地。自选坐标时省略 site。建造和镜头可用当前实体的 id 或 tag。
 住房和兵营可以省略 point，用 site:"view" 在当前视野找空地，或用 site:[地图X,地图Y] 指定大致区域。工具先比较对已观察到的采食活动的影响，再比较施工距离与周边空间。要优先保留潜在田区，可设置 preserve_farm_space:true。也可自行指定 point。
 {"action":"train","target":城镇中心编号,"reason":"依据"}。target 从本轮 town_center_production.centers 取 tag 或 id。preflight_blockers 列出当前人口或食物限制，空列表表示这两项已满足。accepted_pending_birth_at_least 是已接受但尚未核对到出生的订单下界，0 表示目前没有这类证据，null 表示采样不足。player_births_since_last_training_receipt 是收到该城镇中心最近一条训练回执后，己方全局观察到的出生数量。
+{"action":"research","technology":科技键,"target":建筑编号,"reason":"依据"}。可选经济科技，从本轮 economic_research 中状态为 ready 且 affordable 的项目选择科技和 targets。城镇中心的科技、出村、升时代共用队列，各资源建筑使用自己的队列。用途可查 economic-research。
 {"action":"camera","target":本轮实体ID,"reason":"依据"}。己方城镇中心 T 可从远处直接回看。也可用 point 选地图白十字，或从 camera_steps 选 direction。回查可用 {"action":"camera","site":"S1","reason":"回看浆果"}，site 也接受本轮实体 ID。W1 是当前伐木区，F1 是当前采食区。远处工作区会先接近一段，last_camera 记录原目的地。换过去后用新画面判断能做什么。
 {"action":"auto_scout","target":己方开局斥候ID,"reason":"依据"}。开局有斥候时优先开启一次游戏自带的自动侦察，之后经营基地。已开启时让它独立探路，无需重复发送。
 {"action":"scout","target":己方斥候ID,"point":[地图X,地图Y],"reason":"想探的方向"}。E 是斥候。在当前白色网格选一处可行走地面，可以朝相邻未探明区域前进。切镜头时按基地、固定资源区或地图方向查看，斥候单独行动。
@@ -246,7 +245,7 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
                   production=None, farm_targets=(), action_summary=(), dropoff_comparisons=None,
                   pending_items=(), pending_feedback=(), mining_survey=None, castle_trial=False,
                   site_review_updates=(), include_instructions=True, owned_buildings=None, staffing_review=None,
-                  building_progress=None):
+                  building_progress=None, research_options=None):
     castle_phase = castle_trial and snapshot.age >= 1
     available = Counter(row["kind"] for row in targets if row["kind"] in MAP_RESOURCES)
     visible_resources = {kind: available[kind] for kind in sorted(MAP_RESOURCES)}
@@ -271,6 +270,8 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
     economy["town_center_production"] = (
         production if production is not None else town_center_production(snapshot, (), commands)
     )
+    if research_options:
+        economy["economic_research"] = research_options
     if castle_phase:
         economy["research_conditions"] = dict(target_age="城堡", game_state=context["castle"],
                                               research_available=context["castle_research_available"],
@@ -478,7 +479,7 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
         decision_focus += ("\n近期行动简报。receipt_status 是游戏回执，observed 是后续观察。"
                            "结果未知时先看现场。采集请求因旧编号未发送、并附 camera_action 时，"
                            "可选择回查该矿区，再从新画面的 current_targets 选编号。"
-                           "建造反馈中的 camera_action 可用于回看视野外的拟建区域。\n"
+                           "建造反馈的 resource_options 是当时的备选服务区。可用备选区或反馈所附的 camera_action 回查，再依据新画面选址。\n"
                            "farm_options 是找不到田位后已核对的其他范围、交粮点或回查动作。"
                            "当前状态和回执较旧记录更新时，请按新证据改变安排。\n"
                            + json.dumps(action_summary, ensure_ascii=False))

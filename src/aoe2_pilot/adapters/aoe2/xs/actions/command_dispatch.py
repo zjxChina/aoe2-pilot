@@ -7,10 +7,11 @@ from ..trials.feudal_goal import REJECTIONS as RESEARCH_REJECTIONS
 from ..observation.game_observation import RESOURCE_QUANTITY, mark_site
 from ..observation.production import town_center_targets, training_conditions
 from .action_feedback import ActionCheckError
+from .economic_research import validate_economic_research
 from .map_action_checks import REJECTIONS, check_villager_travel, require_available_worker
 from ..trials.records import append
 from ..bridge.transport import publish
-from ..bridge.xs_bridge import ACCEPTED_CODES, INBOX, MAP_RESOURCES, encode
+from ..bridge.xs_bridge import ACCEPTED_CODES, ECONOMIC_TECHS, INBOX, MAP_RESOURCES, encode
 
 
 ACCEPTED_FEEDBACK = {
@@ -19,6 +20,7 @@ ACCEPTED_FEEDBACK = {
     "build": ("build_accepted", "awaiting_foundation_observation", "XS 已调用游戏建造接口，等待地基证据。"),
     "research_feudal": ("research_accepted", "awaiting_research_observation", "游戏接受研发请求，等待队列和研发进度。"),
     "research_castle": ("research_accepted", "awaiting_research_observation", "游戏接受城堡研发请求，等待队列和研发进度。"),
+    "research": ("research_accepted", "awaiting_research_observation", "游戏接受经济科技研发请求，等待观察队列和进度。"),
     "camera": ("camera_accepted", "awaiting_camera_observation", "游戏接受换镜头请求，等待新视野核对。"),
     "scout": ("scout_accepted", "awaiting_scout_observation", "XS 已下达斥候移动命令，等待观察。"),
 }
@@ -77,6 +79,8 @@ def command_from(decision, observed, current):
     if decision["action"] == "research_castle":
         from ..trials.castle_goal import validate_castle_research
         return validate_castle_research(current)
+    if decision["action"] == "research":
+        return validate_economic_research(decision, current)
     if target["kind"] == "wood" and target["wood"] <= 0:
         raise ActionCheckError("resource_depleted", "Tree no longer has wood")
     if target["kind"] == "hunt" and target["food"] <= 0:
@@ -107,7 +111,9 @@ def dispatch_command(profile, output, collector, sequence, verb, decision, view,
     observed, image, annotated = view.snapshot, view.image, view.annotated
     submitted = time.monotonic()
     try:
-        packet = encode(collector.token, sequence, verb, decision["target"], decision["actors"], decision.get("point"))
+        tech_id = ECONOMIC_TECHS[decision["technology"]][0] if decision["action"] == "research" else None
+        packet = encode(collector.token, sequence, verb, decision["target"], decision["actors"], decision.get("point"),
+                        tech_id=tech_id)
     except ValueError as error:
         if feedback is not None:
             feedback(current=observed, stage="dispatch", decision=decision, sequence=sequence,
@@ -163,6 +169,9 @@ def dispatch_command(profile, output, collector, sequence, verb, decision, view,
                            11: "游戏当前未允许研发城堡时代，或已在研发队列。",
                            12: "下令时食物不足以研发城堡时代。",
                            14: "下令时黄金不足以研发城堡时代。"}.get(receipt["code"], rejected_reason)
+    if not accepted and action == "research":
+        rejected_reason = {10: "游戏未接受该建筑的科技研发，请核对建筑、队列和资源。",
+                           11: "该科技已不可下令，请核对最新科技状态。"}.get(receipt["code"], rejected_reason)
     if receipt["code"] == 15 and action == "build":
         rejected_reason = "游戏报告这种建筑当前不可建，请核对时代和建筑前置。"
     if not accepted and action == "train":

@@ -15,6 +15,7 @@ from .game_observation import build_observation, camera_result, camera_steps, en
 from .game_observation import map_point_visible, mark_failed_placements, mark_site, resource_search_context
 from .game_observation import owned_building_status, visible_resource_stats
 from ..actions.build_site import farm_search_options, occupied_tiles
+from ..actions.economic_research import economic_research_options
 from ..actions.map_action_checks import local_activity
 from ..actions.train_queue import cancellation_target
 from ..trials.placement_feedback import placement_history, summarize_placements
@@ -237,6 +238,7 @@ def prepare_feudal_prompt(view, context, evidence, commands, previous_error, *,
     search = resource_search_context(observed, descriptions, look_options, resource_views,
                                      intent=search_intent, commands=commands)
     resource_views = [*search["other_recent_views"], search["current"]]
+    research_options = economic_research_options(observed, commands)
     prompt = feudal_prompt(observed, commands, evidence, descriptions, previous_error,
                            food_transition=context.food,
                            placements=context.placements,
@@ -255,7 +257,7 @@ def prepare_feudal_prompt(view, context, evidence, commands, previous_error, *,
                            mining_survey=mine_review, site_review_updates=site_review_updates,
                            staffing_review=review,
                            castle_trial=castle_trial, include_instructions=False, owned_buildings=owned_buildings,
-                           building_progress=building_progress)
+                           building_progress=building_progress, research_options=research_options)
     append(log, dict(event="food_observation", turn=turn, game_s=observed.game_s,
                      knowledge_cards=cards_for_context(cards, knowledge_plan), knowledge_plan=knowledge_plan,
                      dropoff_resources=sorted(dropoff_resources), dropoff_comparisons=comparisons,
@@ -270,6 +272,7 @@ def prepare_feudal_prompt(view, context, evidence, commands, previous_error, *,
                      workforce=context.workforce,
                      auto_scout_result=auto_scout_result, camera_steps=look_options, last_camera=last_camera,
                      resource_search=search, research_queue=context.research_queue,
+                     **({"economic_research": research_options} if research_options else {}),
                      town_center_production=context.production, farm_targets=context.farm_targets,
                      view_activity=context.view_activity,
                      site_review=pending_site_review, site_review_updates=site_review_updates,

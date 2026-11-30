@@ -4,7 +4,7 @@ from ..actions.action_protocol import require_decision_action
 
 
 MAX_BATCH_ACTIONS = 3
-BATCH_ACTIONS = {"gather", "assign_farm", "build", "train", "research_feudal", "research_castle", "scout", "camera"}
+BATCH_ACTIONS = {"gather", "assign_farm", "build", "train", "research_feudal", "research_castle", "research", "scout", "camera"}
 OPENING_ACTIONS = BATCH_ACTIONS | {"auto_scout", "cancel_villager", "observe"}
 
 

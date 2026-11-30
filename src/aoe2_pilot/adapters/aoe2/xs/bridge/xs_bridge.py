@@ -39,6 +39,25 @@ LABELS = {"wood": "W", "berries": "B", "livestock": "F", "hunt": "D", "worker": 
 VIEW_SCOPES = {0: "legacy", 1: "compact", 2: "full", 3: "focused"}
 VIEW_RESPONSE_TIMEOUT = 8
 SCOUT_MOVE = 9
+ECONOMIC_RESEARCH = 11
+ECONOMIC_TECHS = {
+    "loom": (22, "town_center"),
+    "wheelbarrow": (213, "town_center"),
+    "hand_cart": (249, "town_center"),
+    "horse_collar": (14, "mill"),
+    "heavy_plow": (13, "mill"),
+    "crop_rotation": (12, "mill"),
+    "double_bit_axe": (202, "lumber_camp"),
+    "bow_saw": (203, "lumber_camp"),
+    "two_man_saw": (221, "lumber_camp"),
+    "gold_mining": (55, "mining_camp"),
+    "gold_shaft_mining": (182, "mining_camp"),
+    "stone_mining": (278, "mining_camp"),
+    "stone_shaft_mining": (279, "mining_camp"),
+}
+ECONOMIC_TECH_NAMES = {ident: name for name, (ident, _) in ECONOMIC_TECHS.items()}
+TECH_STATES = {-2: "invalid", -1: "disabled", 0: "not_ready", 1: "ready",
+               2: "researching", 3: "done", 4: "queued"}
 AUTO_SCOUT_ACTION, AUTO_SCOUT_ORDER = 701, 801
 KINDS = {2: "worker", 3: "wood", 4: "berries", 5: "livestock", 6: "town_center",
          9: "lumber_camp", 10: "mill", 11: "mining_camp", 12: "gold", 13: "stone",
@@ -49,11 +68,17 @@ ACCEPTED_CODES = {1, 2, 4, 7, 9, 13}
 MAX_GATHER_ACTORS = 6
 
 
-def encode(token, sequence=0, verb=0, target=-1, actors=(), point=None):
+def encode(token, sequence=0, verb=0, target=-1, actors=(), point=None, *, tech_id=None):
     ids = tuple(actors)
     if len(ids) > MAX_GATHER_ACTORS:
         raise ValueError("Up to six actor IDs are accepted in one command")
     payload = list(ids) + [-1] * (MAX_GATHER_ACTORS - len(ids))
+    if verb == ECONOMIC_RESEARCH:
+        if tech_id not in ECONOMIC_TECH_NAMES or ids or point is not None:
+            raise ValueError("Economic research needs a supported technology and a building target")
+        payload[0] = tech_id
+    elif tech_id is not None:
+        raise ValueError("Technology IDs are reserved for economic research")
     if point is not None:
         if verb not in (3, 4, 6, SCOUT_MOVE) or len(ids) > 1:
             raise ValueError("Map points are reserved for build, camera and scout commands")
@@ -103,6 +128,7 @@ class Snapshot:
     castle_gold_cost: int | None = None
     castle_research_seconds: int | None = None
     buildable_castle_buildings: dict = field(default_factory=dict)
+    economic_techs: dict = field(default_factory=dict)
 
     def records(self, kind):
         return {unit: value for unit, value in self.entities.items() if value["kind"] == kind}
@@ -152,14 +178,17 @@ def decode(data, token):
     villager_food_cost, feudal_food_cost, feudal_research_seconds = None, None, None
     castle_state = castle_food = castle_gold = castle_seconds = None
     buildable = {}
+    economic_techs = {}
     for row in records[1:-1]:
         _, _, _, kind, unit, master, action, target, wood, food, x, y, z, extra, _ = row
         if kind == 7:
             receipt = dict(sequence=unit, verb=master, code=action, target=target, game_s=wood, food_before=food)
-            if master in (3, 6):
+            if master in (3, 6, ECONOMIC_RESEARCH):
                 receipt["wood_before"] = x // 1000
-            elif master == 10:
+            if master in (10, ECONOMIC_RESEARCH):
                 receipt["gold_before"] = y // 1000
+            if master == ECONOMIC_RESEARCH:
+                receipt["stone_before"] = z // 1000
         elif kind == 14:
             minerals = {"gold": wood, "stone": food}
         elif kind == 15 and unit in entities:
@@ -187,6 +216,13 @@ def decode(data, token):
             castle_state = master
             castle_food, castle_gold = (value if value >= 0 else None for value in (wood, food))
             castle_seconds = action if action > 0 else None
+        elif kind == 31:
+            name = ECONOMIC_TECH_NAMES.get(unit)
+            if name is None or name in economic_techs:
+                return None
+            cost = (dict(food=max(0, food), wood=max(0, wood), gold=max(0, y // 1000), stone=max(0, z // 1000))
+                    if action >= 0 else None)
+            economic_techs[name] = dict(state=master, seconds=action if action >= 0 else None, cost=cost)
         elif kind in KINDS:
             label = KINDS[kind]
             row_entity = dict(id=unit, kind=label, master=master, action=action, target=target,
@@ -205,7 +241,8 @@ def decode(data, token):
                     tuple(component / 1000 for component in head[10:13]), head[5] / 1000,
                     head[13], entities, receipt, minerals, age, feudal_state, view_request, VIEW_SCOPES[scope],
                     scout_berries, farm_available, building_wood_costs, villager_food_cost, feudal_food_cost,
-                    feudal_research_seconds, castle_state, castle_food, castle_gold, castle_seconds, buildable)
+                    feudal_research_seconds, castle_state, castle_food, castle_gold, castle_seconds, buildable,
+                    economic_techs)
 
 
 def idle(unit):

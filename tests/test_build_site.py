@@ -217,14 +217,21 @@ class BuildSiteTests(unittest.TestCase):
         trees = [entity(41 + i, "wood", wood=100, position=(22.5 + i, 21.5, 0)) for i in range(3)]
         view = replace(sample(30, worker, isolated, *trees), camera=(20, 20, 0))
         option = dict(site="forest-41", tile=[22.5, 21.5], state="visible", build_anchor="W41")
-        report = {"wood": {"sites": [option]}}
+        recheck = dict(site="forest-51", tile=[35.5, 21.5], state="recheck", known_resources=10,
+                       camera_action=dict(action="camera", site="forest-51"))
+        report = {"wood": {"sites": [option, recheck]}}
         selected = dict(action="build", building="lumber_camp", actors=[11], accept_site_tradeoff=True)
         for point in ({}, {"point": [18, 19]}):
             with self.subTest(point=point), self.assertRaises(ActionCheckError) as rejected:
                 resolve_build_site(dict(selected, resource_id=40, **point), view.entities,
                                    view, self.size, {}, resource_report=report)
             self.assertEqual(rejected.exception.reason_code, "woodline_unconfirmed")
-            self.assertEqual(rejected.exception.details["resource_options"], [option])
+            feedback = dict(turn=3, game_s=30, action="build", delivery="not_sent", receipt_status="not_applicable",
+                            reason_code=rejected.exception.reason_code, message=str(rejected.exception),
+                            details=rejected.exception.details)
+            summary, = recent_action_summary([], [feedback])
+            self.assertEqual(summary["resource_options"], [option, recheck])
+            self.assertEqual(summary["delivery"], "not_sent")
         plan = resolve_build_site(dict(selected, site="forest-41"), view.entities,
                                   view, self.size, {}, resource_report=report)
         self.assertEqual(plan["site_grounding"]["source_ids"], [41, 42, 43])

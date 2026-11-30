@@ -7,6 +7,7 @@ from .action_feedback import ActionCheckError
 from .build_site import EXTRA_OCCUPANCY_BUILDINGS
 from .building_space import footprint_bounds
 from .command_dispatch import command_from, resource_to_recheck
+from .economic_research import QUEUE_ACTIONS
 from .map_action_checks import map_command, recheck_build_binding
 from ..bridge.xs_bridge import VIEW_RESPONSE_TIMEOUT
 from ..observation.game_observation import owned_building_status
@@ -22,10 +23,9 @@ def check_batch_conflicts(decision, sent):
         if (decision["action"] == prior["action"] == "gather" and decision.get("resource") == "farm"
                 and decision["target"] == prior["target"]):
             raise ActionCheckError("batch_farm_conflict", "这块农田已在本批分配给一名村民。")
-        if (decision["action"] in ("train", "research_feudal", "research_castle")
-                and prior["action"] in ("train", "research_feudal", "research_castle")
+        if (decision["action"] in QUEUE_ACTIONS and prior["action"] in QUEUE_ACTIONS
                 and decision["target"] == prior["target"]):
-            raise ActionCheckError("batch_queue_conflict", "这个城镇中心本批已收到队列命令，请根据新队列决定下一步。")
+            raise ActionCheckError("batch_queue_conflict", "这座建筑本批已收到队列命令，请根据新队列决定下一步。")
         if decision["action"] == prior["action"] == "build":
             left, top, right, bottom = footprint_bounds(decision["point"], decision["building"])
             x1, y1, x2, y2 = footprint_bounds(prior["point"], prior["building"])
