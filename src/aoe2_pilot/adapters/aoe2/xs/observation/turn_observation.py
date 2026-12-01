@@ -25,6 +25,7 @@ from .resource_ledger import food_budget, planned_building_budget, resource_comp
 from .resource_report import dropoff_comparisons, dropoff_focus, mining_survey_feedback, resource_report
 from .pending_item import pending_item_view, pending_sites
 from .work_area import WORK_AREAS, resource_work_area, summarize_work_areas
+from .work_continuity import worker_jobs
 from .workforce import dispatch_descriptions, recent_dispatch, resource_allocation, staffing_context
 from .workforce import work_source_status, workforce_context
 from ..bridge.xs_bridge import LABELS, Snapshot, available_worker
@@ -70,6 +71,11 @@ def observe_turn(observed, image, samples, initial, commands, *, feudal_trial, m
     farms = farm_assignments(observed, previous) if feudal_trial else None
     annotated, targets, descriptions = build_observation(observed, image, initial, map_actions=map_actions,
                                                          farms=farms)
+    if feudal_trial:
+        jobs = worker_jobs(observed, samples, farms)
+        for row in descriptions:
+            if row["kind"] == "worker" and row["id"] in jobs:
+                row["current_job"] = jobs[row["id"]]
     look_options = camera_steps(observed, capture_size) if map_actions else {}
     last_camera = camera_result(observed, commands) if map_actions else None
     return TurnObservation(observed, image, capture_size, annotated, targets, descriptions,
@@ -231,8 +237,9 @@ def prepare_feudal_prompt(view, context, evidence, commands, previous_error, *,
     review = (staffing_review.observe(observed, allocation, context.production, action_summary, turn=turn, samples=samples)
               if staffing_review is not None else {})
     sites = pending_sites(context)
-    item_view = [dict(view, id=ident) for ident, item in (pending_items or {}).items()
-                 if (view := pending_item_view(item, sites, snapshot=observed, allocation=context.allocation)) is not None]
+    item_view = [dict(details, id=ident) for ident, item in (pending_items or {}).items()
+                 if (details := pending_item_view(item, sites, snapshot=observed, allocation=context.allocation,
+                                                 samples=samples)) is not None]
     recent_failures = list(action_failures)
     descriptions = dispatch_descriptions(descriptions, context.allocation)
     search = resource_search_context(observed, descriptions, look_options, resource_views,

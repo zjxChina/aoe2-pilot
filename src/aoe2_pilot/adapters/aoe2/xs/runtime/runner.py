@@ -16,9 +16,10 @@ from ..bridge.xs_bridge import Collector, VIEW_RESPONSE_TIMEOUT, prepared_token
 from ..actions.action_protocol import parse_decision
 from ..observation.economy_knowledge import knowledge_choice
 from ..observation.action_evidence import action_facts
+from ..observation.work_continuity import reassignment_review
 from ..trials.smoke_trial import evaluate, smoke_prompt
 from .knowledge_decision import KnowledgeDecision
-from .action_batch import action_id, decision_actions, run_batch
+from .action_batch import StepResult, action_id, decision_actions, run_batch
 
 
 def window_matches(first, current):
@@ -114,9 +115,12 @@ def play(args, collector, model, initial_snapshot, deadline, *,
         return partial(record_action_feedback, action_feedback, log, turn, frame.frame_id,
                        observed, request, partial(action_facts, request), action_id=ident)
 
-    def skip_step(request, ident, boundary):
-        recorder(request, ident)(current=collector.samples()[-1], stage="batch", reason_code=boundary,
-                                 message="本批已停止，未尝试该动作。", delivery="not_attempted")
+    def skip_step(request, ident, reason, *, dependencies=()):
+        message = ("前序依赖未获完整接受，未尝试该动作。" if dependencies
+                   else "本批已停止，未尝试该动作。")
+        recorder(request, ident)(current=collector.samples()[-1], stage="batch", reason_code=reason,
+                                 message=message, delivery="not_attempted",
+                                 details={"dependency_outcomes": dependencies} if dependencies else None)
 
     def check_window():
         with system_dpi_context():
@@ -178,13 +182,13 @@ def play(args, collector, model, initial_snapshot, deadline, *,
             if name == "observe":
                 append(log, dict(metadata, decision=decision))
                 time.sleep(1)
-                return None
+                return StepResult("not_applicable")
             if name == "auto_scout":
                 if not (auto_scout_result and auto_scout_result["status"] == "sent_unconfirmed"
                         and auto_scout_result["target"] == decision["target"]):
                     auto_scout_result = enable_scout(decision["target"], captured)
                 append(log, dict(metadata, event="auto_scout", source="model", decision=decision, result=auto_scout_result))
-                return None
+                return StepResult("not_applicable")
             if name == "finish":
                 if not evidence["verified"]:
                     raise ValueError("伐木场的交付还未核实")
@@ -194,7 +198,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                 assessments = decision["assessments"]
                 append(log, dict(metadata, decision=decision))
                 stop, end_run = "extensions_assessed", True
-                return stop
+                return StepResult("not_applicable", boundary=stop)
             if name == "cancel_villager":
                 target = decision["target"]
                 if target != economy_observation.production.get("cancel_villager_target"):
@@ -217,7 +221,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                          delivery=outcome.get("delivery", "sent" if status == "confirmed" else "not_sent"),
                          receipt_status={"confirmed": "accepted", "not_sent": "not_applicable",
                                          "sent_unconfirmed": "unknown"}[status])
-                return None
+                return StepResult("not_applicable")
             check_batch_conflicts(decision, sent)
             if feudal_trial and name == "build":
                 pending = pending_duplicate(current, collector.samples(), commands, decision)
@@ -272,6 +276,8 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                     decision["site_review_accepted"] = review["checks"]
                 elif review:
                     decision["site_advice"] = review["checks"]
+            work_reassignment = (reassignment_review(decision, current, observed, samples)
+                                 if feudal_trial and decision["action"] == "gather" else None)
             require_current_view(observed, collector.samples()[-1])
             check_window()
             if time.monotonic() >= deadline or (post_feudal and collector.samples()[-1].game_s >= economy_end):
@@ -292,25 +298,29 @@ def play(args, collector, model, initial_snapshot, deadline, *,
             append(log, dict(metadata, error=f"{type(error).__name__}: {error}"))
             if reason in ("window_changed", "time_budget"):
                 stop, end_run = reason, True
-            if end_run or reason in ("view_changed", "game_clock_stalled", "action_view_timeout"):
-                return reason
-            return None
+            boundary = reason if end_run or reason in ("view_changed", "game_clock_stalled", "action_view_timeout") else None
+            return StepResult("not_sent", reason, boundary)
         append(log, dict(metadata, decision=decision))
         sequence += 1
         result = dispatch_command(args.profile, output, collector, sequence, verb, decision, view,
                                   turn=turn, log=log, commands=commands, action_failures=action_failures,
-                                  feudal_trial=feudal_trial, feedback=feedback, deadline=deadline)
+                                  feudal_trial=feudal_trial, feedback=feedback, deadline=deadline,
+                                  work_reassignment=work_reassignment)
         previous_error = result["previous_error"]
-        if result["receipt_status"] == "unknown":
+        status = result["receipt_status"]
+        if status == "unknown":
             stop, end_run = previous_error, True
-            return "receipt_unknown"
-        if result["receipt_status"] == "accepted":
+            return StepResult(status, result["reason_code"], boundary="receipt_unknown")
+        if status == "accepted":
             sent.append(commands[-1])
             if name == "build":
-                    site_reviews.pop(previous_key, None)
-        if name == "camera":
-            return "camera_requires_new_view"
-        return None
+                site_reviews.pop(previous_key, None)
+            if decision.get("remaining_actors"):
+                return StepResult("partial", "gather_partial")
+        if result["delivery"] == "not_sent":
+            status = "not_sent"
+        boundary = "camera_requires_new_view" if name == "camera" else None
+        return StepResult(status, result["reason_code"], boundary)
 
     try:
         for turn in range(first_turn, first_turn + args.turns):
@@ -425,7 +435,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                 # Intent updates are independent of whether the proposed game actions can be sent.
                 pending_items, pending_feedback = update_pending_items(
                     answer, pending_items, pending_sites(economy_observation), turn,
-                    worker_ids=observed.records("worker"))
+                    worker_ids=observed.records("worker"), game_s=observed.game_s)
                 if pending_feedback:
                     append(log, dict(event="pending_items", turn=turn, game_s=observed.game_s,
                                      items=pending_items, feedback=pending_feedback))

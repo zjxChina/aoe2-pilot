@@ -26,7 +26,7 @@ ECONOMY_GOAL = "你是游戏 Agent，操作《帝国时代 II：决定版》蓝�
 RESEARCH_TOOL = ('\n{"action":"research_feudal","target":城镇中心编号,"reason":"依据"}。target 从本轮 town_center_production.centers 取 tag 或 id。'
                  'research_available 为 true 时才可尝试，游戏正常扣费和计时。')
 TOOLS = """\n每轮只返回一个JSON对象。action 是本轮请求执行的操作，reason 用一句话解释同一个决定，批次内逐项适用。决定等待时用 observe；以后再做的事可写进待办，由你在后续轮次决定是否下令。工具：
-需要连续执行当前视野中已经明确的独立操作时，可提交 {"action":"batch","actions":[一到三条完整动作]}，按你给的顺序逐条发令。每轮只处理前三条，超出的动作会逐条反馈为未发送。不同村民的派工和建造可以一起提交。同一个村民或斥候本批只分配一次。后项不能依赖前项尚未完成的施工、出生或研发。camera 只能是本轮执行的最后一条；需要去新视野继续的事项写入待办。observe、auto_scout 和取消村民单独提交。
+需要连续操作时，可提交 {"action":"batch","actions":[一到三条完整动作]}，按你给的顺序逐条发令。每轮只处理前三条，超出的动作会逐条反馈为未发送。同一个村民或斥候本批只分配一次。如果某项以本批前面的指令被接受为前提，在这项写 "depends_on":[1]（引用本批前序动作，从 1 开始，可写多个）。前项被拒、未发送或部分执行时，跳过依赖它的动作，独立动作仍可执行。若决定依赖已有人接手、施工完工、出生或研发结果，先用新观察核实，接受回执只表示指令获接受。camera 只能是本轮执行的最后一条；需要去新视野继续的事项写入待办。observe、auto_scout 和取消村民单独提交。
 {"action":"gather","actors":[村民ID],"resource":"food","target":"B10352","reassign":true,"reason":"依据"}。用于野生食物、木材、黄金和石料。resource 可省略，也可写与目标匹配的资源大类或具体类型。target 从本轮 current_targets 选标签，标注图只画其中一部分编号，approx_screen 提供画面坐标。每次最多发6人。整组改派可列出按优先顺序排列的完整名单。dispatch 记录请求、已发送和未发送的人选以及游戏回执。未发送的人由你在新画面重新决定。reassign 表示明确改派当前工作。
 {"action":"build","building":"mill","actors":[一名村民ID],"point":[地图X,地图Y],"reason":"依据"}。建筑可选 mill、lumber_camp、mining_camp、house、barracks、farm。资源建筑的服务区见下一条。木材费用见 costs.building_wood。用原图选空地，用标注图白色十字确认中心坐标，允许半格。build 改变施工者的工作。房屋与资源营地占2×2格，兵营和农田3×3格。
 伐木场、采矿营地、磨坊须用本轮 resource_id 或 site 绑定要服务的资源区，即使用作升级前置也需要绑定。伐木场要确认连片树林，单株或不相连的散树可继续采集，但不能当作林区绑定。采矿营地可绑定当前矿点及其所在矿区。site 可用 resource_report 的区域编号或本轮工作区 F1、F2、W1、gold、stone。工作区编号会随分工变化，继续建设前要核对实际区域。可同时给 point 自选落点，也可省略 point 让工具找空地。只知道历史位置时先回查或补视野。磨坊若用于在周围发展农田，可给 point、site:null 和 unbound_purpose:"farm_area"，在 reason 写明准备在哪里造田，先复核周围空间和已有交粮点。
@@ -44,8 +44,9 @@ TOOLS = """\n每轮只返回一个JSON对象。action 是本轮请求执行的�
 本轮有明确的跨轮后续安排时，把它写在顶层 "pending_items":[{"status":"active","purpose":"要解决的问题","next_step":"下一步或回查条件","site":"可选的资源区编号"}]，尤其是切镜头后才能做的事。最多保留三条。新事项省略 id，同一目的用已有 id 更新。顶层 reason 可作为多条更新的共同理由，个别事项可以写自己的 reason。暂缓用 deferred，确认完成用 completed，放弃用 closed。省略某事项会保留它。可以一边执行其他动作一边更新待办。
 若要跨轮补某类采集人手，可在待办附 "staffing_intent":{"expected_resource":"food","actors":[]}。资源可选 food、wood、gold、stone。尚未选人时 actors 留空，选定后填你决定的村民编号。staffing_intent_review 对照期望岗位与已观察的实际岗位。可修改期望、人选或暂缓，更新时附 reason。临时岗位可沿用 temporary_work，期待的后续岗位仍保留。待办完成由你明确提交。staffing_intent 可设为 null 清除。
 如果你决定先临时安排一批村民，等目标资源可派工后再考虑改派，可在对应待办附 "temporary_work":{"actors":[你选的村民编号],"resource":"wood","review_resource":"gold"}。资源可选 food、wood、gold、stone。把回查条件写在 next_step，限定区域时用 site 指定要回看的区域。待办已满时可更新已有事项，或先明确关闭旧事项。temporary_work_review 同时给出这些人的实际岗位与本轮可选目标。targets_visible 只表示看到可派工目标，是否调人、调哪些人仍由你决定。要删除这项临时安排，可更新该待办并把 temporary_work 设为 null。
+如果你决定等指定村民交完这趟再考虑改派，可在待办附 "after_delivery":{"actors":[村民编号],"resource":"food"}。after_delivery_review 按人报告已核对到的交付，是否改派由你决定。设为 null 可清除这个回查条件。
 W树、B浆果、F家畜、D猎物、G金矿、S石矿、V村民、T城镇中心、L伐木场、M磨坊、C采矿场、H住房、A兵营、P农田、E斥候。可对 D 使用 gather。hunt_with_retaliation_risk 中的活猎物会反击，普通采集命令会直接接近目标。资源只能使用当前列表里的编号。根据新画面和状态区分已发送、已施工、已完成。
-workforce 的 stalled_ids 是连续约20游戏秒无目标、无携带、位置未明显改变的村民，即使游戏 idle 为 false 也值得核对，改派时用 reassign。农田的 uncertain 表示可能有人在交粮或返回。研发期间仍可继续经营。
+workforce 的 stalled_ids 是连续约20游戏秒无目标、无携带、位置未明显改变的村民，即使游戏 idle 为 false 也值得核对，改派时用 reassign。村民的 current_job 记录当前资源目标、携带量和已能辨认的返回状态。农田的 uncertain 表示可能有人在交粮或返回。回执的 work_reassignment 记录改派前的工作，农田变化以随后 current_farm_states 的观察为准。研发期间仍可继续经营。
 按用途选址。建交付点先选接下来要持续采的林区、食物区或矿区，再比较是否需要新建筑。城镇中心收四种资源，采矿营地收金和石。可以先回查成片资源。农田靠交粮点。其他建筑选址时，先看完整占地和周围间隙，给村民往返城镇中心、交付点和工作区留出通路。距离为直线格数。"""
 
 WORK_TOOLS = (

@@ -1,13 +1,22 @@
 from collections import deque
+from dataclasses import replace
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import time
+from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+
+from PIL import Image
 
 from aoe2_pilot.adapters.aoe2.xs.actions.action_feedback import ActionCheckError
 from aoe2_pilot.adapters.aoe2.xs.actions.action_preflight import check_batch_conflicts, require_market_review
 from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
 from aoe2_pilot.adapters.aoe2.xs.observation.action_evidence import recent_action_summary
 from aoe2_pilot.adapters.aoe2.xs.observation.pending_item import pending_item_view, update_pending_items
-from aoe2_pilot.adapters.aoe2.xs.runtime.action_batch import decision_actions, run_batch
+from aoe2_pilot.adapters.aoe2.xs.runtime.action_batch import StepResult, decision_actions, run_batch
+from aoe2_pilot.adapters.aoe2.xs.runtime.runner import play
 from xs_fixtures import entity, sample
 
 
@@ -38,7 +47,8 @@ class ActionBatchTests(TestCase):
         answers = [dict(action="gather"), dict(action="build"), dict(action="camera")]
         actions, deferred = decision_actions(dict(action="batch", actions=answers), allow_batch=True)
         self.assertEqual(deferred, ())
-        execute = Mock(side_effect=[None, None, "camera_requires_new_view"])
+        execute = Mock(side_effect=[StepResult("accepted"), StepResult("accepted"),
+                                    StepResult("accepted", boundary="camera_requires_new_view")])
         skipped = Mock()
         run_batch(actions, 171, execute, skipped)
         self.assertEqual([call.args for call in execute.call_args_list],
@@ -56,7 +66,7 @@ class ActionBatchTests(TestCase):
         actions, deferred = decision_actions(dict(action="batch", actions=[*first, *rest]), allow_batch=True)
         self.assertEqual(actions, tuple(first))
         self.assertEqual(deferred, tuple(rest))
-        execute = Mock(return_value=None)
+        execute = Mock(return_value=StepResult("accepted"))
         skipped = Mock()
         run_batch(actions, 122, execute, skipped)
         self.assertEqual([call.args for call in execute.call_args_list],
@@ -71,13 +81,99 @@ class ActionBatchTests(TestCase):
 
     def test_uncertain_receipt_leaves_remaining_steps_unattempted(self):
         actions = [dict(action="train"), dict(action="build"), dict(action="camera")]
-        execute = Mock(return_value="receipt_unknown")
+        execute = Mock(return_value=StepResult("unknown", "receipt_timeout", "receipt_unknown"))
         skipped = Mock()
         run_batch(actions, 172, execute, skipped)
         execute.assert_called_once_with(actions[0], "172.1")
         self.assertEqual([call.args for call in skipped.call_args_list],
                          [(actions[1], "172.2", "receipt_unknown"),
                           (actions[2], "172.3", "receipt_unknown")])
+
+    def test_batch_dependencies_require_unique_earlier_step_numbers(self):
+        first = dict(action="gather")
+        for invalid in (1, None, [False], [0], [2], [3], [1, 1], ["1"]):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "depends_on"):
+                decision_actions(dict(action="batch", actions=[first, dict(first, depends_on=invalid)]),
+                                 allow_batch=True)
+        with self.assertRaisesRegex(ValueError, "depends_on"):
+            decision_actions(dict(first, depends_on=[1]), allow_batch=True)
+
+    def test_full_acceptance_unlocks_dependencies_and_partial_results_do_not(self):
+        gather = dict(action="gather")
+        build = dict(action="build", depends_on=[1])
+        train = dict(action="train", depends_on=[1, 2])
+        for first_result in (StepResult("accepted"), StepResult("partial", "gather_partial"),
+                             StepResult("rejected", "xs_rejected")):
+            with self.subTest(first_result=first_result):
+                execute = Mock(side_effect=[first_result, StepResult("accepted"), StepResult("accepted")])
+                skipped = Mock()
+                actions, _ = decision_actions(dict(action="batch", actions=[gather, build, train]), allow_batch=True)
+                run_batch(actions, 14, execute, skipped)
+                if first_result.status == "accepted":
+                    self.assertEqual(execute.call_count, 3)
+                    skipped.assert_not_called()
+                else:
+                    execute.assert_called_once_with(gather, "14.1")
+                    first = dict(action_id="14.1", status=first_result.status, reason_code=first_result.reason_code)
+                    second = dict(action_id="14.2", status="not_attempted", reason_code="batch_dependency_unmet")
+                    self.assertEqual([call.kwargs["dependencies"] for call in skipped.call_args_list],
+                                     [[first], [first, second]])
+
+    def test_runner_skips_failed_farm_handoff_and_reports_dependency_in_next_prompt(self):
+        center = entity(10, "town_center")
+        field = dict(entity(20, "farm"), build_points=15, required_points=15, hit_points=480, max_hit_points=480)
+        farmer = entity(30, target=20, action=609, food=4)
+        newcomer = entity(31)
+        berries = entity(40, "berries", food=100)
+        first = replace(sample(10, center, field, farmer, newcomer, berries), age=0, feudal_state=0)
+        current = replace(first, game_s=11)
+        followup = replace(first, game_s=12)
+        history = [first]
+        collector = Mock(token=42)
+
+        def view_at(snapshot):
+            history.append(snapshot)
+            return snapshot
+
+        views = iter([first, followup])
+        collector.request_view.side_effect = lambda **kwargs: view_at(next(views))
+        collector.samples.side_effect = lambda: [*history, current] if history[-1] == first else history[:]
+        collector.wait.return_value = replace(current, receipt=dict(sequence=1, code=2, game_s=11))
+        model = Mock()
+        model.ask.side_effect = [dict(action="batch", actions=[
+            dict(action="gather", actors=[31], target="P20", resource="food"),
+            dict(action="gather", actors=[30], target="B40", resource="food", reassign=True, depends_on=[1]),
+            dict(action="train", target="T10"),
+        ]), dict(action="observe")]
+        window = SimpleNamespace(handle=1, process_id=2, process="aoe2", title="fixture",
+                                 client_origin=(0, 0), client_size=(800, 600), foreground=True)
+        capture = (SimpleNamespace(frame_id="fixture"), Image.new("RGB", (800, 600)),
+                   None, None, None, SimpleNamespace(window=window))
+
+        with (TemporaryDirectory() as tmp,
+              patch("aoe2_pilot.adapters.aoe2.live_capture.capture_window", return_value=capture),
+              patch("aoe2_pilot.adapters.windows.capture.WindowCapture") as resolver,
+              patch("aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch.publish") as publish,
+              patch("aoe2_pilot.adapters.aoe2.xs.runtime.runner.time.sleep")):
+            resolver.return_value.resolve.return_value = window
+            output = Path(tmp)
+            args = SimpleNamespace(build_dropoffs=False, castle=False, feudal=True, output=output, profile=output,
+                                   turns=2, model_seconds=4, map="arena")
+            result = play(args, collector, model, first, time.monotonic() + 30, initial={30, 31})
+            events = [json.loads(line) for line in (output / "actions.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(result["status"], "turn_budget")
+        publish.assert_called_once()
+        self.assertEqual([command["action"] for command in result["commands"]], ["train"])
+        failure, skip, train = [row for row in events if row.get("event") == "action_feedback"]
+        self.assertEqual((failure["action_id"], failure["reason_code"]), ("1.1", "farm_occupied"))
+        self.assertEqual((skip["action_id"], skip["delivery"], skip["reason_code"]),
+                         ("1.2", "not_attempted", "batch_dependency_unmet"))
+        self.assertEqual(skip["details"]["dependency_outcomes"],
+                         [dict(action_id="1.1", status="not_sent", reason_code="farm_occupied")])
+        self.assertEqual(train["receipt_status"], "accepted")
+        next_prompt = model.ask.call_args_list[1].kwargs["prompt"]
+        self.assertIn("dependency_outcomes", next_prompt)
+        self.assertIn("batch_dependency_unmet", next_prompt)
 
     def test_receipts_and_unsent_attempts_do_not_share_a_summary_entry(self):
         sent = [dict(turn=172, action_id="172.1", sequence=20, game_s=181, action="train", target=9776)]

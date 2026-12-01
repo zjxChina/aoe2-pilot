@@ -1,5 +1,7 @@
 """Normalize model replies and run a short sequence against one observation."""
 
+from dataclasses import dataclass
+
 from ..actions.action_protocol import require_decision_action
 
 
@@ -8,25 +10,41 @@ BATCH_ACTIONS = {"gather", "assign_farm", "build", "train", "research_feudal", "
 OPENING_ACTIONS = BATCH_ACTIONS | {"auto_scout", "cancel_villager", "observe"}
 
 
+@dataclass(frozen=True)
+class StepResult:
+    status: str
+    reason_code: str | None = None
+    boundary: str | None = None
+
+
 def decision_actions(answer, *, allow_batch=False):
     """Split a decision into this turn's actions and proposals beyond its budget."""
     action = require_decision_action(answer)
     if action != "batch":
+        if "depends_on" in answer:
+            raise ValueError("depends_on 只能用于批次内的动作。")
         if allow_batch and action not in OPENING_ACTIONS:
             raise ValueError(f"未知动作 {action!r}，请提交本轮支持的动作或 observe。")
         return (answer,), ()
     if not allow_batch:
         raise ValueError("当前模式不支持批次，请提交单条动作。")
+    if "depends_on" in answer:
+        raise ValueError("depends_on 应写在批次内对应的动作上。")
     actions = answer.get("actions")
     if not isinstance(actions, list) or not actions:
         raise ValueError("actions 必须是包含至少一条动作的列表。")
     scheduled = actions[:MAX_BATCH_ACTIONS]
-    for index, request in enumerate(scheduled):
+    for index, request in enumerate(scheduled, 1):
         name = require_decision_action(request)
         if name not in BATCH_ACTIONS:
-            raise ValueError(f"第 {index + 1} 条动作 {name} 不能放在批次中，请单独提交。")
-        if name == "camera" and index != len(scheduled) - 1:
+            raise ValueError(f"第 {index} 条动作 {name} 不能放在批次中，请单独提交。")
+        if name == "camera" and index != len(scheduled):
             raise ValueError("camera 必须是本轮执行的最后一条。请把需要新视野的动作留在待办。")
+        dependencies = request.get("depends_on", [])
+        if (not isinstance(dependencies, list)
+                or any(type(step) is not int or not 1 <= step < index for step in dependencies)
+                or len(set(dependencies)) != len(dependencies)):
+            raise ValueError(f"第 {index} 条动作的 depends_on 必须是本批前序动作的不重复序号列表，从 1 开始。")
     return tuple(scheduled), tuple(actions[MAX_BATCH_ACTIONS:])
 
 
@@ -35,11 +53,22 @@ def action_id(turn, index):
 
 
 def run_batch(actions, turn, execute, skipped):
-    """Continue independent steps unless the executor requests a fresh observation or stops."""
+    """Run dependencies only after full acceptance and keep global stop boundaries."""
     boundary = None
+    results = {}
     for index, request in enumerate(actions, 1):
         ident = action_id(turn, index)
         if boundary is not None:
             skipped(request, ident, boundary)
-        else:
-            boundary = execute(request, ident)
+            continue
+        unmet = [dict(action_id=action_id(turn, step), status=results[step].status,
+                      reason_code=results[step].reason_code)
+                 for step in request.get("depends_on", ()) if results[step].status != "accepted"]
+        if unmet:
+            reason = "batch_dependency_unmet"
+            skipped(request, ident, reason, dependencies=unmet)
+            results[index] = StepResult("not_attempted", reason)
+            continue
+        outcome = execute(request, ident)
+        results[index] = outcome
+        boundary = outcome.boundary

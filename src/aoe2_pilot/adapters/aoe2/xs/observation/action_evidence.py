@@ -10,6 +10,7 @@ from ..trials.castle_goal import castle_building_status
 from .game_observation import RESOURCE_QUANTITY
 from .production import town_center_targets, training_observation
 from .work_area import WORK_AREA_TILES
+from .work_continuity import observed_reassignment
 
 
 def recent_action_summary(commands, feedback, reasons=(), *, limit=6):
@@ -22,7 +23,7 @@ def recent_action_summary(commands, feedback, reasons=(), *, limit=6):
         key = ("action", action_id) if action_id else ("sequence", sequence) if sequence is not None else ("turn", turn)
         row = {key: order[key] for key in ("turn", "sequence", "action_id", "game_s", "action", "target", "actors",
                                           "resource", "resource_id", "building", "point", "site", "site_advice",
-                                          "technology")
+                                          "technology", "work_reassignment")
                if key in order and order[key] not in (None, [])}
         rows[key] = dict(row, delivery="sent", receipt_status="accepted")
         if turn is not None and not action_id:
@@ -65,7 +66,7 @@ def recent_action_summary(commands, feedback, reasons=(), *, limit=6):
         for key in ("farm_options", "resource_options", "castle_buildings", "farm", "worker", "conflicting_build",
                     "existing_markets", "market_trade_supported", "passage_gaps",
                     "footprint_blockers", "same_area_candidate", "max_actions", "unsent_actions",
-                    "unaffordable"):
+                    "unaffordable", "work_reassignment", "dependency_outcomes"):
             if key in details:
                 row[key] = details[key]
         if entry.get("dispatch", {}).get("remaining_actors"):
@@ -167,6 +168,9 @@ def observed_action_feedback(view, context, commands, feedback, *, samples=()):
         effect = None
         if order is not None and observed.game_s > order["game_s"]:
             effect = observed_effect(view, context, order)
+            if review := order.get("work_reassignment"):
+                entry = dict(entry, details=dict(entry.get("details") or {},
+                                                work_reassignment=observed_reassignment(review, view.farm_states)))
         result.append(dict(entry, observed_effect=dict(effect, game_s=observed.game_s)) if effect else entry)
     return result
 

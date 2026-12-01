@@ -6,6 +6,7 @@ from ..observation.farm_work import validate_farm_gather
 from ..trials.feudal_goal import REJECTIONS as RESEARCH_REJECTIONS
 from ..observation.game_observation import RESOURCE_QUANTITY, mark_site
 from ..observation.production import town_center_targets, training_conditions
+from ..observation.work_continuity import accepted_reassignment
 from .action_feedback import ActionCheckError
 from .economic_research import validate_economic_research
 from .map_action_checks import REJECTIONS, check_villager_travel, require_available_worker
@@ -107,7 +108,8 @@ def resource_to_recheck(decision, observed):
 
 
 def dispatch_command(profile, output, collector, sequence, verb, decision, view, *,
-                     turn, log, commands, action_failures, feudal_trial, feedback=None, deadline=None):
+                     turn, log, commands, action_failures, feudal_trial, feedback=None, deadline=None,
+                     work_reassignment=None):
     observed, image, annotated = view.snapshot, view.image, view.annotated
     submitted = time.monotonic()
     try:
@@ -119,7 +121,7 @@ def dispatch_command(profile, output, collector, sequence, verb, decision, view,
             feedback(current=observed, stage="dispatch", decision=decision, sequence=sequence,
                      reason_code="invalid_packet", message=str(error))
         return dict(sequence=sequence, delivery="not_sent", receipt_status="not_applicable", receipt_code=None,
-                    effect=None, previous_error=str(error))
+                    effect=None, reason_code="invalid_packet", previous_error=str(error))
     try:
         publish(profile / INBOX, packet)
     except OSError:
@@ -128,7 +130,7 @@ def dispatch_command(profile, output, collector, sequence, verb, decision, view,
                      reason_code="mailbox_write_failed", message="写入 XS 命令文件失败，请先核对游戏状态。",
                      delivery="unknown", receipt_status="unknown")
         return dict(sequence=sequence, delivery="unknown", receipt_status="unknown", receipt_code=None,
-                    effect=None, previous_error="mailbox_write_failed")
+                    effect=None, reason_code="mailbox_write_failed", previous_error="mailbox_write_failed")
     if "dispatch" in decision:
         decision["dispatch"] = partial_gather_dispatch(decision, sent=True)
     append(log, dict(turn=turn, sequence=sequence, submitted=True, command=decision))
@@ -153,13 +155,15 @@ def dispatch_command(profile, output, collector, sequence, verb, decision, view,
                      reason_code="receipt_timeout", message="指令已发送，等待回执超时。请先核对后续观察。",
                      delivery="sent", receipt_status="unknown")
         return dict(sequence=sequence, delivery="sent", receipt_status="unknown", receipt_code=None,
-                    effect=None, previous_error="receipt_timeout")
+                    effect=None, reason_code="receipt_timeout", previous_error="receipt_timeout")
     receipt = receipt_frame.receipt
     if "dispatch" in decision:
         decision["dispatch"] = partial_gather_dispatch(decision, sent=True, receipt_code=receipt["code"])
     command = dict(decision, turn=turn, sequence=sequence, game_s=receipt["game_s"], code=receipt["code"],
                    receipt_elapsed_s=round(time.monotonic() - submitted, 3))
     accepted = receipt["code"] in ACCEPTED_CODES
+    if accepted and work_reassignment is not None:
+        command["work_reassignment"] = accepted_reassignment(work_reassignment, commands, turn)
     if accepted and decision["action"] == "train":
         command["player_villagers_created_at_receipt"] = receipt_frame.created
     append(log, dict(turn=turn, receipt=receipt, command=command))
@@ -178,12 +182,14 @@ def dispatch_command(profile, output, collector, sequence, verb, decision, view,
         rejected_reason = "XS 回执未接受训练，具体原因未区分。"
     if receipt["code"] == 3 and action == "gather":
         rejected_reason = "XS 未接受这批派工。资源目标或至少一名村民未通过检查，具体原因未知。"
+    reason_code, effect, message = (ACCEPTED_FEEDBACK[action] if accepted else
+                                    ("training_rejected" if action == "train" else "xs_rejected", None, rejected_reason))
     if feedback is not None:
-        reason_code, effect, message = (ACCEPTED_FEEDBACK[action] if accepted else
-                                        ("training_rejected" if action == "train" else "xs_rejected", None, rejected_reason))
+        details = {"work_reassignment": command["work_reassignment"]} if "work_reassignment" in command else None
         feedback(current=receipt_frame, stage="receipt", decision=decision, sequence=sequence,
                  receipt_code=receipt["code"], receipt_game_s=receipt["game_s"], delivery="sent",
-                 receipt_status="accepted" if accepted else "rejected", reason_code=reason_code, message=message, effect=effect)
+                 receipt_status="accepted" if accepted else "rejected", reason_code=reason_code, message=message,
+                 effect=effect, details=details)
     if accepted:
         commands.append(command)
         previous_error = None
@@ -196,5 +202,4 @@ def dispatch_command(profile, output, collector, sequence, verb, decision, view,
                                   "game_rejected", rejected_reason, code=receipt["code"])
             previous_error = None
     return dict(sequence=sequence, delivery="sent", receipt_status="accepted" if accepted else "rejected",
-                receipt_code=receipt["code"], effect=ACCEPTED_FEEDBACK.get(action, (None, None))[1] if accepted else None,
-                previous_error=previous_error)
+                receipt_code=receipt["code"], effect=effect, reason_code=reason_code, previous_error=previous_error)

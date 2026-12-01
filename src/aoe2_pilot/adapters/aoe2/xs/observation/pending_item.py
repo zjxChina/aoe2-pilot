@@ -6,11 +6,12 @@ from math import dist
 
 from ..bridge.xs_bridge import LABELS, SOURCES, available_worker
 from .work_area import WORK_AREA_TILES
+from .work_continuity import delivery_review
 
 OPEN_STATUSES = ("active", "deferred")
 CLOSED_STATUSES = ("completed", "closed")
 MAX_PENDING_ITEMS = 3
-ITEM_FIELDS = ("purpose", "next_step", "site", "temporary_work", "staffing_intent")
+ITEM_FIELDS = ("purpose", "next_step", "site", "temporary_work", "staffing_intent", "after_delivery")
 STAGE_NAMES = ("黑暗", "封建", "城堡", "帝王")
 STAGE_PURPOSE = re.compile(
     r"(?:升(?:级)?(?:到|至)?|进入|到达|迈入|研发|研究)\s*(封建|城堡|帝王)(?:时代)?"
@@ -26,7 +27,7 @@ def pending_sites(context):
     return [site for row in context.allocation["resource_report"].values() for site in row["sites"]] + context.survey_sites
 
 
-def update_pending_items(answer, items, sites, turn, *, worker_ids=None):
+def update_pending_items(answer, items, sites, turn, *, worker_ids=None, game_s=None):
     """Apply explicit changes in order and return a result for every proposed change."""
     updates = answer.get("pending_items")
     if "pending_items" not in answer:
@@ -57,7 +58,7 @@ def update_pending_items(answer, items, sites, turn, *, worker_ids=None):
                             and isinstance(top_reason, str) and bool(top_reason.strip()))
         if inherited_reason:
             request = dict(request, reason=top_reason)
-        item, problem = parse_pending_item(request, previous, sites, worker_ids=worker_ids)
+        item, problem = parse_pending_item(request, previous, sites, worker_ids=worker_ids, game_s=game_s)
         if item is None:
             feedback.append(dict(index=index, id=ident, status="invalid" if problem else "unchanged",
                                  reason=f"{path}.{problem}，修改尚未保存。" if problem else "原事项已保留。"))
@@ -97,7 +98,7 @@ def update_pending_item(answer, previous, sites=(), *, worker_ids=None):
     return item
 
 
-def parse_pending_item(request, previous, sites, *, worker_ids=None):
+def parse_pending_item(request, previous, sites, *, worker_ids=None, game_s=None):
     status = request.get("status")
     if status not in (*OPEN_STATUSES, *CLOSED_STATUSES):
         return None, "status 需使用 active、deferred、completed 或 closed"
@@ -141,6 +142,22 @@ def parse_pending_item(request, previous, sites, *, worker_ids=None):
         if not valid_actors(actors, worker_ids, (old_intent or {}).get("actors", ())):
             return None, "staffing_intent.actors 需提供有效且不重复的人选，尚未选人可用空列表"
         item["staffing_intent"] = dict(expected_resource=resource, actors=list(actors))
+    old_delivery = (current or {}).get("after_delivery")
+    delivery = request.get("after_delivery", old_delivery)
+    if delivery is not None:
+        if not isinstance(delivery, dict):
+            return None, "after_delivery 需为对象或 null"
+        actors, resource = delivery.get("actors"), delivery.get("resource")
+        if not actors or not valid_actors(actors, worker_ids, (old_delivery or {}).get("actors", ())):
+            return None, "after_delivery.actors 需提供有效且不重复的人选"
+        if not isinstance(resource, str) or resource not in SOURCES:
+            return None, "after_delivery.resource 需为有效资源类型"
+        since = game_s
+        if old_delivery and old_delivery["resource"] == resource and old_delivery["actors"] == actors:
+            since = old_delivery["since_game_s"]
+        if since is None:
+            return None, "after_delivery 缺少本轮观察时间"
+        item["after_delivery"] = dict(actors=list(actors), resource=resource, since_game_s=since)
     if current:
         if all(current.get(key) == item.get(key) for key in (*ITEM_FIELDS, "status")):
             return None, None
@@ -261,7 +278,7 @@ def pending_target_age(item):
     return max(stages, default=None)
 
 
-def pending_item_view(item, sites, *, snapshot=None, allocation=None):
+def pending_item_view(item, sites, *, snapshot=None, allocation=None, samples=()):
     if not item or item["status"] not in OPEN_STATUSES:
         return None
     site = pending_item_site(item, sites) if "site" in item else None
@@ -280,6 +297,8 @@ def pending_item_view(item, sites, *, snapshot=None, allocation=None):
             result["site_observation"]["matched_site"] = site["site"]
     elif "site" in item:
         result["site_observation"] = {"state": "reference_not_in_current_report"}
+    if snapshot is not None and "after_delivery" in item:
+        result["after_delivery_review"] = delivery_review(item["after_delivery"], snapshot, samples)
     if snapshot is not None and allocation is not None:
         if "temporary_work" in item:
             result["temporary_work_review"] = temporary_work_review(item, site, snapshot, allocation)
