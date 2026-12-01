@@ -404,6 +404,9 @@ class Win32CaptureBackend:
                 origin = win32gui.ClientToScreen(handle, (0, 0))
             except Exception:
                 return True
+            size = (int(right - left), int(bottom - top))
+            if any(dimension < 0 for dimension in size):
+                return True
             try:
                 _, process_id = win32process.GetWindowThreadProcessId(handle)
             except Exception:
@@ -416,7 +419,7 @@ class Win32CaptureBackend:
                     minimized=bool(win32gui.IsIconic(handle)),
                     foreground=handle == foreground,
                     client_origin=(int(origin[0]), int(origin[1])),
-                    client_size=(int(right - left), int(bottom - top)),
+                    client_size=size,
                     process=_process_basename(process_id),
                     process_id=int(process_id or 0),
                 )

@@ -1,16 +1,43 @@
 """Read-only window capture: matching, validation, failure modes and cleanup."""
 
 from dataclasses import replace
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from aoe2_pilot.adapters.windows.capture import (
     CaptureError,
     CapturedWindow,
+    Win32CaptureBackend,
     WindowCapture,
     WindowInfo,
     WindowSpec,
 )
 from aoe2_pilot.core.clock import ManualClock
+
+
+class Win32WindowEnumerationTests(unittest.TestCase):
+    def test_invalid_geometry_on_another_window_does_not_block_the_game(self):
+        rectangles = {1: (0, 0, 1152, -7), 2: (0, 0, 1920, 1080)}
+
+        def enum_windows(visit, extra):
+            for handle in rectangles:
+                self.assertTrue(visit(handle, extra))
+
+        gui = SimpleNamespace(
+            GetForegroundWindow=lambda: 2,
+            GetWindowText=lambda handle: "Unrelated window" if handle == 1 else "AoE2:DE",
+            GetClientRect=rectangles.__getitem__,
+            ClientToScreen=lambda _, point: point,
+            IsWindowVisible=lambda _: True,
+            IsIconic=lambda _: False,
+            EnumWindows=enum_windows,
+        )
+        process = SimpleNamespace(GetWindowThreadProcessId=lambda handle: (0, handle))
+        with patch.dict("sys.modules", win32gui=gui, win32process=process), \
+                patch("aoe2_pilot.adapters.windows.capture._process_basename", return_value="aoe2de_s.exe"):
+            game = WindowCapture(Win32CaptureBackend(), ManualClock()).resolve(WindowSpec(handle=2))
+        self.assertEqual(game.client_size, (1920, 1080))
 
 
 def window(
