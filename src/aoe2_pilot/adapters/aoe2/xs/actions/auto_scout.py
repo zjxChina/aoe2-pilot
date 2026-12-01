@@ -1,9 +1,10 @@
 """Enable the original game's Auto Scout command and verify it through XS."""
 
 import time
+from math import dist
 
 from aoe2_pilot.adapters.aoe2.action_gate import Blocked, guarded_input
-from .scout_panel import AUTO_SCOUT_CLIENT_SIZES, auto_scout_button_point
+from .scout_panel import AUTO_SCOUT_CLIENT_SIZES, auto_scout_button_point, scout_panel_visible
 
 from ..bridge.xs_bridge import auto_scouting
 from ..observation.game_observation import map_point_visible, view_point
@@ -55,7 +56,7 @@ def enable_auto_scout(collector, target, captured, *, clock, deadline, recapture
             return dict(status="not_sent", stage=stage, reason=receipt.code)
         stage = "activate"
         time.sleep(min(0.15, max(0, expires_at - clock.monotonic())))
-        receipt, _ = click(selected, command_point)
+        receipt, activated = click(selected, command_point)
     except Blocked as error:
         status = "already_active" if error.reason == "already_active" else "not_sent"
         return dict(status=status, stage=stage, reason=error.reason)
@@ -72,5 +73,30 @@ def enable_auto_scout(collector, target, captured, *, clock, deadline, recapture
     except (TimeoutError, RuntimeError):
         return dict(status="sent_unconfirmed", stage="verify", reason="auto_scout_state_unconfirmed")
     scout = observed.records("scout")[target]
+
+    def deselect_point(_, image):
+        if not scout_panel_visible(image):
+            raise Blocked("scout_panel_unconfirmed")
+        snapshot, _ = latest_scout()
+        width, height = image.size
+        projection_width = SCOUT_PROJECTION_WIDTH.get(image.size)
+        positions = [view_point(entity["position"], snapshot.camera, snapshot.zoom, image.size,
+                                projection_width=projection_width) for entity in snapshot.entities.values()]
+        # Stay in the central playfield, away from controls and screen-edge scrolling.
+        candidates = [(round(width * x), round(height * y))
+                      for y in (0.28, 0.45, 0.62) for x in (0.22, 0.40, 0.60, 0.78)]
+        distance, point = max((min(dist(candidate, position) for position in positions), candidate)
+                              for candidate in candidates)
+        if distance < height * 0.06:
+            raise Blocked("deselect_point_unavailable")
+        return point
+
+    try:
+        cleared, _ = guarded_input(clock=clock, captured=activated,
+                                   expires_at=min(deadline, clock.monotonic() + 2), recapture=recapture,
+                                   clicker=clicker, action="left_click", resolve_point=deselect_point)
+        selection_clear = dict(status=cleared.status, reason=cleared.code)
+    except Blocked as error:
+        selection_clear = dict(status="not_sent", reason=error.reason)
     return dict(status="confirmed", stage="verify", game_s=observed.game_s,
-                action_code=scout["action"], order_code=scout["order"])
+                action_code=scout["action"], order_code=scout["order"], selection_clear=selection_clear)

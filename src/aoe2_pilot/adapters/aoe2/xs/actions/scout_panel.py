@@ -63,6 +63,19 @@ def _command_icon_hash(image, point, radius=COMMAND_ICON_RADIUS):
     return value
 
 
+def _scout_icon_distances(image, slots, scout_slots):
+    radius = round(COMMAND_ICON_RADIUS * image.height / COMMAND_REFERENCE_HEIGHT)
+    return [(_command_icon_hash(image, slots[slot], radius) ^ AUTO_SCOUT_PANEL_HASHES[slot]).bit_count()
+            for slot in scout_slots]
+
+
+def scout_panel_visible(image):
+    """Check the selection panel without relying on the Auto Scout toggle's appearance."""
+    return image.size in AUTO_SCOUT_CLIENT_SIZES and all(
+        bits <= 8 for bits in _scout_icon_distances(image, _command_slots(image.size), ("A1", "A3", "A4"))
+    )
+
+
 def _command_page(image):
     """Recognize known menu layouts, retaining unknown for other panels."""
     slots = _command_slots(image.size)
@@ -76,11 +89,9 @@ def _command_page(image):
     if image.size not in ((1616, 909), (1621, 909)) or best > 24 or distances[1][0] - best < 24:
         name = "unknown"
     if name == "unknown" and image.size in AUTO_SCOUT_CLIENT_SIZES:
-        radius = round(COMMAND_ICON_RADIUS * image.height / COMMAND_REFERENCE_HEIGHT)
-        scout_distances = {slot: (_command_icon_hash(image, slots[slot], radius) ^ expected).bit_count()
-                           for slot, expected in AUTO_SCOUT_PANEL_HASHES.items()}
-        if scout_distances["B5"] <= 9 and sum(bits <= 8 for bits in scout_distances.values()) >= 3:
-            name, best = "scout", sum(scout_distances.values())
+        scout_distances = _scout_icon_distances(image, slots, ("A1", "A3", "A4", "B5"))
+        if scout_distances[-1] <= 9 and sum(bits <= 8 for bits in scout_distances) >= 3:
+            name, best = "scout", sum(scout_distances)
     return {"page": name, "buttons": dict(COMMAND_PAGE_BUTTONS.get(name, {})),
             "distance_bits": best, "method": "command_icon_hash"}
 
