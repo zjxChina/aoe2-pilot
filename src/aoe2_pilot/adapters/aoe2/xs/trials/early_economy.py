@@ -1,0 +1,53 @@
+"""Objectives and official teaching guidance for Art of War Early Economy."""
+
+from functools import partial
+
+from .task_mode import (
+    Objective, TaskProfile, age_progress, building_progress, stockpile_progress, task_progress, villager_progress,
+)
+
+
+FOOD_TARGET = 500
+VILLAGER_TARGET = 21
+MEDAL_DEADLINES = (("gold", 480), ("silver", 600), ("bronze", 780))
+
+GUIDANCE = """原版教学建议持续出村，人口接近上限时提前补房，用斥候探索城镇中心周边。左侧树林旁可建伐木场，基地北侧浆果旁可建磨坊。教学还介绍由村民引野猪回基地，斥候负责探路。根据当前视野、可用行动和资源选择采食方式。"""
+
+FOOD_ACTIONS = (("gather", "food"), ("gather", "wood"), ("build", "farm"), ("bring_livestock", None))
+
+EARLY_ECONOMY = TaskProfile(
+    name="孙子兵法·早期经济",
+    objectives=(
+        Objective("stockpile_food", "囤积 500 食物", partial(stockpile_progress, resource="food", target=FOOD_TARGET),
+                  (*FOOD_ACTIONS, ("research", "loom"))),
+        Objective("villagers", "达到 21 名村民（开局 3 名已计入）", partial(villager_progress, target=VILLAGER_TARGET),
+                  (*FOOD_ACTIONS, ("train", None), ("build", "house")), villager_target=VILLAGER_TARGET),
+        Objective("lumber_camp", "建成一座伐木场", partial(building_progress, kind="lumber_camp"),
+                  (("gather", "wood"), ("build", "lumber_camp"))),
+        Objective("mill", "建成一座磨坊", partial(building_progress, kind="mill"),
+                  (("gather", "wood"), ("build", "mill"))),
+        Objective("feudal", "升到封建时代", partial(age_progress, age=1),
+                  (*FOOD_ACTIONS, ("research_feudal", None), ("cancel_villager", None))),
+    ),
+    resources=("food", "wood"),
+    guidance=GUIDANCE,
+    medal_deadlines=MEDAL_DEADLINES,
+)
+
+
+def lesson_progress(snapshot, samples):
+    return dict(task_progress(EARLY_ECONOMY, snapshot, samples), villagers_created_total=snapshot.created,
+                bronze_time_left_game_s=max(0, MEDAL_DEADLINES[-1][1] - snapshot.game_s))
+
+
+def evaluate_early_economy(samples, commands):
+    from .feudal_goal import evaluate_feudal
+
+    research = evaluate_feudal(samples, commands)
+    if not samples:
+        return dict(research, medal_awarded=None)
+    progress = lesson_progress(samples[-1], samples)
+    objectives_complete = not progress["remaining_tasks"]
+    return dict(research, verified=objectives_complete,
+                goal_status="objectives_observed" if objectives_complete else "not_reached",
+                lesson_progress=progress, medal_awarded=None)

@@ -14,7 +14,29 @@ aoe2-pilot --profile $profilePath prepare
 
 启用本地模组 `GVA XS Arena Fixture`。在离线单人小试锋芒中选定制地图 `GVA_XS_Arena`。以下示例使用玩家 1 蓝方法兰克、标准资源和黑暗时代。在阿拉伯半岛可用同样流程，安装时指定 `Arabia.rms`，游戏内选 `GVA_XS_Arabia`，运行参数改为 `--map arabia`。
 
-更新项目后重新运行 `install`，再开新局加载新版 XS。新版报告提供本局建筑、村民和封建费用。回放旧日志时会用标准费用作为参考，并标记哪些费用来自游戏。
+更新项目后重新运行对应的安装命令，再开新局加载新版 XS。各模式都会提供训练回执推算的待出生数，以及现有采食工作和当前可派工食物。支持建造的模式还可用已有地基的编号派村民继续施工。新版报告提供本局建筑、村民和封建费用。回放旧日志时会用标准费用作为参考，并标记哪些费用来自游戏。
+
+## 运行原版早期经济
+
+游戏版本 `#188329` 的「孙子兵法 → 早期经济」可通过本地模组加载同一个 XS 执行器。用上节定义的 `$profilePath` 和 `$gamePath` 安装模组。
+
+```powershell
+aoe2-pilot --profile $profilePath install-early-economy --game-root $gamePath
+aoe2-pilot --profile $profilePath prepare --map early-economy
+aoe2-pilot --profile $profilePath run --map early-economy --task-mode --output runs/early-economy-first --confirm-offline-single-player
+```
+
+在游戏内启用 `AoE2 Pilot Early Economy`，从「游戏教程 → 高级技术」打开原版「早期经济」。运行器和关卡可先后启动，在等待时间内关掉开局弹出的任务介绍，并保持游戏在前台。
+
+任务模式按场景加载任务定义。每轮核对任务栏和 XS 进度，将尚未完成的项目匹配到相关动作。大肥鱼结合教学字幕、资源、队列和近期结果决定行动顺序。发令前再次核对动作与剩余任务的关联，逐项记录进度和回执。可以执行住房、农田、侦察等支持任务的动作。
+
+「早期经济」是第一个已接入的关卡。新增关卡时，只需在具备 XS 遥测的场景中提供任务定义、对应证据、可用动作和教学指导，即可沿用这个模式。运行器的 `task_objectives_observed` 表示遥测已看到任务条件全部达标，任务栏和奖牌以游戏的显示为准。
+
+```powershell
+aoe2-pilot audit runs/early-economy-first --task-mode
+```
+
+该模组让关卡内的 AI 加载 XS。命令、观察请求和回传都在账号的 `profile` 目录。回传使用该 AI 的 `PromiDE.xsdat`，`prepare` 会保留其中已有的其他来源数据并报错。测完可在游戏模组管理器中关闭此模组。
 
 ## 启动和查看结果
 

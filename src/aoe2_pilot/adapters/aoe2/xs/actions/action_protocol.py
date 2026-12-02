@@ -4,8 +4,16 @@ from ..bridge.xs_bridge import BUILDINGS, ECONOMIC_TECHS, FEUDAL_BUILDINGS, LABE
 from ..bridge.xs_bridge import RESOURCES, STOCK_BY_SOURCE, available_worker, idle
 from ..observation.farm_work import require_open_farm
 from ..observation.production import town_center_targets, training_intent
+from ..trials.build_evidence import unfinished_building
 from .action_feedback import ActionCheckError
 from .economic_research import research_building
+
+
+WORK_ACTIONS_GUIDE = """
+派工用 {"action":"gather","actors":[村民数字ID],"target":本轮资源编号,"reason":"依据"}。从本轮 current_targets 选可派工目标。resource 可省略，也可填与目标匹配的资源大类或具体类型。调动正在工作的村民时填 reassign:true。单条采集命令最多发送六人，整组改派超过六人时，回执会列出还有哪些人尚未发送。
+编号失效时，若 action_summary 有 camera_action，可回查旧地点。last_seen_resource 是上次读数，回查后用新观察提供的编号派工。
+派村民耕田也用 gather，从 farm_targets 选空田，每块田只派一人。造新田用 {"action":"build","building":"farm","actors":[村民数字ID],"site":交粮点编号}，从 farm_jobs 的 new_farm.dropoff_sites 选已完工的城镇中心或磨坊。手选田位时给 point:[地图X,地图Y] 并省略 site。
+staffing_review 汇总岗位中断、近期调动、资源缺口和可补的岗位。结合当前在岗人手、来源和近期收支决定怎么分工。"""
 
 
 def entity_reference(value, targets):
@@ -70,6 +78,11 @@ def remembered_mine(reference, survey_sites, kind=None):
     return next(iter(matches.values())) if len(matches) == 1 else None
 
 
+def camera_center(tile):
+    # XS rejects coordinate-based camera requests below one on either axis.
+    return [max(1, value) for value in tile[:2]]
+
+
 def camera_target(answer, targets, survey_sites, camera_steps):
     if answer.get("point") is not None or ("site" in answer and answer.get("target") is not None):
         raise ValueError("换视野请只指定 direction、point、target 或 site 其中一种")
@@ -80,7 +93,7 @@ def camera_target(answer, targets, survey_sites, camera_steps):
         if ident in targets:
             if targets[ident]["kind"] == "scout":
                 raise ActionCheckError("scout_camera_disabled", "斥候独立探路。请按城镇中心、已知资源区或地图方向切镜头。")
-            return dict(action="camera", point=list(targets[ident]["position"][:2]), target=ident, actors=[])
+            return dict(action="camera", point=camera_center(targets[ident]["position"]), target=ident, actors=[])
         if "site" not in answer:
             site = remembered_mine(reference, survey_sites)
     if site is None:
@@ -92,7 +105,12 @@ def camera_target(answer, targets, survey_sites, camera_steps):
             raise ActionCheckError("site_out_of_reach", "该地点离当前镜头太远，本轮没有可用的接近方向")
         return dict(action="camera", target=-1, point=list(step), direction=direction,
                     site_destination=dict(site=site["site"], tile=list(site["tile"])), actors=[])
-    return dict(action="camera", target=-1, point=list(site["tile"]), site=site["site"], actors=[])
+    tile = list(site["tile"])
+    point = camera_center(tile)
+    decision = dict(action="camera", target=-1, point=point, site=site["site"], actors=[])
+    if point != tile:
+        decision["site_destination"] = dict(site=site["site"], tile=tile)
+    return decision
 
 
 def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_sites=(), camera_steps=None,
@@ -167,6 +185,22 @@ def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_s
             order["additional_market_purpose"] = purpose.strip()[:160]
         return order
     target = answer.get("target")
+    if map_actions and action == "continue_build":
+        target = entity_reference(target, targets)
+        foundation = targets.get(target, {})
+        if not unfinished_building(foundation) or (not feudal and foundation["kind"] not in BUILDINGS):
+            raise ActionCheckError("foundation_unavailable", "请从 foundations 选择一座当前未完工的己方建筑。")
+        if (answer.get("building", foundation["kind"]) != foundation["kind"]
+                or any(answer.get(key) is not None for key in ("point", "site", "resource_id"))):
+            raise ActionCheckError("construction_target_conflict", "续建只使用该已有地基，不需要另选位置或资源区。")
+        actors = answer.get("actors")
+        if (not isinstance(actors, list) or not 1 <= len(actors) <= MAX_GATHER_ACTORS
+                or any(type(actor) is not int or targets.get(actor, {}).get("kind") != "worker" for actor in actors)
+                or len(set(actors)) != len(actors)):
+            raise ActionCheckError("invalid_construction_workers", "续建需要一至六个不重复的己方村民数字 ID。")
+        return dict(action=action, target=target, building=foundation["kind"], actors=actors,
+                    reassign=answer.get("reassign") is True,
+                    **({"allow_long_travel": True} if answer.get("allow_long_travel") is True else {}))
     if feudal and action == "research":
         technology = answer.get("technology")
         if not isinstance(technology, str) or technology not in ECONOMIC_TECHS:

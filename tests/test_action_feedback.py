@@ -1,11 +1,14 @@
 from dataclasses import replace
 from functools import partial
 import json
+from math import dist
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+
+from PIL import Image
 
 from aoe2_pilot.adapters.aoe2.xs.actions.action_feedback import ActionCheckError, record_action_feedback
 from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
@@ -13,6 +16,7 @@ from aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch import command_from, d
 from aoe2_pilot.adapters.aoe2.xs.observation.production import town_center_production, training_observation
 from aoe2_pilot.adapters.aoe2.xs.observation.action_evidence import action_facts, observed_action_feedback, recent_action_summary
 from aoe2_pilot.adapters.aoe2.xs.observation.pending_item import pending_item_view, update_pending_item
+from aoe2_pilot.adapters.aoe2.xs.observation.turn_observation import describe_feudal_turn, observe_turn
 from aoe2_pilot.adapters.aoe2.xs.trials.feudal_goal import feudal_prompt
 
 from xs_fixtures import entity, sample
@@ -41,6 +45,33 @@ class DecisionContinuityTests(unittest.TestCase):
             self.assertEqual(observed_action_feedback(view, context, [], [entry], samples=prior), [entry])
         view.targets = {9916: mine}
         self.assertEqual(observed_action_feedback(view, context, [], [entry], samples=[old]), [entry])
+
+    def test_stale_resource_ids_offer_camera_actions_for_each_stock(self):
+        dimensions = (1616, 909)
+        center = entity(10, "town_center", position=(24, 94, 0))
+        for kind, stock, prefix, quantity in (("wood", "wood", "W", "wood"), ("gold", "gold", "G", "wood"),
+                                               ("stone", "stone", "S", "food"), ("berries", "food", "B", "food"),
+                                               ("livestock", "food", "F", "food")):
+            with self.subTest(kind=kind):
+                source = entity(50, kind, position=(26.5, 82.5, 0), **{quantity: 100})
+                nearby = dict(source, id=51, position=(27.5, 83.5, 0))
+                earlier = replace(sample(8, center, source, nearby), camera=(26, 83, 0), view_scope="full")
+                current = replace(sample(12, center), camera=(24, 94, 0), view_scope="full")
+                entry = dict(turn=1, game_s=11, action="gather", requested_target=f"{prefix}50",
+                             requested_parameters={"resource": stock}, reason_code="invalid_target",
+                             message="旧编号", receipt_status="not_applicable", delivery="not_sent")
+                view = observe_turn(current, Image.new("RGB", dimensions), [earlier], (), (),
+                                    feudal_trial=True, map_actions=True)
+                context = describe_feudal_turn(view, [earlier], (), (), {}, None, post_feudal=False)
+                feedback = observed_action_feedback(view, context, (), [entry], samples=[earlier])
+                row, = recent_action_summary((), feedback)
+                target = parse_decision(row["camera_action"], view.targets, map_actions=True, feudal=True,
+                                        survey_sites=context.survey_sites, camera_steps=view.look_options)
+                point = source["position"][:2]
+                self.assertLess(dist(target["point"], point), dist(current.camera[:2], point))
+                self.assertEqual(row["last_seen_resource"], dict(kind=kind, remaining=100, game_s=8))
+                depleted = replace(earlier, entities={10: center, 50: dict(source, **{quantity: 0}), 51: nearby})
+                self.assertEqual(observed_action_feedback(view, context, (), [entry], samples=[depleted]), [entry])
 
     def test_one_item_survives_other_actions_and_can_be_deferred_or_closed(self):
         plan = dict(status="active", purpose="核对林区", next_step="先看成片林", site="forest-42")
@@ -151,10 +182,11 @@ class TrainingFeedbackTests(unittest.TestCase):
     def dispatch(self, collector, commands):
         view = SimpleNamespace(snapshot=self.observed, image=Mock(), annotated=Mock())
         with patch("aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch.publish") as publish:
-            result = dispatch_command(self.output, self.output, collector, 1, 2, self.decision, view, turn=8,
+            result = dispatch_command(self.output, collector, 1, 2, self.decision, view, turn=8,
                                       log=self.log, commands=commands, action_failures=[], feudal_trial=True,
                                       feedback=self.recorder(self.request))
             publish.assert_called_once()
+            self.assertEqual(publish.call_args.args[0], collector.command_path)
             return result
 
     def test_accepted_receipt_and_later_birth_are_separate_observations(self):
@@ -211,7 +243,7 @@ class TrainingFeedbackTests(unittest.TestCase):
                 with patch("aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch.publish"), patch(
                     "aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch.mark_site"
                 ):
-                    dispatch_command(self.output, self.output, collector, 2, verb, decision, view, turn=8,
+                    dispatch_command(self.output, collector, 2, verb, decision, view, turn=8,
                                      log=self.log, commands=commands, action_failures=[], feudal_trial=True,
                                      feedback=feedback)
                 result = self.recent[-1]
@@ -232,7 +264,7 @@ class TrainingFeedbackTests(unittest.TestCase):
                            decision, partial(action_facts, decision))
         with (patch("aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch.publish"),
               patch("aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch.mark_site")):
-            result = dispatch_command(self.output, self.output, collector, 2, 3, decision, view, turn=8,
+            result = dispatch_command(self.output, collector, 2, 3, decision, view, turn=8,
                                       log=self.log, commands=commands, action_failures=[], feudal_trial=True,
                                       feedback=feedback)
         self.assertEqual((result["delivery"], result["receipt_status"]), ("sent", "rejected"))

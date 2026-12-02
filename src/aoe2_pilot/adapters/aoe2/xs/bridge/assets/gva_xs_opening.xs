@@ -1,4 +1,4 @@
-// Opening listener for the local single-player map copies.
+// Shared opening listener for offline single-player maps and AI scripts.
 const int openingMagic = 196837121;
 const int openingEnd = 196837122;
 const int townCenterObject = 109;
@@ -34,6 +34,8 @@ const int openingMilitia = 74;
 const int openingSpearman = 93;
 const int openingArcher = 4;
 const int openingKnight = 38;
+const int openingContinueBuild = 15;
+const int openingContinueBuildReassign = 16;
 int openingToken = 0;
 int openingSecond = 0;
 int frameRows = 0;
@@ -68,6 +70,8 @@ int lumberCamps = -1;
 int mills = -1;
 int miningCamps = -1;
 int houses = -1;
+int knownFoundations = -1;
+int knownFoundationCount = 0;
 int barracks = -1;
 int farms = -1;
 int markets = -1;
@@ -75,6 +79,9 @@ int blacksmiths = -1;
 int archeryRanges = -1;
 int stables = -1;
 int militaryIds = -1;
+string openingCommandFile = "gva_xs_opening_command";
+string openingViewFile = "gva_xs_opening_view";
+int openingWritePlayer = -1;
 
 bool openingActor(int unit = -1, bool reassign = false) {
     if (xsDoesUnitExist(unit) == false) {
@@ -143,6 +150,33 @@ int openingBuildingKind(int objectId = -1) {
 
 bool openingOwnedUnit(int unit = -1) {
     return (unit >= 0 && xsDoesUnitExist(unit) && xsGetUnitOwner(unit) == 1);
+}
+
+void openingWorkOnFoundation(int target = -1, int count = 0, bool reassign = false) {
+    if (openingOwnedUnit(target) == false || openingBuildingKind(xsGetUnitObjectId(target)) == 0 ||
+        openingCompletedBuilding(target)) {
+        lastCode = 17;
+        return;
+    }
+    if (count < 1 || count > 6) {
+        return;
+    }
+    xsArrayResizeInt(selected, count);
+    for (j = 0; < count) {
+        int actor = xsArrayGetInt(requested, j);
+        if (openingActor(actor, reassign) == false) {
+            lastCode = 18;
+            return;
+        }
+        for (k = 0; < j) {
+            if (xsArrayGetInt(selected, k) == actor) {
+                return;
+            }
+        }
+        xsArraySetInt(selected, j, actor);
+    }
+    xsTaskUnits(selected, cActionTypeWork, xsGetUnitPosition(target), target, false, false, false, 0);
+    lastCode = 16;
 }
 
 bool openingOwnedLivestock(int unit = -1) {
@@ -320,7 +354,7 @@ void openingEconomicResearch(int building = -1, int tech = -1) {
 }
 
 void openingRead() {
-    if (xsOpenFile("gva_xs_opening_command") == false) {
+    if (xsOpenFile(openingCommandFile) == false) {
         return;
     }
     int magic = xsReadInt();
@@ -339,7 +373,9 @@ void openingRead() {
     }
     if (openingToken == 0 && seq == 0 && verb == 0) {
         openingToken = token;
-        xsChatData("[GVA XS] Opening connected");
+        if (openingWritePlayer < 0) {
+            xsChatData("[GVA XS] Opening connected");
+        }
         return;
     }
     if (token != openingToken || seq <= lastSequence) {
@@ -404,11 +440,13 @@ void openingRead() {
         openingGroupMove(verb, count);
     } else if (verb == 13 && count == 0) {
         openingTrainMilitary(target, xsArrayGetInt(requested, 0));
+    } else if (verb == openingContinueBuild || verb == openingContinueBuildReassign) {
+        openingWorkOnFoundation(target, count, verb == openingContinueBuildReassign);
     }
 }
 
 void openingReadView() {
-    if (xsOpenFile("gva_xs_opening_view") == false) {
+    if (xsOpenFile(openingViewFile) == false) {
         return;
     }
     int magic = xsReadInt();
@@ -557,13 +595,50 @@ void openingBuilding(int unit = -1, int kind = 0) {
                xsGetUnitPosition(unit));
 }
 
+void openingRememberFoundation(int unit = -1) {
+    if (openingOwnedUnit(unit) == false || openingCompletedBuilding(unit)) {
+        return;
+    }
+    for (index = 0; < knownFoundationCount) {
+        if (xsArrayGetInt(knownFoundations, index) == unit) {
+            return;
+        }
+    }
+    if (knownFoundationCount >= xsArrayGetSize(knownFoundations)) {
+        xsArrayResizeInt(knownFoundations, knownFoundationCount + 1);
+    }
+    xsArraySetInt(knownFoundations, knownFoundationCount, unit);
+    knownFoundationCount = knownFoundationCount + 1;
+}
+
+void openingKnownFoundations() {
+    int kept = 0;
+    for (index = 0; < knownFoundationCount) {
+        int unit = xsArrayGetInt(knownFoundations, index);
+        if (openingOwnedUnit(unit)) {
+            int kind = openingBuildingKind(xsGetUnitObjectId(unit));
+            if (kind > 0 && openingCompletedBuilding(unit) == false) {
+                openingBuilding(unit, kind);
+                xsArraySetInt(knownFoundations, kept, unit);
+                kept = kept + 1;
+            }
+        }
+    }
+    knownFoundationCount = kept;
+}
+
 void openingBuildings(int ids = -1, int kind = 0) {
     if (ids < 0) {
         return;
     }
     int n = xsArrayGetSize(ids);
     for (i = 0; < n) {
-        openingBuilding(xsArrayGetInt(ids, i), kind);
+        int unit = xsArrayGetInt(ids, i);
+        if (openingCompletedBuilding(unit)) {
+            openingBuilding(unit, kind);
+        } else {
+            openingRememberFoundation(unit);
+        }
     }
 }
 
@@ -578,7 +653,7 @@ void openingFoundation(int worker = -1) {
     }
     int kind = openingBuildingKind(xsGetUnitObjectId(unit));
     if (kind > 0) {
-        openingBuilding(unit, kind);
+        openingRememberFoundation(unit);
     }
 }
 
@@ -601,7 +676,13 @@ void openingTech(int tech = -1) {
 }
 
 void openingSnapshot() {
+    if (openingWritePlayer > 0) {
+        xsSetContextPlayer(openingWritePlayer);
+    }
     if (xsCreateFile(false) == false) {
+        if (openingWritePlayer > 0) {
+            xsSetContextPlayer(-1);
+        }
         return;
     }
     frameRows = 0;
@@ -725,34 +806,32 @@ void openingSnapshot() {
     openingBuildings(blacksmiths, 28);
     openingBuildings(archeryRanges, 29);
     openingBuildings(stables, 30);
+    openingKnownFoundations();
     if (lastSequence > 0) {
         openingRow(7, lastSequence, lastVerb, lastCode, lastTarget, lastCommandSecond, lastFood,
                    xsVectorSet(lastWood, lastGold, lastStone));
     }
     openingRow(8, frameRows, viewRequest, viewScope);
+    if (openingWritePlayer > 0) {
+        xsSetContextPlayer(-1);
+    }
     xsCloseFile();
     if (viewRequest > 0) {
         reportedView = viewRequest;
     }
 }
 
-void main() {
-    if (xsUnsyncGetLocalPlayerId() == 1) {
-        requested = xsArrayCreateInt(6, -1, "gva_opening_request");
-        selected = xsArrayCreateInt(1, -1, "gva_opening_actors");
-        treeIds = xsGetPlayerUnitIds(0, cTreeClass);
-        berryIds = xsGetPlayerUnitIds(0, cForageBushClass);
-        goldMines = xsGetPlayerUnitIds(0, cGoldMine);
-        stoneMines = xsGetPlayerUnitIds(0, cStoneMineClass);
-        xsEnableRule("gvaOpeningPoll");
-    }
+void openingInitialize() {
+    requested = xsArrayCreateInt(6, -1, "gva_opening_request");
+    selected = xsArrayCreateInt(1, -1, "gva_opening_actors");
+    knownFoundations = xsArrayCreateInt(1, -1, "gva_opening_foundations");
+    treeIds = xsGetPlayerUnitIds(0, cTreeClass);
+    berryIds = xsGetPlayerUnitIds(0, cForageBushClass);
+    goldMines = xsGetPlayerUnitIds(0, cGoldMine);
+    stoneMines = xsGetPlayerUnitIds(0, cStoneMineClass);
 }
 
-rule gvaOpeningPoll
-inactive
-minInterval 1
-maxInterval 1
-{
+void openingPoll() {
     openingSecond = xsGetGameTime();
     openingRead();
     if (openingToken > 0) {

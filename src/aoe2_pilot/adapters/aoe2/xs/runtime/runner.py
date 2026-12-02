@@ -19,6 +19,7 @@ from ..observation.economy_knowledge import knowledge_choice
 from ..observation.action_evidence import action_facts
 from ..observation.work_continuity import reassignment_review
 from ..trials.smoke_trial import evaluate, smoke_prompt
+from ..trials.task_profiles import selected_task_profile
 from .knowledge_decision import KnowledgeDecision
 from .action_batch import StepResult, action_id, decision_actions, run_batch
 
@@ -55,6 +56,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
     from ..actions.auto_scout import enable_auto_scout
     from ..trials.build_goal import build_prompt, pending_dropoffs
     from ..trials.army_goal import evaluate_army
+    from ..trials.task_mode import actions_for_tasks, evaluate_tasks, matched_tasks, task_progress
     from ..actions.map_action_checks import (
         build_site_review, needs_site_review, refresh_dropoff_review, same_service_area, site_context,
     )
@@ -64,11 +66,12 @@ def play(args, collector, model, initial_snapshot, deadline, *,
     from ..trials.feudal_economy import evaluate_economy
     from ..trials.castle_goal import evaluate_castle
     from ..trials.feudal_goal import evaluate_feudal, opening_instructions
-    from ..observation.food_transition import update_food_plan
-    from ..observation.game_observation import VIEW_HISTORY_LIMIT, remember_decision_reason, retain_view_reason
+    from ..observation.food_transition import food_continuity, update_food_plan
+    from ..observation.game_observation import VIEW_HISTORY_LIMIT, encoded_image, remember_decision_reason, retain_view_reason
     from ..observation.game_observation import update_resource_search_intent
     from ..observation.pending_item import pending_sites, update_pending_items
     from ..observation.staffing_review import StaffingReview
+    from ..observation.task_observation import prepare_task_turn, task_instructions, tutorial_panel
     from ..trials.placement_feedback import pending_duplicate, placement_constraints
     from ..observation.turn_observation import describe_feudal_turn, observe_turn, prepare_feudal_prompt, prepare_model_images
 
@@ -76,7 +79,8 @@ def play(args, collector, model, initial_snapshot, deadline, *,
     building_trial = args.build_dropoffs
     army_trial = getattr(args, "first_army", False)
     castle_trial = army_trial or getattr(args, "castle", False)
-    feudal_trial = args.feudal or castle_trial
+    task_profile = selected_task_profile(args)
+    feudal_trial = args.feudal or castle_trial or task_profile is not None
     post_feudal = economy_start is not None
     economy_end = economy_start + args.post_feudal_game_seconds if post_feudal else None
     map_actions = building_trial or feudal_trial
@@ -94,14 +98,19 @@ def play(args, collector, model, initial_snapshot, deadline, *,
     current = initial_snapshot
     log = output / "actions.jsonl"
     assess = evaluate_build if building_trial else lambda samples, orders: evaluate(samples, orders, initial)
+    staffing_review = None
     if feudal_trial:
-        assess = (partial(evaluate_army, after_castle=army_after_castle) if army_trial
-                  else evaluate_castle if castle_trial else evaluate_feudal)
         staffing_state, delivered_notices = staffing_review_history or (None, ())
         staffing_review = StaffingReview(staffing_state)
         staffing_review.acknowledge(delivered_notices)
-        instructions = opening_instructions(post_feudal=post_feudal, castle_trial=castle_trial, army_trial=army_trial,
-                                            army_after_castle=army_after_castle)
+    if task_profile is not None:
+        assess = partial(evaluate_tasks, task_profile)
+        instructions = task_instructions(task_profile)
+    elif feudal_trial:
+        assess = (partial(evaluate_army, after_castle=army_after_castle) if army_trial
+                  else evaluate_castle if castle_trial else evaluate_feudal)
+        instructions = opening_instructions(post_feudal=post_feudal, castle_trial=castle_trial,
+                                            army_trial=army_trial, army_after_castle=army_after_castle)
         knowledge_decision = KnowledgeDecision(load_economy_knowledge(), knowledge_plan,
                                                instructions=instructions, pinned_cards=(BASE_ECONOMY_CARD,))
     assessments = None
@@ -110,6 +119,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
     pending_items = dict(pending_items or {})
     resolver = WindowCapture(Win32CaptureBackend(), clock)
     stop = "time_budget"
+    verified_status = "task_objectives_observed" if task_profile is not None else "verified"
 
     def enable_scout(target, frame_capture):
         return dict(target=target, **enable_auto_scout(
@@ -134,7 +144,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
             raise ActionCheckError("window_changed", "游戏窗口或客户区发生变化，请求未发送。")
 
     def acknowledge_staffing_review():
-        if feudal_trial and (delivered := staffing_review.acknowledge()):
+        if staffing_review is not None and (delivered := staffing_review.acknowledge()):
             append(log, dict(event="staffing_review_delivered", turn=turn, game_s=observed.game_s,
                              notice_ids=delivered))
 
@@ -144,7 +154,8 @@ def play(args, collector, model, initial_snapshot, deadline, *,
         tracked = name in TRACKED_ACTIONS or (feudal_trial and name == "scout")
         feedback = recorder(request, ident) if tracked else None
         decision = None
-        current = collector.samples()[-1]
+        action_samples = collector.samples()
+        current = action_samples[-1]
         metadata = dict(turn=turn, action_id=ident, frame=frame.frame_id, game_s=observed.game_s,
                         elapsed_s=round(time.monotonic() - requested, 3), answer=request)
         if feudal_trial:
@@ -154,6 +165,10 @@ def play(args, collector, model, initial_snapshot, deadline, *,
             require_current_view(observed, current)
             if time.monotonic() >= deadline or (post_feudal and current.game_s >= economy_end):
                 raise ActionCheckError("time_budget", "本局执行预算已用完。")
+            if task_profile is not None:
+                remaining_tasks = task_progress(task_profile, current, action_samples)["remaining_tasks"]
+                allowed = actions_for_tasks(task_profile, remaining_tasks)
+                metadata["matched_tasks"] = matched_tasks(allowed, request, view.targets)
             placements = economy_observation.placements if feudal_trial else ()
             construction = ()
             if feudal_trial and name == "build":
@@ -167,12 +182,12 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                                               farm_failures=farm_failures,
                                               resource_report=economy_observation.allocation["resource_report"])
             if decision is None and feudal_trial and name in UNIT_ACTIONS:
-                if not army_trial and name != "bring_livestock":
+                if task_profile is None and not army_trial and name != "bring_livestock":
                     raise ActionCheckError("military_trial_required", "军事训练和集结在 first-army 模式可用。")
                 decision = parse_unit_order(request, observed)
             if decision is None:
                 decision = parse_decision(request, view.targets, map_actions=map_actions, feudal=feudal_trial,
-                                          castle=castle_trial,
+                                          castle=castle_trial or (task_profile is not None and name == "research_castle"),
                                           survey_sites=economy_observation.survey_sites if feudal_trial else (),
                                           farm_targets=economy_observation.farm_targets if feudal_trial else (),
                                           farm_states=view.farm_states,
@@ -325,7 +340,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
             return StepResult("not_sent", reason, boundary)
         append(log, dict(metadata, decision=decision))
         sequence += 1
-        result = dispatch_command(args.profile, output, collector, sequence, verb, decision, view,
+        result = dispatch_command(output, collector, sequence, verb, decision, view,
                                   turn=turn, log=log, commands=commands, action_failures=action_failures,
                                   feudal_trial=feudal_trial, feedback=feedback, deadline=deadline,
                                   work_reassignment=work_reassignment)
@@ -355,7 +370,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                 break
             evidence = assess(collector.samples(), commands)
             if evidence["verified"] and not building_trial and not post_feudal:
-                stop = "verified"
+                stop = verified_status
                 break
             if building_trial and all(evidence["buildings"].get(kind, {}).get("verified")
                                       for kind in ("lumber_camp", "mill", "mining_camp")):
@@ -371,7 +386,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
             if (observed.camera, observed.zoom) != (current.camera, current.zoom):
                 previous_error = "Camera moved between observation and capture; requesting a new view"
                 continue
-            samples = collector.samples() if map_actions else ()
+            samples = collector.samples()
             if army_trial:
                 through_observation = [sample for sample in samples if sample.game_s < observed.game_s]
                 evidence = assess([*through_observation, observed], commands)
@@ -398,6 +413,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                         uncertain_cancel = None
                     else:
                         economy_observation.production.pop("cancel_villager_target", None)
+            tutorial = encoded_image(tutorial_panel(image), "PNG") if task_profile is not None else None
             raw_image, id_image = prepare_model_images(view, evidence, output, feudal_trial=feudal_trial,
                                                        building_trial=building_trial, map_actions=map_actions,
                                                        post_feudal=post_feudal, turn=turn, first_turn=first_turn)
@@ -409,6 +425,17 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                                      game_s=observed.game_s, result=auto_scout_result))
                     # The click may change the UI and unit positions. Always use a new frame for the model.
                     continue
+            if task_profile is not None:
+                prompt, resource_views, task_state = prepare_task_turn(
+                    task_profile, view, economy_observation, samples, commands, action_feedback=action_feedback,
+                    decision_reasons=decision_reasons, resource_views=resource_views, search_intent=search_intent,
+                    pending_items=pending_items, pending_feedback=pending_feedback, food_plan=food_plan,
+                    site_review=pending_site_review, site_review_updates=site_review_updates, previous_error=previous_error,
+                    staffing_review=staffing_review, turn=turn)
+                append(log, dict(event="task_observation", turn=turn, game_s=observed.game_s,
+                                 **task_state, staffing_review_state=staffing_review.state(),
+                                 **{f"{resource}_area": area for resource, area in economy_observation.work_areas.items()}))
+            elif feudal_trial:
                 prompt, resource_views, cards = prepare_feudal_prompt(
                     view, economy_observation, evidence, commands, previous_error,
                     action_failures=action_failures, auto_scout_result=auto_scout_result, resource_views=resource_views,
@@ -422,10 +449,13 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                 last_model_choice = None
             elif building_trial:
                 prompt = build_prompt(observed, commands, evidence, view.descriptions, previous_error,
+                                      production=view.production, foundations=view.foundations,
+                                      food_continuity=food_continuity(observed, view.descriptions),
                                       look_options=view.look_options, last_camera=view.last_camera,
                                       site_review=pending_site_review, action_feedback=list(action_feedback))
             else:
                 prompt = smoke_prompt(observed, commands, evidence, initial, previous_error, view.descriptions,
+                                      production=view.production, food_continuity=food_continuity(observed, view.descriptions),
                                       action_feedback=list(action_feedback))
             requested = time.monotonic()
             model_budget = min(args.model_seconds, deadline - requested - 2)
@@ -435,10 +465,15 @@ def play(args, collector, model, initial_snapshot, deadline, *,
             try:
                 images = (ModelImage("arena.png", "image/png", raw_image),
                           ModelImage("arena-ids.png", "image/png", id_image))
+                if tutorial is not None:
+                    images += (ModelImage(f"{args.map}-tutorial.png", "image/png", tutorial),)
                 def record(event):
                     append(log, dict(turn=turn, game_s=observed.game_s, **event))
 
-                if feudal_trial:
+                if task_profile is not None:
+                    answer = model.ask(images=images, prompt=prompt, timeout_seconds=model_budget,
+                                       system_prompt=instructions, record_usage=record)
+                elif feudal_trial:
                     answer = knowledge_decision.ask(
                         model, images=images, prompt=prompt, cards=cards, deadline=requested + model_budget,
                         record=record)
@@ -527,14 +562,18 @@ def play(args, collector, model, initial_snapshot, deadline, *,
     if completed and game_window is not None:
         try:
             _, final_image, *_ = capture_window(args, clock, handle=game_window.handle)
-            final_image.save(output / ("post-feudal-final.jpg" if post_feudal else "verified.jpg"), quality=85)
+            filename = "post-feudal-final.jpg" if post_feudal else "verified.jpg"
+            if task_profile is not None:
+                filename = "task-objectives.jpg"
+            final_image.save(output / filename, quality=85)
         except Exception as error:
             append(log, {"final_screenshot_error": str(error)})
         if post_feudal:
             stop = "post_feudal_complete"
         elif not building_trial:
-            stop = "verified"
-    trial = ("post_feudal" if post_feudal else "first_army" if army_trial else "castle" if castle_trial
+            stop = verified_status
+    trial = ("task" if task_profile is not None else "post_feudal" if post_feudal
+             else "first_army" if army_trial else "castle" if castle_trial
              else "feudal" if feudal_trial else "build_dropoffs" if building_trial else "opening")
     return dict(status=stop, evidence=evidence, commands=commands, trial=trial, scene=OPENING_SCENES[args.map],
                 assessments=assessments,
@@ -544,6 +583,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
 def run(args, *, model_factory=None):
     if not getattr(args, "confirm_offline_single_player", False):
         raise ValueError("XS live execution requires offline single-player confirmation")
+    scene = OPENING_SCENES[getattr(args, "map", "arena")]
     continue_economy = getattr(args, "post_feudal_game_seconds", None) is not None
     if continue_economy and (not args.resume or not args.feudal or args.post_feudal_game_seconds <= 0):
         raise ValueError("Post-Feudal economy requires a resumed Feudal trial and a positive duration")
@@ -565,7 +605,7 @@ def run(args, *, model_factory=None):
             raise ValueError("The recorded match has not reached Feudal Age yet")
     else:
         args.output.mkdir(parents=True, exist_ok=False)
-        token = prepared_token(args.profile)
+        token = prepared_token(args.profile, scene=scene)
         confirmed, history, first_turn, commands, last_model_choice = None, [], 1, [], None
         auto_scout_result = None
         resource_views = ()
@@ -580,8 +620,7 @@ def run(args, *, model_factory=None):
 
     try:
         model.prepare()
-        with Collector(args.profile, token, args.output / "telemetry.jsonl", history,
-                       scene=OPENING_SCENES[args.map]) as collector:
+        with Collector(args.profile, token, args.output / "telemetry.jsonl", history, scene=scene) as collector:
             if confirmed:
                 latest = collector.wait(lambda sample: sample.game_s > history[-1].game_s
                                         and sample.receipt == confirmed, timeout=args.listen_wait)
@@ -592,7 +631,8 @@ def run(args, *, model_factory=None):
                                                           last_sequence=confirmed["sequence"]))
             else:
                 first = collector.wait(lambda sample: sample.civ > 0, timeout=args.listen_wait)
-            initial = starting_workers(first, feudal=args.feudal, expected_civ=args.civ_id)
+            initial = starting_workers(first, feudal=args.feudal and selected_task_profile(args) is None,
+                                       expected_civ=args.civ_id)
             army_trial = getattr(args, "first_army", False)
             if (army_trial or getattr(args, "castle", False)) and (first.age not in (0, 1) or first.castle_state is None):
                 raise ValueError("Castle objective needs Dark or Feudal Age and the updated XS map script")

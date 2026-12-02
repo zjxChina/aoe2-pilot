@@ -52,6 +52,9 @@ def completion_endpoint(base_url):
 class OpenAICompatibleModel:
     def __init__(self, base_url, model, *, key_env="AOE2_PILOT_API_KEY", reasoning_effort=None, image_detail=None):
         self.endpoint = completion_endpoint(base_url)
+        self.completion_limit_field = (
+            "max_completion_tokens" if urlsplit(self.endpoint).hostname == "api.openai.com" else "max_tokens"
+        )
         self.model = model
         self.key_env = key_env
         self.reasoning_effort = reasoning_effort
@@ -78,7 +81,7 @@ class OpenAICompatibleModel:
         system = f"{DECISION_PROMPT}\n\n{system_prompt}" if system_prompt else DECISION_PROMPT
         payload = {
             "model": self.model,
-            "max_tokens": 4096,
+            self.completion_limit_field: 4096,
             "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": system},

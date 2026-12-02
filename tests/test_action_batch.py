@@ -43,6 +43,11 @@ class ActionBatchTests(TestCase):
                                map_actions=True, feudal=True)
         require_market_review(extra, existing, ())
 
+        underway = sample(11, worker, dict(market, build_points=12))
+        continuation = parse_decision(dict(action="continue_build", target=51, actors=[31]), underway.entities,
+                                      map_actions=True, feudal=True)
+        require_market_review(continuation, underway, ())
+
     def test_batch_order_and_observation_boundary(self):
         answers = [dict(action="gather"), dict(action="build"), dict(action="camera")]
         actions, deferred = decision_actions(dict(action="batch", actions=answers), allow_batch=True)

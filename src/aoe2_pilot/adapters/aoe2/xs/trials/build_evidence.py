@@ -2,7 +2,7 @@
 
 from math import dist
 
-from ..bridge.xs_bridge import BUILDINGS
+from ..bridge.xs_bridge import BUILDINGS, FEUDAL_BUILDINGS
 
 
 STOCKS = {"wood": "wood", "berries": "food", "livestock": "food", "hunt": "food", "gold": "gold", "stone": "stone"}
@@ -19,6 +19,16 @@ def stock(snapshot, resource):
 def complete(unit):
     return (unit.get("required_points", 0) > 0 and unit.get("build_points", 0) >= unit["required_points"] - 0.01
             or unit.get("max_hit_points", 0) > 0 and unit.get("hit_points", 0) >= unit["max_hit_points"] - 0.01)
+
+
+def unfinished_building(unit):
+    return (unit.get("kind") in FEUDAL_BUILDINGS and unit.get("required_points", 0) > 0
+            and unit.get("build_points", -1) >= 0 and not complete(unit))
+
+
+def construction_workers(snapshot):
+    return {ident: worker["target"] for ident, worker in sorted(snapshot.records("worker").items())
+            if worker["target"] >= 0 and (worker["action"] == 602 or worker["order"] == 702)}
 
 
 def available_dropoff(unit, resource):

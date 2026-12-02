@@ -139,7 +139,7 @@ def planned_building_budget(snapshot, plan):
     return dict(wood_stock=snapshot.wood, total_wood=total, additional_wood=max(0, total - snapshot.wood))
 
 
-def resource_comparison(ledger, allocation, planned_costs):
+def resource_comparison(ledger, allocation, planned_costs, *, stockpile_targets=None):
     """Put workforce and spending on the same scale without predicting future demand."""
     rows = {}
     for resource, balance in allocation["resources"].items():
@@ -165,5 +165,9 @@ def resource_comparison(ledger, allocation, planned_costs):
             row["known_plan_cost"] = planned_costs[resource]
             if stock is not None:
                 row["known_plan_shortfall"] = max(0, planned_costs[resource] - stock)
+        if stockpile_targets and resource in stockpile_targets:
+            row["stockpile_target"] = stockpile_targets[resource]
+            if stock is not None:
+                row["stockpile_shortfall"] = max(0, stockpile_targets[resource] - stock)
         rows[resource] = row
     return dict(window_game_s=ledger["window_game_s"], resources=rows)

@@ -1,12 +1,15 @@
 from dataclasses import replace
 import unittest
 
+from PIL import Image
+
 from aoe2_pilot.adapters.aoe2.xs.observation.economy_knowledge import knowledge_choice, load_economy_knowledge, select_economy_cards
 from aoe2_pilot.adapters.aoe2.xs.observation.resource_report import dropoff_comparisons, dropoff_focus
 from aoe2_pilot.adapters.aoe2.xs.observation.farm_work import farm_assignments
 from aoe2_pilot.adapters.aoe2.xs.trials.feudal_goal import feudal_prompt
 from aoe2_pilot.adapters.aoe2.xs.observation.food_transition import food_context, food_status, update_food_plan
 from aoe2_pilot.adapters.aoe2.xs.observation.resource_ledger import resource_ledger
+from aoe2_pilot.adapters.aoe2.xs.observation.turn_observation import describe_feudal_turn, observe_turn
 from aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch import command_from
 from aoe2_pilot.adapters.aoe2.xs.actions.action_feedback import ActionCheckError
 from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
@@ -19,6 +22,31 @@ def full(second, *entities, food=25):
 
 
 class FoodTransitionTests(unittest.TestCase):
+    def test_food_handoff_preserves_unknown_sources_and_offers_current_food(self):
+        old = entity(60, "livestock", food=20)
+        empty = entity(61, "livestock", food=0)
+        berries = entity(62, "berries", food=125)
+        hunt = dict(entity(63, "hunt", food=340), predator=True, life_state="alive")
+        center = entity(10, "town_center")
+        delivering = dict(entity(11, target=10, action=609, food=7), secondary_target=60)
+        stalled = entity(12, target=61, action=609)
+        before = full(10, old, dict(empty, food=4), center, delivering, stalled)
+        current = full(11, empty, berries, hunt, center, delivering, stalled)
+        samples = [before, current]
+        view = observe_turn(current, Image.new("RGB", (800, 600)), samples, {11, 12}, (),
+                            feudal_trial=True, map_actions=True)
+        context = describe_feudal_turn(view, samples, (), (), {}, None, post_feudal=False)
+        continuity = context.food["continuity"]
+        self.assertIsNone(continuity["current_work"]["F60"]["remaining"])
+        self.assertEqual(continuity["current_work"]["F60"]["returning_worker_ids"], [11])
+        self.assertEqual(continuity["current_work"]["F61"]["remaining"], 0)
+        self.assertEqual(continuity["confirmed_recently_depleted"], ["F61"])
+        self.assertEqual(continuity["current_targets"], {"berries": ["B62"]})
+        self.assertEqual(continuity["retaliating_hunt_targets"], ["D63"])
+        prompt = feudal_prompt(current, (), {}, view.descriptions, None, food_transition=context.food)
+        self.assertIn('"food_continuity"', prompt)
+        self.assertIn("已可采的食物和独立建造可以同批下令", prompt)
+
     def test_food_choices_distinguish_retaliation_depletion_and_unseen_targets(self):
         live = dict(entity(42, "hunt", food=380), predator=True, life_state="alive")
         carcass = dict(live, id=43, life_state="dead")

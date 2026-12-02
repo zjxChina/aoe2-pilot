@@ -326,6 +326,20 @@ class BuildSiteTests(unittest.TestCase):
         remote_review = build_site_review(dict(remote, **site_context(remote, self.view)))
         self.assertTrue(remote_review["requires_confirmation"])
 
+    def test_farm_keeps_a_manual_point_and_offers_sites_when_no_point_was_given(self):
+        view = replace(self.view, camera=(20, 20, 0), farm_available=True)
+        request = dict(action="build", building="farm", actors=[11])
+        point = [23.5, 26.5]
+        order = self.resolve(view=view, answer=dict(request, site="view", point=point))
+        self.assertEqual(order["point"], point)
+        self.assertEqual(order["actors"], [11])
+        self.assertEqual(map_command(order, view, view, self.size), 6)
+        for incomplete in (request, dict(request, site="view")):
+            with self.subTest(request=incomplete), self.assertRaises(ActionCheckError) as failed:
+                self.resolve(view=view, answer=incomplete)
+            self.assertEqual(failed.exception.reason_code, "farm_site_required")
+            self.assertTrue(any(option["site"] == 10 for option in failed.exception.details["farm_options"]))
+
     def test_offscreen_farm_returns_a_camera_action_for_the_selected_base(self):
         mill = dict(entity(43, "mill", position=(25, 22, 0)),
                     build_points=35, required_points=35, hit_points=600, max_hit_points=600)

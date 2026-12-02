@@ -5,6 +5,12 @@ from bisect import bisect_left
 from ..bridge.xs_bridge import LABELS
 
 
+TRAINING_QUEUE_GUIDE = (
+    "出村前一起看在场村民、已受理待出生的下界、空余人口和食物开销。"
+    "待出生只在实际出生后计入任务进度；null 表示缺少队列证据。"
+)
+
+
 def town_center_targets(entities):
     return [dict(id=ident, tag=f"{LABELS['town_center']}{ident}") for ident, entity in entities.items()
             if entity["kind"] == "town_center"]
@@ -23,7 +29,7 @@ def training_conditions(snapshot):
 
 def training_observation(snapshot):
     return dict(training_conditions(snapshot), centers=town_center_targets(snapshot.entities),
-                player_villagers_created=snapshot.created)
+                villagers_alive=len(snapshot.records("worker")), player_villagers_created=snapshot.created)
 
 
 def training_intent(answer):
@@ -71,6 +77,14 @@ def town_center_production(snapshot, samples, commands):
         center.update(accepted_pending_birth_at_least=pending_villager_births(snapshot, samples, changes),
                       last_training_game_s=latest.get("game_s"),
                       player_births_since_last_training_receipt=births_since_receipt)
+    counts = [center["accepted_pending_birth_at_least"] for center in production["centers"]]
+    known = [count for count in counts if count is not None]
+    pending = sum(known) if known or not counts else None
+    production.update(accepted_pending_birth_at_least=pending,
+                      villagers_with_accepted_orders_at_least=(production["villagers_alive"] + pending
+                                                               if pending is not None else None),
+                      centers_with_unknown_pending=[center["id"] for center in production["centers"]
+                                                    if center["accepted_pending_birth_at_least"] is None])
     intentions = []
     for order in reversed(commands):
         if (order["action"] != "train" or order.get("code") != 2

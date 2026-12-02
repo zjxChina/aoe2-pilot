@@ -8,7 +8,10 @@ from unittest.mock import patch
 
 from aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch import command_from, resource_to_recheck
 from aoe2_pilot.adapters.aoe2.xs.runtime.runner import starting_workers
-from aoe2_pilot.adapters.aoe2.xs.bridge.xs_bridge import Collector, END, INBOX, MAGIC, ROW, VIEW_PACKET, decode, encode
+from aoe2_pilot.adapters.aoe2.xs.bridge.xs_bridge import (
+    Collector, EARLY_ECONOMY_INBOX, EARLY_ECONOMY_SCENE, EARLY_ECONOMY_VIEW_INBOX, END, INBOX, MAGIC, ROW,
+    VIEW_PACKET, decode, encode, prepare, prepared_token,
+)
 from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
 from xs_fixtures import entity, sample
 
@@ -67,6 +70,32 @@ class XSBridgeTests(unittest.TestCase):
             profile = Path(directory)
             collector = Collector(profile, 42, profile / "log", scene="GVA_XS_Arabia")
             self.assertEqual(collector.path, profile / "GVA_XS_Arabia.xsdat")
+
+    def test_early_economy_prepare_and_collector_use_separate_mailboxes(self):
+        with TemporaryDirectory() as directory:
+            profile = Path(directory)
+            rms_token = prepare(profile)
+            campaign_token = prepare(profile, scene=EARLY_ECONOMY_SCENE)
+            collector = Collector(profile, campaign_token, profile / "log", scene=EARLY_ECONOMY_SCENE)
+            self.assertEqual(collector.path, profile / "PromiDE.xsdat")
+            self.assertEqual(collector.command_path, profile / EARLY_ECONOMY_INBOX)
+            self.assertEqual(collector.view_path, profile / EARLY_ECONOMY_VIEW_INBOX)
+            self.assertEqual(collector.command_path.read_bytes(), encode(campaign_token))
+            self.assertEqual(prepared_token(profile, scene=EARLY_ECONOMY_SCENE), campaign_token)
+            self.assertEqual((profile / INBOX).read_bytes(), encode(rms_token))
+
+    def test_early_economy_prepare_preserves_a_foreign_ai_file(self):
+        with TemporaryDirectory() as directory:
+            profile = Path(directory)
+            outbox = profile / "PromiDE.xsdat"
+            outbox.write_bytes(b"unrelated AI data")
+            with self.assertRaisesRegex(ValueError, "outside AoE2 Pilot"):
+                prepare(profile, scene=EARLY_ECONOMY_SCENE)
+            self.assertEqual(outbox.read_bytes(), b"unrelated AI data")
+            self.assertFalse((profile / EARLY_ECONOMY_INBOX).exists())
+            outbox.write_bytes(ROW.pack(MAGIC, 42, 2, 1, *([0] * 10), END))
+            campaign_token = prepare(profile, scene=EARLY_ECONOMY_SCENE)
+            self.assertEqual(prepared_token(profile, scene=EARLY_ECONOMY_SCENE), campaign_token)
 
     def test_view_requests_preserve_gameplay_mailbox_and_match_the_exact_response(self):
         with TemporaryDirectory() as directory:

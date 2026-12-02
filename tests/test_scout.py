@@ -48,6 +48,21 @@ class ScoutTests(unittest.TestCase):
                            {}, map_actions=True, feudal=True, survey_sites=[site])
         self.assertEqual(blocked.exception.details["camera_action"], site["camera_action"])
 
+    def test_camera_recheck_near_map_edge_keeps_the_resource_location(self):
+        observed = replace(sample(320), camera=(78.0, 13.0, 0.0), view_scope="full")
+        site = dict(site="S1", tile=[84.5, 0.5], camera_reachable=True)
+        decision = parse_decision({"action": "camera", "site": "S1"}, {}, map_actions=True,
+                                  feudal=True, survey_sites=[site])
+        self.assertEqual(decision["point"], [84.5, 1])
+        self.assertEqual(decision["site_destination"], {"site": "S1", "tile": [84.5, 0.5]})
+        self.assertEqual(map_command(decision, observed, observed, (1294, 729)), 4)
+
+        order = dict(decision, sequence=25, game_s=329, camera_before=observed.camera[:2])
+        after = replace(observed, game_s=330, camera=(*decision["point"], 0))
+        feedback = camera_result(after, [order])
+        self.assertEqual(feedback["state"], "moved")
+        self.assertEqual(feedback["site_destination"], decision["site_destination"])
+
     def test_empty_mine_recheck_provides_a_valid_optional_scout_move(self):
         scout = entity(51, "scout", position=(97, 52, 0))
         snapshot = replace(sample(41, scout), camera=(60, 52, 0), view_scope="full")

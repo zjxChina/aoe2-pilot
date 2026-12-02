@@ -43,7 +43,8 @@ def require_current_view(observed, current):
 
 
 def require_market_review(decision, snapshot, placements):
-    if decision.get("building") != "market" or decision.get("additional_market_purpose"):
+    if (decision["action"] != "build" or decision["building"] != "market"
+            or decision.get("additional_market_purpose")):
         return
     markets = list(owned_building_status(snapshot)["sites"].get("market", ()))
     tiles = {tuple(row["tile"]) for row in markets}

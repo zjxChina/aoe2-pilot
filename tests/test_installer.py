@@ -1,8 +1,11 @@
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from aoe2_pilot.adapters.aoe2.xs.bridge.installer import ARENA_SCENE as SCENE, MOD, install
+from aoe2_pilot.adapters.aoe2.xs.bridge.installer import (
+    ARENA_SCENE as SCENE, EARLY_ECONOMY_MOD, EARLY_ECONOMY_SCRIPT, MOD, install, install_early_economy,
+)
 from aoe2_pilot.adapters.aoe2.xs.bridge.xs_bridge import SCRIPT
 
 
@@ -21,6 +24,9 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(generated, original[:3] + f"#includeXS {SCRIPT}\r\n".encode() + original[3:])
             self.assertEqual(stock.read_bytes(), original)
             self.assertTrue((mod / "xs" / SCRIPT).is_file())
+            script = (mod / "xs" / SCRIPT).read_text(encoding="utf-8")
+            self.assertIn("void openingPoll()", script)
+            self.assertIn('xsEnableRule("gvaOpeningPoll")', script)
 
     def test_arabia_uses_its_own_map_entry_and_the_shared_opening_listener(self):
         with TemporaryDirectory() as tmp:
@@ -37,3 +43,29 @@ class InstallerTests(unittest.TestCase):
                              f"#includeXS {SCRIPT}\r\n".encode() + original)
             self.assertFalse((maps / f"{SCENE}.rms").exists())
             self.assertEqual(stock.read_bytes(), original)
+
+    def test_early_economy_installs_an_ai_overlay_and_the_shared_listener(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile = root / "account" / "profile"
+            profile.mkdir(parents=True)
+            game = root / "game with spaces"
+            stock = game / "resources" / "_common" / "ai" / "Promisory" / "const.per"
+            stock.parent.mkdir(parents=True)
+            stock.write_text("; stock constants", encoding="utf-8")
+
+            install_early_economy(profile, game)
+
+            mod = profile.parent / "mods" / "local" / EARLY_ECONOMY_MOD
+            resources = mod / "resources" / "_common"
+            override = (resources / "ai" / "Promisory" / "const.per").read_text(encoding="utf-8")
+            self.assertIn(f'(load "{stock.resolve().with_suffix("")}")', override)
+            self.assertIn(f'(include "{EARLY_ECONOMY_SCRIPT}")', override)
+            self.assertIn('(xs-script-call "openingEarlyEconomyTick")', override)
+            script = (resources / "xs" / EARLY_ECONOMY_SCRIPT).read_text(encoding="utf-8")
+            self.assertIn("void openingPoll()", script)
+            self.assertIn("openingWritePlayer = 2", script)
+            self.assertNotIn("void main()", script)
+            self.assertEqual(json.loads((mod / "info.json").read_text(encoding="utf-8"))["Title"],
+                             EARLY_ECONOMY_MOD)
+            self.assertEqual(stock.read_text(encoding="utf-8"), "; stock constants")

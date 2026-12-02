@@ -3,7 +3,8 @@
 import json
 from math import dist
 
-from ..observation.production import training_observation
+from ..observation.food_transition import FOOD_CONTINUITY_GUIDE
+from ..observation.production import TRAINING_QUEUE_GUIDE
 
 
 GOAL = """你是游戏 Agent，操作《帝国时代 II：决定版》蓝方离线开局。看真实截图，结合可见对象的 XS 编号。你自己决定采什么、派谁、用哪片树林和何时下令。
@@ -12,11 +13,10 @@ GOAL = """你是游戏 Agent，操作《帝国时代 II：决定版》蓝方离�
 第二张图的字母标记是近似落点，用原图核对。W 是树，B 是浆果，F 是家畜，V 是村民，T 是城镇中心。列表里 new=true 只在新村民已经出生时出现。已接收派工不等于采到资源。已经入队就等出生，模型应优先避免重复训练。"""
 
 
-def safe_summary(snapshot, commands, evidence, initial, prior_error):
+def safe_summary(snapshot, commands, evidence, initial, prior_error, production):
     working = [unit["id"] for unit in snapshot.records("worker").values()
                if unit["action"] >= 0 and max(unit["wood"], unit["food"]) > 0]
     queued = next((cmd for cmd in reversed(commands) if cmd["action"] == "train"), None)
-    production = training_observation(snapshot)
     return dict(game_s=snapshot.game_s, food=snapshot.food, wood=snapshot.wood,
                 population=snapshot.population, cap=snapshot.cap, initial_workers=sorted(initial),
                 workers_confirmed_carrying_resources=working,
@@ -28,18 +28,23 @@ def safe_summary(snapshot, commands, evidence, initial, prior_error):
                 new_wood=evidence.get("new_wood"), recent_deposits=evidence.get("deposits", [])[-3:])
 
 
-def smoke_prompt(observed, commands, evidence, initial, previous_error, descriptions, *, action_feedback=()):
-    context = safe_summary(observed, commands, evidence, initial, previous_error)
+def smoke_prompt(observed, commands, evidence, initial, previous_error, descriptions, *, production, food_continuity,
+                 action_feedback=()):
+    context = safe_summary(observed, commands, evidence, initial, previous_error, production)
+    context["food_continuity"] = food_continuity
     if action_feedback:
         context["recent_action_feedback"] = action_feedback
-    prompt = GOAL + "\n当前局面：" + json.dumps(context, ensure_ascii=False)
+    prompt = GOAL + "\n" + TRAINING_QUEUE_GUIDE + FOOD_CONTINUITY_GUIDE + "\n当前局面：" + json.dumps(context, ensure_ascii=False)
     prompt += "\n可用编号：" + json.dumps(descriptions, ensure_ascii=False)
     if not context["training_available"]:
         prompt += (f"\n当前库存食物 {observed.food}、木材 {observed.wood}，训练当前不可用。"
                    "如果食物不足且无人采食，等待无法解决；请在画面中找可采食物并自行安排。")
     first_wood = evidence.get("first_wood") or {}
-    if len(first_wood.get("started", ())) == 2:
-        prompt += "\n已观察到两名初始村民采到木；现在还需要训练新村民和给新村民派工。"
+    if len(first_wood.get("started", ())) == 2 and not evidence.get("trained"):
+        if production["accepted_pending_birth_at_least"]:
+            prompt += "\n已观察到两名初始村民采到木，已有训练订单待观察出生。"
+        elif production["accepted_pending_birth_at_least"] == 0:
+            prompt += "\n已观察到两名初始村民采到木；还需要训练新村民和给新村民派工。"
     return prompt
 
 

@@ -5,10 +5,11 @@ import json
 
 from .build_evidence import evaluate_build
 from ..bridge.installer import OPENING_SCENES
-from ..bridge.xs_bridge import ACCEPTED_CODES, INBOX, MAGIC, PACKET, Snapshot
+from ..bridge.xs_bridge import ACCEPTED_CODES, MAGIC, PACKET, Snapshot, command_path
 from .smoke_trial import evaluate
 from ..observation.work_area import WORK_AREAS
 from ..observation.economy_knowledge import knowledge_choice
+from .task_profiles import TASK_PROFILES, selected_task_profile
 from ..observation.game_observation import VIEW_HISTORY_LIMIT, remember_decision_reason
 from ..observation.production import training_intent
 
@@ -92,7 +93,8 @@ def uses_castle_recruitment(recorded, events):
 
 def resume_history(args):
     history, events, commands = trial_records(args.output)
-    magic, token, sent, *_ = PACKET.unpack((args.profile / INBOX).read_bytes())
+    scene = OPENING_SCENES[args.map]
+    magic, token, sent, *_ = PACKET.unpack(command_path(args.profile, scene).read_bytes())
     last_receipt = history[-1].receipt
     confirmed = next((event["receipt"] for event in reversed(events) if "receipt" in event), None)
     if magic != MAGIC or last_receipt != confirmed or not confirmed or confirmed["sequence"] != sent:
@@ -101,12 +103,16 @@ def resume_history(args):
     recorded = json.loads(result_path.read_text(encoding="utf-8"))
     expected_trial = ("first_army" if getattr(args, "first_army", False) else "castle" if getattr(args, "castle", False)
                       else "feudal" if args.feudal else "build_dropoffs")
-    if (recorded.get("trial") != expected_trial
+    trial_names = {expected_trial}
+    if selected_task_profile(args) is not None:
+        trial_names = {"task", "feudal"} if args.map == "early-economy" else {"task"}
+    if (recorded.get("trial") not in trial_names
             or recorded.get("token", token) != token
-            or recorded.get("scene", OPENING_SCENES["arena"]) != OPENING_SCENES[args.map]):
+            or recorded.get("scene", OPENING_SCENES["arena"]) != scene):
         raise ValueError("Cannot resume a different trial, map or token")
     next_turn = max(event["turn"] for event in events if "turn" in event) + 1
-    last_observation = next((event for event in reversed(events) if event.get("event") == "food_observation"), {})
+    last_observation = next((event for event in reversed(events)
+                             if event.get("event") in ("food_observation", "task_observation")), {})
     auto_scout_result = next((event["result"] for event in reversed(events) if event.get("event") == "auto_scout"), None)
     if auto_scout_result and auto_scout_result["status"] == "not_sent":
         auto_scout_result = None
@@ -148,17 +154,29 @@ def resume_history(args):
             staffing_review_history(events), uses_castle_recruitment(recorded, events))
 
 
-def audit(output, build_dropoffs=False, feudal=False, *, castle=False, first_army=False):
+def audit(output, build_dropoffs=False, feudal=False, *, castle=False, first_army=False, task_mode=False):
     samples, events, commands = trial_records(output)
-    if first_army:
+    report = output / "result.json"
+    recorded = (json.loads(report.read_text(encoding="utf-8"))
+                if (feudal or first_army or task_mode) and report.exists() else {})
+    if task_mode or (feudal and recorded.get("trial") == "task"):
+        from .task_mode import evaluate_tasks
+
+        profile = next((profile for map_name, profile in TASK_PROFILES.items()
+                        if OPENING_SCENES[map_name] == recorded.get("scene")), None)
+        if profile is None:
+            raise ValueError("The run report does not identify a supported task scene")
+        evidence = evaluate_tasks(profile, samples, commands)
+    elif first_army:
         from .army_goal import evaluate_army
 
-        report = output / "result.json"
-        recorded = json.loads(report.read_text(encoding="utf-8")) if report.exists() else {}
         evidence = evaluate_army(samples, commands, after_castle=uses_castle_recruitment(recorded, events))
     elif castle:
         from .castle_goal import evaluate_castle
         evidence = evaluate_castle(samples, commands)
+    elif feudal and recorded.get("scene") == OPENING_SCENES["early-economy"]:
+        from .early_economy import evaluate_early_economy
+        evidence = evaluate_early_economy(samples, commands)
     elif feudal:
         from .feudal_goal import evaluate_feudal
         evidence = evaluate_feudal(samples, commands)

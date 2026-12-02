@@ -46,6 +46,8 @@ class DeepSeekTests(unittest.TestCase):
         self.assertGreater(send.call_args.kwargs["timeout"], 0)
         payload = json.loads(request.data)
         self.assertEqual(payload["model"], "deepseek-flash")
+        self.assertEqual(payload["max_tokens"], 4096)
+        self.assertNotIn("max_completion_tokens", payload)
         self.assertEqual(payload["reasoning_effort"], "none")
         self.assertEqual(payload["response_format"], {"type": "json_object"})
         self.assertIn('顶层必须有字符串字段 "action"', payload["messages"][0]["content"])
@@ -129,6 +131,17 @@ class DeepSeekTests(unittest.TestCase):
 
 
 class OpenAICompatibleTests(unittest.TestCase):
+    def test_official_openai_uses_completion_token_limit(self):
+        model = create_model(provider="openai-compatible", api_base_url="https://api.openai.com/v1",
+                             model="gpt-6-luna")
+        with patch.dict(os.environ, {"AOE2_PILOT_API_KEY": "openai-test-key"}):
+            model.prepare()
+        with patch(_OPEN, return_value=completion('{"action":"observe"}')) as send:
+            model.ask(images=(), prompt="observe", timeout_seconds=5)
+        payload = json.loads(send.call_args.args[0].data)
+        self.assertEqual(payload["max_completion_tokens"], 4096)
+        self.assertNotIn("max_tokens", payload)
+
     def test_normalizes_standard_cached_token_details(self):
         model = create_model(provider="openai-compatible", api_base_url="http://localhost:11434", model="local")
         with patch.dict(os.environ, {"AOE2_PILOT_API_KEY": ""}):
@@ -155,6 +168,7 @@ class OpenAICompatibleTests(unittest.TestCase):
         self.assertEqual(request.get_header("Authorization"), "Bearer other-test-key")
         payload = json.loads(request.data)
         self.assertEqual(payload["model"], "vision-test")
+        self.assertEqual(payload["max_tokens"], 4096)
         self.assertNotIn("reasoning_effort", payload)
         self.assertEqual(payload["messages"][1]["content"][1], {
             "type": "image_url", "image_url": {"url": "data:image/png;base64,cmF3"},

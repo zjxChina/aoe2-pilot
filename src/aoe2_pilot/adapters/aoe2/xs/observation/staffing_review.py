@@ -380,7 +380,8 @@ class StaffingReview:
 
         comparison = allocation.get("comparison", {})
         resources = comparison.get("resources", {})
-        shortages = {stock: row for stock, row in resources.items() if (row.get("known_plan_shortfall") or 0) > 0}
+        shortages = {stock: (row, gap) for stock, row in resources.items()
+                     if (gap := max(row.get("known_plan_shortfall") or 0, row.get("stockpile_shortfall") or 0)) > 0}
         covered = {stock: coverage for stock, row in resources.items()
                    if shortages and stock in grouped and stock not in shortages and (coverage := covered_costs(row))}
         open_farms = allocation["staffing"].get("open_farm_ids", [])
@@ -401,9 +402,9 @@ class StaffingReview:
         pending = [entry for entry in self.stocked_dispatches.values() if not entry["delivered"]]
         if not pending:
             return []
-        gaps = [dict(resource=stock, stock=row["stock"], known_plan_cost=row["known_plan_cost"],
-                     shortfall=row["known_plan_shortfall"], **current_options(allocation, stock))
-                for stock, row in shortages.items()]
+        gaps = [dict(resource=stock, stock=row["stock"], shortfall=gap, **current_options(allocation, stock),
+                     **{key: row[key] for key in ("known_plan_cost", "stockpile_target") if key in row})
+                for stock, (row, gap) in shortages.items()]
         if construction:
             food = next(row for row in gaps if row["resource"] == "food")
             food["open_farm_ids"] = open_farms

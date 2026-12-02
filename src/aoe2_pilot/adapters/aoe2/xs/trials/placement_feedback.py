@@ -83,7 +83,8 @@ def placement_record(snapshot, history, kind, site, attempts):
 
 def pending_duplicate(snapshot, samples, commands, decision):
     kind, site = decision["building"], tile(decision["point"])
-    attempts = [order for order in commands if order.get("building") == kind and order["game_s"] <= snapshot.game_s
+    attempts = [order for order in commands if order["action"] == "build"
+                and order["building"] == kind and order["game_s"] <= snapshot.game_s
                 and tile(order["point"]) == site]
     if not attempts or attempts[-1]["actors"] != decision["actors"]:
         return None

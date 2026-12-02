@@ -4,7 +4,7 @@ from collections import defaultdict
 from math import dist
 
 from ..trials.build_evidence import complete, deposit
-from ..bridge.xs_bridge import FEUDAL_BUILDINGS, LABELS, available_worker
+from ..bridge.xs_bridge import FEUDAL_BUILDINGS, LABELS, SOURCES, available_worker
 from .game_observation import scout_feedback
 from .work_continuity import source_status
 
@@ -14,6 +14,52 @@ RECENT_GAME_SECONDS = 30
 SCOUT_NEARBY_TILES = 6
 SITE_REVIEW_TILES = 4
 CAMERA_REACH_TILES = 17
+
+
+FOOD_CONTINUITY_GUIDE = (
+    "food_continuity 将现有采食来源、仍在携粮的村民和能马上派工的目标分开。"
+    "余量为 null 时，当前没有读到可靠余量。羊、浆果、狩猎和农田可以同时供粮。"
+    "现有来源仍有产出时，也可以给其他村民安排另一处来源或开田。"
+)
+INDEPENDENT_FOOD_GUIDE = (
+    "已可采的食物和独立建造可以同批下令。只有后项必须等前项被受理时才填 depends_on；"
+    "需要地基完工才能做的派工留到新观察。"
+)
+
+
+def food_continuity(snapshot, descriptions, *, open_farms=(), rejected_targets=()):
+    """Keep documented work separate from food sources available to a new order."""
+    worked = {}
+    carrying = []
+    for row in descriptions:
+        if row["kind"] != "worker":
+            continue
+        if row["food"] > 0:
+            carrying.append(row["id"])
+        job = row.get("current_job", {})
+        if job.get("kind") not in SOURCES["food"]:
+            continue
+        source = worked.setdefault(job["target"], dict(kind=job["kind"], remaining=job.get("remaining"), worker_ids=[]))
+        workers = "possible_worker_ids" if job.get("source_unconfirmed") else "worker_ids"
+        source.setdefault(workers, []).append(row["id"])
+        if job["phase"] == "returning_to_dropoff":
+            source.setdefault("returning_worker_ids", []).append(row["id"])
+
+    ordinary, risky = {}, []
+    for row in descriptions:
+        kind, tag = row["kind"], row["tag"]
+        if kind not in FOOD_KINDS or tag in rejected_targets:
+            continue
+        food = source_status(kind, row["id"], snapshot.entities[row["id"]])
+        if food.get("remaining", 0) <= 0:
+            continue
+        if food.get("can_retaliate"):
+            risky.append(tag)
+        else:
+            ordinary.setdefault(kind, []).append(tag)
+    return dict(current_work=worked, workers_carrying_food=sorted(carrying),
+                current_targets=ordinary, retaliating_hunt_targets=risky,
+                open_farms=[target for target in open_farms if target not in rejected_targets])
 
 
 def food_rows(snapshot):

@@ -237,12 +237,29 @@ def farm_search_options(targets, snapshot, size, occupied, *, failed_dropoff=Non
     return sorted(options, key=lambda option: (option.get("site") != failed_id, "site" not in option))[:3]
 
 
+def farm_site_error(targets, snapshot, size, placements):
+    options = []
+    if snapshot.farm_available is not False and snapshot.wood >= snapshot.building_cost("farm"):
+        options = farm_search_options(targets, snapshot, size, occupied_tiles(snapshot, placements))
+    return ActionCheckError("farm_site_required",
+                            "建农田可给 point 指定本轮地图落点，或用 site 选择已完工的城镇中心或磨坊。"
+                            "farm_options 列出已找到田位的交粮点。",
+                            stage="site_resolution", details={"farm_options": options})
+
+
 def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(), *, samples=(), farm_failures=None,
                        resource_report=None, alternate_to=None, require_improvement=True, unbound_mill_area=None):
     """Resolve the selected site and pass the resulting coordinates through the regular parser."""
     if not isinstance(answer, dict) or answer.get("action") != "build":
         return None
     building, site, anchor_id = (answer.get(key) for key in ("building", "site", "resource_id"))
+    if building == "farm":
+        if answer.get("point") is not None and site == "view":
+            # The explicit point already limits this farm to the current view.
+            site = None
+        if (anchor_id is not None or (answer.get("point") is None and site is None)
+                or (answer.get("point") is not None and site is not None)):
+            raise farm_site_error(targets, snapshot, size, placements)
     known_sites = []
     resource_building = isinstance(building, str) and building in RESOURCES
     purpose = answer.get("unbound_purpose")
@@ -311,7 +328,7 @@ def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(
         chosen_dropoff = next((row for row in finished_dropoffs(snapshot, "food")
                                if row["id"] == site and site in targets), None)
         if chosen_dropoff is None:
-            raise ValueError("农田找空地请用 site 指定当前已完工的城镇中心或磨坊 ID")
+            raise farm_site_error(targets, snapshot, size, placements)
         center, sources = chosen_dropoff["position"][:2], []
     elif building in BASE_BUILDINGS or unbound_mill:
         if unbound_mill:

@@ -1,6 +1,6 @@
 """Record an action decision and the evidence for its delivery and result."""
 
-TRACKED_ACTIONS = ("train", "cancel_villager", "gather", "assign_farm", "build",
+TRACKED_ACTIONS = ("train", "cancel_villager", "gather", "assign_farm", "build", "continue_build",
                    "research_feudal", "research_castle", "research", "camera",
                    "train_military", "bring_livestock", "rally_army")
 ACTION_PARAMETERS = ("actors", "actor", "resource", "resource_id", "building", "point", "site", "direction",

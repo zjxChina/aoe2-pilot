@@ -12,9 +12,12 @@ from .transport import publish
 
 
 SCENE = "GVA_XS_Arena"
+EARLY_ECONOMY_SCENE = "PromiDE"
 SCRIPT = "gva_xs_opening.xs"
 INBOX = "gva_xs_opening_command.xsdat"
 VIEW_INBOX = "gva_xs_opening_view.xsdat"
+EARLY_ECONOMY_INBOX = "gva_xs_early_economy_command.xsdat"
+EARLY_ECONOMY_VIEW_INBOX = "gva_xs_early_economy_view.xsdat"
 OUTBOX = f"{SCENE}.xsdat"
 MAGIC, END = 196837121, 196837122
 PACKET = struct.Struct("<13i")
@@ -43,6 +46,9 @@ ECONOMIC_RESEARCH = 11
 HERD_MOVE = 12
 MILITARY_TRAIN = 13
 ARMY_MOVE = 14
+CONTINUE_BUILD = 15
+CONTINUE_BUILD_REASSIGN = 16
+FOUNDATION_ORDER_ATTEMPTED = 16
 MILITARY_UNITS = {"militia": (74, "barracks"), "spearman": (93, "barracks"),
                   "archer": (4, "archery_range"), "knight": (38, "stable")}
 MILITARY_NAMES = {ident: name for name, (ident, _) in MILITARY_UNITS.items()}
@@ -71,7 +77,7 @@ KINDS = {2: "worker", 3: "wood", 4: "berries", 5: "livestock", 6: "town_center",
          17: "house", 18: "barracks", 19: "farm", 20: "scout", 22: "hunt", 27: "market", 28: "blacksmith",
          29: "archery_range", 30: "stable"}
 PREDATOR_CLASS = 910
-ACCEPTED_CODES = {1, 2, 4, 7, 9, 13}
+ACCEPTED_CODES = {1, 2, 4, 7, 9, 13, FOUNDATION_ORDER_ATTEMPTED}
 MAX_GATHER_ACTORS = 6
 MAX_MOVE_ACTORS = 4
 
@@ -97,6 +103,9 @@ def encode(token, sequence=0, verb=0, target=-1, actors=(), point=None, *, tech_
         if not 1 <= len(ids) <= MAX_MOVE_ACTORS or point is None or target != -1:
             raise ValueError("Group move requires one to four actor IDs and a point")
         payload[4:6] = [round(value * 1000) for value in point]
+    elif verb in (CONTINUE_BUILD, CONTINUE_BUILD_REASSIGN):
+        if not ids or target < 0 or point is not None:
+            raise ValueError("Continuing construction requires an existing building ID and one to six worker IDs")
     elif point is not None:
         if verb not in (3, 4, 6, SCOUT_MOVE) or len(ids) > 1:
             raise ValueError("Map points are reserved for build, camera and scout commands")
@@ -104,16 +113,35 @@ def encode(token, sequence=0, verb=0, target=-1, actors=(), point=None, *, tech_
     return PACKET.pack(MAGIC, token, sequence, verb, target, len(ids), *payload, END)
 
 
-def prepare(profile):
+def command_path(profile, scene=SCENE):
+    return Path(profile) / (EARLY_ECONOMY_INBOX if scene == EARLY_ECONOMY_SCENE else INBOX)
+
+
+def prepare(profile, *, scene=SCENE):
+    if scene == EARLY_ECONOMY_SCENE:
+        try:
+            with (profile / f"{scene}.xsdat").open("rb") as outbox:
+                header = outbox.read(8)
+        except FileNotFoundError:
+            pass
+        else:
+            if len(header) != 8 or int.from_bytes(header[:4], "little") != MAGIC or not 0 < int.from_bytes(
+                    header[4:], "little", signed=True):
+                raise ValueError("PromiDE.xsdat already contains data outside AoE2 Pilot")
     token = secrets.randbelow(2_000_000_000) + 1
-    publish(profile / INBOX, encode(token))
+    publish(command_path(profile, scene), encode(token))
     return token
 
 
-def prepared_token(profile):
-    _, token, *_ = PACKET.unpack((profile / INBOX).read_bytes())
-    if token <= 0 or (profile / INBOX).read_bytes() != encode(token):
-        raise ValueError("Prepare a fresh token before launching the China match")
+def prepared_token(profile, *, scene=SCENE):
+    path = command_path(profile, scene)
+    try:
+        data = path.read_bytes()
+        _, token, *_ = PACKET.unpack(data)
+    except (FileNotFoundError, struct.error) as error:
+        raise ValueError(f"Prepare a fresh token before starting the match ({path.name})") from error
+    if token <= 0 or data != encode(token):
+        raise ValueError(f"Prepare a fresh token before starting the match ({path.name})")
     return token
 
 
@@ -301,7 +329,8 @@ class Collector:
 
     def __init__(self, profile, token, journal, history=(), *, scene=SCENE):
         self.path = Path(profile) / f"{scene}.xsdat"
-        self.view_path = self.path.with_name(VIEW_INBOX)
+        self.command_path = command_path(profile, scene)
+        self.view_path = self.path.with_name(EARLY_ECONOMY_VIEW_INBOX if scene == EARLY_ECONOMY_SCENE else VIEW_INBOX)
         self.token = token
         self.journal = Path(journal)
         self._lock = Lock()
@@ -316,7 +345,7 @@ class Collector:
             if (magic, session, end) == (MAGIC, token, END):
                 self._view_request = max(self._view_request, request)
         self._error = None
-        self._thread = Thread(target=self._collect, name="arena-xs-telemetry")
+        self._thread = Thread(target=self._collect, name="xs-telemetry")
 
     def __enter__(self):
         self._thread.start()

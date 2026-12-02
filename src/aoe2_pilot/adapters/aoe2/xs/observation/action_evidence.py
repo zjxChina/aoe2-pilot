@@ -6,9 +6,10 @@ from math import dist
 from ..actions.action_protocol import entity_reference
 from ..actions.economic_research import research_state
 from ..actions.unit_orders import GROUP_MOVES, group_movement
-from ..bridge.xs_bridge import FEUDAL_BUILDINGS, MAX_GATHER_ACTORS, TECH_STATES
+from ..bridge.xs_bridge import FEUDAL_BUILDINGS, MAX_GATHER_ACTORS, STOCK_BY_SOURCE, TECH_STATES
 from ..trials.castle_goal import castle_building_status
 from ..trials.army_goal import training_births
+from ..trials.build_evidence import complete, construction_workers, unfinished_building
 from .game_observation import RESOURCE_QUANTITY
 from .production import town_center_targets, training_observation
 from .work_area import WORK_AREA_TILES
@@ -65,6 +66,8 @@ def recent_action_summary(commands, feedback, reasons=(), *, limit=6):
         details = entry.get("details") or {}
         if recovery := details.get("camera_action"):
             row["camera_action"] = recovery
+        if last_seen := details.get("last_seen_resource"):
+            row["last_seen_resource"] = last_seen
         for key in ("farm_options", "resource_options", "castle_buildings", "farm", "worker", "conflicting_build",
                     "existing_markets", "market_trade_supported", "passage_gaps", "reduced_access",
                     "footprint_blockers", "same_area_candidate", "site_alternative", "max_actions", "unsent_actions",
@@ -124,6 +127,9 @@ def action_facts(request, snapshot):
         quantity = RESOURCE_QUANTITY.get(resource["kind"])
         facts["target_observation"] = dict(id=resource["id"], kind=resource["kind"],
                                            remaining=resource.get(quantity) if quantity else None)
+        if action == "continue_build":
+            facts["target_observation"].update(build_points=resource.get("build_points"),
+                                               required_points=resource.get("required_points"))
     actors = request.get("actors")
     if isinstance(actors, list):
         facts["worker_targets"] = {ident: snapshot.entities[ident]["target"] for ident in actors[:MAX_GATHER_ACTORS]
@@ -131,9 +137,9 @@ def action_facts(request, snapshot):
     return facts
 
 
-def mining_recheck(view, report, samples, entry):
-    """Relate an unavailable mine ID to a currently actionable camera site."""
-    if entry.get("action") != "gather" or entry.get("reason_code") != "invalid_target":
+def resource_recheck(view, report, samples, entry):
+    """Relate a stale gather ID to a camera action for its last observed resource area."""
+    if entry.get("action") != "gather" or entry.get("reason_code") not in ("invalid_target", "target_unavailable"):
         return None
     reference = entry.get("requested_target")
     suffix = (reference if reference.isdecimal() else reference[1:]) if isinstance(reference, str) else ""
@@ -146,18 +152,34 @@ def mining_recheck(view, report, samples, entry):
                      and ident in sample.entities), None)
     if sighting is None or entity_reference(reference, sighting.entities) != ident:
         return None
-    mine = sighting.entities[ident]
-    kind = mine["kind"]
-    requested_resource = entry.get("requested_parameters", {}).get("resource")
-    if kind not in ("gold", "stone") or requested_resource not in (None, kind):
+    source = sighting.entities[ident]
+    kind = source["kind"]
+    stock = STOCK_BY_SOURCE.get(kind)
+    quantity = RESOURCE_QUANTITY.get(kind)
+    requested_resource = (entry.get("requested_parameters") or {}).get("resource")
+    if not quantity or requested_resource not in (None, kind, stock):
         return None
-    if mine[RESOURCE_QUANTITY[kind]] <= 0:
+    if source[quantity] <= 0 or view.snapshot.entities.get(ident, {}).get(quantity, source[quantity]) <= 0:
         return None
-    candidates = (row for row in report[kind]["sites"] if row.get("camera_action"))
-    site = min(candidates, key=lambda row: dist(row["tile"], mine["position"][:2]), default=None)
-    if site is None or dist(site["tile"], mine["position"][:2]) > WORK_AREA_TILES:
-        return None
-    return dict(camera_action=site["camera_action"], last_seen_game_s=sighting.game_s)
+    point = source["position"][:2]
+    nearby = [row for row in report.get(stock, {}).get("sites", ()) if row.get("resource_kind", stock) == kind
+              and dist(row["tile"], point) <= WORK_AREA_TILES]
+    site = min((row for row in nearby if row.get("camera_action")), key=lambda row: dist(row["tile"], point), default=None)
+    if site is not None:
+        camera = site["camera_action"]
+    else:
+        # A single tree or animal may have a known location without a named resource area.
+        snapshot = view.snapshot
+        if nearby or any(sighting.game_s < sample.game_s <= snapshot.game_s and sample.view_scope in ("full", "legacy")
+                         and dist(sample.camera[:2], point) <= 4 for sample in chain(samples, (snapshot,))):
+            return None
+        steps = getattr(view, "look_options", {})
+        direction = min(steps, key=lambda name: dist(steps[name], point), default=None)
+        if direction is None or dist(steps[direction], point) >= dist(snapshot.camera[:2], point):
+            return None
+        camera = dict(action="camera", direction=direction)
+    return dict(camera_action=camera, last_seen_game_s=sighting.game_s,
+                last_seen_resource=dict(kind=kind, remaining=source[quantity], game_s=sighting.game_s))
 
 
 def observed_action_feedback(view, context, commands, feedback, *, samples=()):
@@ -167,7 +189,7 @@ def observed_action_feedback(view, context, commands, feedback, *, samples=()):
               if any(order["action"] == "train_military" for order in accepted.values()) else {})
     result = []
     for entry in feedback:
-        if context is not None and (recheck := mining_recheck(view, context.allocation["resource_report"], samples, entry)):
+        if context is not None and (recheck := resource_recheck(view, context.allocation["resource_report"], samples, entry)):
             entry = dict(entry, details=dict(entry.get("details") or {}, **recheck))
         order = accepted.get(entry.get("sequence")) if entry["receipt_status"] == "accepted" else None
         effect = None
@@ -190,6 +212,18 @@ def observed_effect(view, context, order, *, birth=None):
     if action == "build":
         return next((site for site in context.placements if site["building"] == order["building"]
                      and site["point"] == order["point"] and site["last_sent_game_s"] == order["game_s"]), None)
+    if action == "continue_build":
+        target = order["target"]
+        structure = observed.entities.get(target, {})
+        matching = [actor for actor, building in construction_workers(observed).items()
+                    if building == target and actor in order["actors"]]
+        if structure.get("kind") == order["building"] and complete(structure):
+            state = "completed"
+        elif matching and unfinished_building(structure):
+            state = "construction_target_observed"
+        else:
+            state = "construction_unconfirmed"
+        return dict(state=state, structure_id=target, workers_matching_target=matching)
     if action in ("research_feudal", "research_castle"):
         state = observed.castle_state if action == "research_castle" else observed.feudal_state
         return dict(state=TECH_STATES.get(state, "unknown"), age=observed.age,

@@ -5,6 +5,7 @@ from math import dist, floor
 
 from ..actions.building_space import finished_dropoffs
 from ..bridge.xs_bridge import LABELS, STOCK_BY_SOURCE
+from .food_transition import FOOD_KINDS
 from .game_observation import RESOURCE_QUANTITY, map_point_visible
 from .work_area import CAMERA_REACH_TILES, MIN_FOREST_TREES, WORK_AREAS, WORK_AREA_TILES, connected_trees
 
@@ -154,7 +155,8 @@ def dropoff_site_option(site):
 
 
 def resource_report(snapshot, samples, current_targets, descriptions, food, farm_targets, work_areas, camera_steps):
-    known = {kind: {} for kind in ("wood", "gold", "stone")}
+    other_stocks = ("wood", "gold", "stone")
+    known = {kind: {} for kind in (*other_stocks, *FOOD_KINDS)}
     full_views = []
     for sample in (*samples, snapshot):
         if sample.game_s <= snapshot.game_s and sample.view_scope != "compact":
@@ -164,11 +166,11 @@ def resource_report(snapshot, samples, current_targets, descriptions, food, farm
                 if row["kind"] in known:
                     known[row["kind"]][ident] = (sample.game_s, row)
     states = Counter(row["work_state"] for row in descriptions if row["kind"] == "farm")
-    visible_berries = {ident: (snapshot.game_s, row) for ident, row in snapshot.records("berries").items()
-                       if ident in current_targets and row["food"] > 0}
-    food_sites = observed_sites(snapshot, "berries", visible_berries, current_targets, camera_steps)
+    food_sites = [site for kind in FOOD_KINDS
+                  for site in observed_sites(snapshot, kind, known[kind], current_targets, camera_steps, full_views)
+                  if kind == "berries" or site.get("camera_action")]
     for site in food["scout_berry_sites"]:
-        option = dict(site)
+        option = dict(site, resource_kind="berries")
         if (site["state"] == "unreviewed" or (site.get("new_sighting_after_check")
                                               and not site.get("currently_centered"))):
             option["camera_action"] = dict(action="camera", site=site["site"])
@@ -177,8 +179,8 @@ def resource_report(snapshot, samples, current_targets, descriptions, food, farm
                            farms_in_construction=states["under_construction"], farms_occupied=states["occupied"],
                            sites=food_sites,
                            last_seen_berry_sites=food["berry_sites"])}
-    for kind, last_seen in known.items():
-        report[kind] = dict(sites=observed_sites(snapshot, kind, last_seen, current_targets, camera_steps, full_views))
+    for kind in other_stocks:
+        report[kind] = dict(sites=observed_sites(snapshot, kind, known[kind], current_targets, camera_steps, full_views))
     for kind, area in work_areas.items():
         remaining = area["current_resource_remaining"]
         report[kind]["current_work_area"] = dict(
@@ -210,6 +212,7 @@ def observed_sites(snapshot, kind, last_seen, current_targets, camera_steps, ful
     prefix = "forest" if kind == "wood" else kind
     sites, covered = [], set()
     candidates = sorted(groups, key=lambda ident: (
+        -int(kind in FOOD_KINDS and bool(groups[ident] & current)),
         -len(groups[ident]), -len(groups[ident] & current), -last_seen[ident][0], ident))
     for anchor in candidates:
         group = groups[anchor]
@@ -225,7 +228,7 @@ def observed_sites(snapshot, kind, last_seen, current_targets, camera_steps, ful
         can_recheck = reachable or bool(camera_steps)
         nearest = min(dropoffs, key=lambda row: dist(point, row["position"][:2]), default=None)
         times = [last_seen[ident][0] for ident in group]
-        site = dict(site=tag, tile=list(point), camera_reachable=reachable, known_resources=len(group),
+        site = dict(site=tag, tile=list(point), resource_kind=kind, camera_reachable=reachable, known_resources=len(group),
                     last_seen_remaining=sum(objects[ident][quantity] for ident in group),
                     sighting_game_s=[min(times), max(times)], current_target_count=len(visible),
                     current_remaining=sum(snapshot.entities[ident][quantity] for ident in visible) if visible else None)

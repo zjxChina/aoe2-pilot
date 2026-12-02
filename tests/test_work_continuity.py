@@ -108,7 +108,7 @@ class WorkContinuityTests(unittest.TestCase):
                 collector.wait.return_value = replace(before, game_s=101, receipt=dict(code=receipt_code, game_s=101))
                 feedback, commands = Mock(), []
                 with patch("aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch.publish"):
-                    dispatch_command(out, out, collector, 1, 5, dict(decision), view, turn=9, log=out / "actions.jsonl",
+                    dispatch_command(out, collector, 1, 5, dict(decision), view, turn=9, log=out / "actions.jsonl",
                                      commands=commands, action_failures=[], feudal_trial=True, feedback=feedback,
                                      work_reassignment=predicted)
                 details = feedback.call_args.kwargs["details"]

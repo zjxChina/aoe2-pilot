@@ -3,8 +3,10 @@
 import json
 
 from ..actions.building_space import footprint_obstacles
+from ..observation.construction import FOUNDATION_TOOL
+from ..observation.food_transition import FOOD_CONTINUITY_GUIDE
 from ..observation.game_observation import scout_feedback
-from ..observation.production import training_observation
+from ..observation.production import TRAINING_QUEUE_GUIDE
 from ..observation.site_review import SITE_REVIEW_PROTOCOL, site_review_feedback
 
 
@@ -30,7 +32,8 @@ def pending_dropoffs(evidence, game_s):
             and game_s - (proof["completed_s"] or proof["command_s"]) < 95]
 
 
-def build_prompt(snapshot, commands, evidence, targets, prior_error, *, look_options=None, last_camera=None,
+def build_prompt(snapshot, commands, evidence, targets, prior_error, *, production, food_continuity, foundations,
+                 look_options=None, last_camera=None,
                  site_review=None, action_feedback=()):
     active = []
     for order in reversed(commands):
@@ -52,9 +55,11 @@ def build_prompt(snapshot, commands, evidence, targets, prior_error, *, look_opt
                    population=snapshot.population, cap=snapshot.cap, camera=snapshot.camera[:2],
                    buildings=active, last_orders=commands[-3:], last_error=prior_error,
                    camera_steps=look_options or {}, last_camera=last_camera,
-                   latest_scout=scout_feedback(snapshot, commands), town_center_production=training_observation(snapshot))
+                   latest_scout=scout_feedback(snapshot, commands), town_center_production=production,
+                   food_continuity=food_continuity, foundations=foundations)
     if action_feedback:
         context["recent_action_feedback"] = action_feedback
-    return (GOAL + SITE_REVIEW_PROTOCOL + ("\n" + EXTENSIONS if evidence["verified"] else "") +
+    return (GOAL + "\n" + FOUNDATION_TOOL + "\n" + TRAINING_QUEUE_GUIDE + FOOD_CONTINUITY_GUIDE
+            + SITE_REVIEW_PROTOCOL + ("\n" + EXTENSIONS if evidence["verified"] else "") +
             "\n当前状态：" + json.dumps(context, ensure_ascii=False) +
             "\n画面标记：" + json.dumps(targets, ensure_ascii=False) + site_review_feedback(site_review))

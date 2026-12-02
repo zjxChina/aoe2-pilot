@@ -12,13 +12,17 @@ from .economic_research import validate_economic_research
 from .map_action_checks import REJECTIONS, check_villager_travel, require_available_worker
 from ..trials.records import append
 from ..bridge.transport import publish
-from ..bridge.xs_bridge import ACCEPTED_CODES, ECONOMIC_TECHS, INBOX, MAP_RESOURCES, MILITARY_UNITS, encode
+from ..bridge.xs_bridge import (
+    ACCEPTED_CODES, CONTINUE_BUILD, CONTINUE_BUILD_REASSIGN, ECONOMIC_TECHS, MAP_RESOURCES, MILITARY_UNITS, encode,
+)
+from ..trials.build_evidence import unfinished_building
 
 
 ACCEPTED_FEEDBACK = {
     "train": ("training_accepted", "awaiting_birth_observation", "游戏接受训练请求，等待后续出生证据。"),
     "gather": ("gather_accepted", "awaiting_gather_observation", "XS 接受派工，等待核对村民当前目标。"),
     "build": ("build_attempted", "awaiting_foundation_observation", "XS 已尝试下达建造，游戏是否落下地基仍待观察。"),
+    "continue_build": ("foundation_work_attempted", "awaiting_construction_observation", "XS 已向已有地基下达工作命令，等待施工证据。"),
     "research_feudal": ("research_accepted", "awaiting_research_observation", "游戏接受研发请求，等待队列和研发进度。"),
     "research_castle": ("research_accepted", "awaiting_research_observation", "游戏接受城堡研发请求，等待队列和研发进度。"),
     "research": ("research_accepted", "awaiting_research_observation", "游戏接受经济科技研发请求，等待观察队列和进度。"),
@@ -75,6 +79,14 @@ def command_from(decision, observed, current):
                 reasons.append(f"食物 {facts['food']}，训练需要 {facts['villager_food_cost']:g}")
             raise ActionCheckError(blockers[0], "。".join(reasons) + "。")
         return 2
+    if decision["action"] == "continue_build":
+        if target is None or target["kind"] != decision["building"] or not unfinished_building(target):
+            raise ActionCheckError("foundation_unavailable", "该地基已完工或不再可用，续建未发送。")
+        reassign = decision["reassign"]
+        for actor in decision["actors"]:
+            require_available_worker(actor, observed, current, reassign)
+        check_villager_travel(decision, current, target["position"])
+        return CONTINUE_BUILD_REASSIGN if reassign else CONTINUE_BUILD
     if not target or target["kind"] != observed.entities[decision["target"]]["kind"]:
         raise ActionCheckError("target_unavailable", "Target no longer present")
     if decision["action"] == "research_feudal":
@@ -110,7 +122,7 @@ def resource_to_recheck(decision, observed):
     return None
 
 
-def dispatch_command(profile, output, collector, sequence, verb, decision, view, *,
+def dispatch_command(output, collector, sequence, verb, decision, view, *,
                      turn, log, commands, action_failures, feudal_trial, feedback=None, deadline=None,
                      work_reassignment=None):
     observed, image, annotated = view.snapshot, view.image, view.annotated
@@ -127,7 +139,7 @@ def dispatch_command(profile, output, collector, sequence, verb, decision, view,
         return dict(sequence=sequence, delivery="not_sent", receipt_status="not_applicable", receipt_code=None,
                     effect=None, reason_code="invalid_packet", previous_error=str(error))
     try:
-        publish(profile / INBOX, packet)
+        publish(collector.command_path, packet)
     except OSError:
         if feedback is not None:
             feedback(current=observed, stage="dispatch", decision=decision, sequence=sequence,
@@ -184,6 +196,9 @@ def dispatch_command(profile, output, collector, sequence, verb, decision, view,
         rejected_reason = "游戏报告这种建筑当前不可建，请核对时代和建筑前置。"
     if not accepted and action == "train":
         rejected_reason = "XS 回执未接受训练，具体原因未区分。"
+    if not accepted and action == "continue_build":
+        rejected_reason = {17: "该地基已完工或不再可用。", 18: "至少一名村民已不可用于此次续建。"}.get(
+            receipt["code"], "XS 未接受该续建请求。")
     if not accepted and action == "train_military":
         rejected_reason = "游戏未接受军事训练，请核对建筑、兵种、队列和库存。"
     if not accepted and action in ("bring_livestock", "rally_army"):

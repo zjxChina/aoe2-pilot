@@ -4,9 +4,10 @@ import argparse
 import json
 from pathlib import Path
 
-from ..bridge.installer import OPENING_SCENES, install
+from ..bridge.installer import OPENING_SCENES, install, install_early_economy
 from ..bridge.xs_bridge import prepare
 from ..trials.records import audit
+from ..trials.task_profiles import selected_task_profile
 
 
 def main(argv=None):
@@ -15,10 +16,13 @@ def main(argv=None):
     modes = parser.add_subparsers(dest="mode", required=True)
     setup = modes.add_parser("install")
     setup.add_argument("--stock-map", type=Path, required=True)
-    modes.add_parser("prepare")
+    campaign_setup = modes.add_parser("install-early-economy", help="Install a local listener for the official lesson")
+    campaign_setup.add_argument("--game-root", type=Path, required=True)
+    prepare_parser = modes.add_parser("prepare")
     play_parser = modes.add_parser("run")
     play_parser.add_argument("--confirm-offline-single-player", action="store_true", required=True)
     play_parser.add_argument("--map", choices=tuple(OPENING_SCENES), default="arena")
+    prepare_parser.add_argument("--map", choices=tuple(OPENING_SCENES), default="arena")
     play_parser.add_argument("--civ-id", type=int, help="Reject the match if player 1 is a different civilization")
     play_parser.add_argument("--output", type=Path, required=True)
     play_parser.add_argument("--seconds", type=float, help="Wall-clock play budget after the game connects")
@@ -37,7 +41,9 @@ def main(argv=None):
     play_trial.add_argument("--xs-smoke-test", action="store_true",
                             help="Test XS dispatch with a wood-gathering and villager-training task")
     play_trial.add_argument("--build-dropoffs", action="store_true", help="Test resource buildings and delivery")
-    play_trial.add_argument("--feudal", action="store_true", help="Reach Feudal Age")
+    play_trial.add_argument("--feudal", action="store_true", help="Reach Feudal Age on a standard map")
+    play_trial.add_argument("--task-mode", action="store_true",
+                            help="Complete a supported scene's task panel")
     play_trial.add_argument("--castle", action="store_true", help="Reach Castle Age from Dark or Feudal Age")
     play_trial.add_argument("--first-army", action="store_true",
                             help="Rush Castle Age, then train and rally three new military units")
@@ -53,30 +59,44 @@ def main(argv=None):
     audit_trial.add_argument("--feudal", action="store_true")
     audit_trial.add_argument("--castle", action="store_true")
     audit_trial.add_argument("--first-army", action="store_true")
+    audit_trial.add_argument("--task-mode", action="store_true")
     args = parser.parse_args(argv)
     if args.mode == "audit":
-        return audit(args.directory, args.build_dropoffs, args.feudal, castle=args.castle, first_army=args.first_army)
+        try:
+            return audit(args.directory, args.build_dropoffs, args.feudal, castle=args.castle,
+                         first_army=args.first_army, task_mode=args.task_mode)
+        except ValueError as error:
+            audit_parser.error(str(error))
     if args.profile is None:
-        parser.error("--profile is required for install, prepare and run")
-    if args.mode == "run" and args.resume and not (args.build_dropoffs or args.feudal or args.castle or args.first_army):
-        parser.error("--resume requires --build-dropoffs, --feudal, --castle or --first-army")
+        parser.error("--profile is required for installation, prepare and run")
+    if args.mode == "run" and args.resume and args.xs_smoke_test:
+        parser.error("--resume requires a supported objective mode")
     if args.mode == "run" and args.post_feudal_game_seconds is not None:
         if not (args.resume and args.feudal) or args.post_feudal_game_seconds <= 0:
             parser.error("--post-feudal-game-seconds requires --resume --feudal and a positive duration")
     if args.mode == "install":
         install(args.profile, args.stock_map)
+    elif args.mode == "install-early-economy":
+        install_early_economy(args.profile, args.game_root)
     elif args.mode == "prepare":
-        print(json.dumps({"token": prepare(args.profile)}))
+        try:
+            print(json.dumps({"token": prepare(args.profile, scene=OPENING_SCENES[args.map])}))
+        except ValueError as error:
+            prepare_parser.error(str(error))
     else:
         from .runner import run
 
+        try:
+            task_profile = selected_task_profile(args)
+        except ValueError as error:
+            play_parser.error(str(error))
         if args.post_feudal_game_seconds is not None:
             limits = dict(seconds=600, turns=120, model_seconds=24, listen_wait=120)
         elif args.first_army:
             limits = dict(seconds=1620, turns=270, model_seconds=24, listen_wait=120)
         elif args.castle:
             limits = dict(seconds=1320, turns=220, model_seconds=24, listen_wait=120)
-        elif args.feudal:
+        elif args.feudal or task_profile is not None:
             limits = dict(seconds=780, turns=150, model_seconds=24, listen_wait=120)
         elif args.build_dropoffs:
             limits = dict(seconds=600, turns=100, model_seconds=24, listen_wait=120)

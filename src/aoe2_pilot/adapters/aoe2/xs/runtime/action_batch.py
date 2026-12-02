@@ -7,7 +7,7 @@ from ..actions.unit_orders import UNIT_ACTIONS
 
 
 MAX_BATCH_ACTIONS = 3
-BATCH_ACTIONS = {"gather", "assign_farm", "build", "train", "research_feudal", "research_castle", "research",
+BATCH_ACTIONS = {"gather", "assign_farm", "build", "continue_build", "train", "research_feudal", "research_castle", "research",
                  "scout", "camera", *UNIT_ACTIONS}
 OPENING_ACTIONS = BATCH_ACTIONS | {"auto_scout", "cancel_villager", "observe"}
 

@@ -78,6 +78,14 @@ class PlacementFeedbackTests(unittest.TestCase):
         self.assertIsNone(pending_duplicate(recent, [before], [first, retry], dict(first, point=[8, 8])))
         self.assertIsNone(pending_duplicate(sample(46, worker), [recent], [first, retry], first))
 
+    def test_continuing_a_foundation_is_not_a_pending_placement(self):
+        continuation = dict(action="continue_build", building="house", target=47, actors=[21], game_s=10)
+        new_house = dict(action="build", building="house", point=[7, 8], actors=[21], game_s=12)
+        current = sample(13, entity(21))
+        self.assertIsNone(pending_duplicate(current, [], [continuation], new_house))
+        initial = dict(new_house, game_s=11)
+        self.assertEqual(pending_duplicate(current, [], [continuation, initial], new_house)["state"], "sent_pending")
+
     def test_existing_building_is_not_proof_and_new_foundation_is_preserved(self):
         order = dict(action="build", building="house", point=[7.5, 8.5], actors=[21], game_s=10)
         house = dict(entity(41, "house", position=(7, 8, 0)), build_points=20, required_points=20,
