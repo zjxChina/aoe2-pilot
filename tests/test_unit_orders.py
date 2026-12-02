@@ -1,0 +1,169 @@
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import Mock
+import time
+
+from aoe2_pilot.adapters.aoe2.xs.actions.action_feedback import ActionCheckError
+from aoe2_pilot.adapters.aoe2.xs.actions.action_preflight import validate_action
+from aoe2_pilot.adapters.aoe2.xs.actions.unit_orders import military_observation, parse_unit_order
+from aoe2_pilot.adapters.aoe2.xs.bridge.xs_bridge import ARMY_MOVE, END, HERD_MOVE, MAGIC, MILITARY_TRAIN, PACKET, ROW, decode, encode
+from aoe2_pilot.adapters.aoe2.xs.observation.action_evidence import observed_effect
+from aoe2_pilot.adapters.aoe2.xs.trials.army_goal import army_progress, evaluate_army
+from aoe2_pilot.adapters.aoe2.xs.trials.feudal_goal import opening_instructions
+from aoe2_pilot.adapters.aoe2.xs.trials.records import uses_castle_recruitment
+from xs_fixtures import entity, sample
+
+
+class UnitOrderTests(TestCase):
+    def test_packet_and_telemetry_keep_owned_livestock_separate_from_gather_targets(self):
+        node = PACKET.unpack(encode(42, 7, HERD_MOVE, -1, [20, 21, 22, 23], [5.5, 6]))
+        self.assertEqual(node[3:12], (HERD_MOVE, -1, 4, 20, 21, 22, 23, 5500, 6000))
+        node = PACKET.unpack(encode(42, 8, MILITARY_TRAIN, 51, unit_id=4))
+        self.assertEqual(node[3:7], (MILITARY_TRAIN, 51, 0, 4))
+        with self.assertRaises(ValueError):
+            encode(42, 7, ARMY_MOVE, -1, [20, 21, 22, 23, 24], [5.5, 6])
+
+        def row(*args):
+            return ROW.pack(MAGIC, 42, 10, *args, END)
+
+        snapshot = decode(b"".join((
+            row(1, 6, 1000, 7, 8, 150, 0, 5000, 5000, 0, 6),
+            row(32, 20, 594, -1, -1, 0, 100, 50000, 45000, 0, 0),
+            row(33, 70, 4, -1, -1, 0, 0, 5000, 5000, 0, 0),
+            row(34, 4, 87, 1, 0, 25000, 0, 0, 45000, 0, 0),
+            row(8, 4, *([0] * 9)),
+        )), 42)
+        self.assertNotIn(20, snapshot.entities)
+        self.assertEqual(snapshot.owned_livestock[20]["position"], (50, 45, 0))
+        self.assertEqual(snapshot.military[70]["unit"], "archer")
+        self.assertEqual(snapshot.military_options["archer"], {
+            "available": True, "cost": {"food": 0, "wood": 25, "gold": 45, "stone": 0},
+        })
+
+    def test_herd_rechecks_ownership_and_reports_observed_arrival(self):
+        herd = {20: {"id": 20, "position": (50, 45, 0), "food": 100},
+                21: {"id": 21, "position": (50, 44, 0), "food": 100}}
+        neutral = entity(22, "livestock", food=100)
+        observed = replace(sample(10, neutral), owned_livestock=herd)
+        current = replace(observed, game_s=11)
+        view = SimpleNamespace(snapshot=observed, capture_size=(800, 600))
+        collector = Mock()
+        collector.samples.return_value = [current]
+        request = dict(action="bring_livestock", actors=[20, 21], point=[5, 5])
+        with self.assertRaises(ActionCheckError):
+            parse_unit_order(dict(request, actors=[20, 22]), observed)
+        decision = parse_unit_order(request, observed)
+        verb, _ = validate_action(decision, view, collector, time.monotonic() + 1)
+        self.assertEqual(verb, HERD_MOVE)
+        self.assertEqual(observed_effect(SimpleNamespace(snapshot=current), None, decision)["arrived_ids"], [])
+        later = replace(current, owned_livestock={20: dict(herd[20], position=(5, 6, 0))})
+        effect = observed_effect(SimpleNamespace(snapshot=later), None, decision)
+        self.assertEqual((effect["arrived_ids"], effect["moved_ids"], effect["unavailable_ids"]), ([20], [20], [21]))
+        collector.samples.return_value = [later]
+        with self.assertRaisesRegex(ActionCheckError, "不再可用"):
+            validate_action(decision, view, collector, time.monotonic() + 1)
+
+    def test_live_age_availability_and_building_completion_control_orders(self):
+        barracks = dict(entity(30, "barracks"), build_points=50, required_points=50)
+        base = replace(sample(10, entity(31), barracks, food=150), age=0,
+                       military_options={"militia": dict(available=True, cost={"food": 60, "gold": 20})},
+                       minerals={"gold": 100}, buildable_castle_buildings={"barracks": True, "stable": False})
+        current = replace(base, game_s=11)
+        view = SimpleNamespace(snapshot=base, capture_size=(800, 600))
+        collector = Mock()
+        collector.samples.return_value = [current]
+        self.assertEqual(military_observation(base)["training"]["militia"]["targets"], ["A30"])
+        request = dict(action="train_military", target="A30", unit="militia")
+        self.assertEqual(validate_action(parse_unit_order(request, base), view, collector, time.monotonic() + 1)[0],
+                         MILITARY_TRAIN)
+        decision = dict(action="build", building="stable", target=101, point=[7.5, 5.5], actors=[31], resource_id=None)
+        collector.request_view.return_value = current
+        with self.assertRaises(ActionCheckError) as blocked:
+            validate_action(decision, view, collector, time.monotonic() + 1)
+        self.assertEqual(blocked.exception.reason_code, "building_unavailable")
+        unlocked = replace(current, age=1, castle_state=2, wood=200,
+                           buildable_castle_buildings={"barracks": True, "stable": True})
+        collector.request_view.return_value = unlocked
+        collector.samples.return_value = [unlocked]
+        self.assertEqual(validate_action(decision, view, collector, time.monotonic() + 1)[0], 3)
+
+    def test_first_army_requires_observed_births_and_current_rally_after_verified_castle(self):
+        initial = replace(sample(10), age=1, castle_state=1,
+                          military={9: dict(id=9, unit="militia", position=(5, 5, 0))})
+        train = [dict(action="train_military", unit="archer", sequence=i, game_s=10 + i) for i in range(1, 4)]
+        research = dict(action="research_castle", target=42, sequence=4, game_s=20)
+        receipt = dict(sequence=4, verb=10, code=9, target=42, game_s=20, food_before=806, gold_before=202)
+        researching = replace(initial, game_s=20, castle_state=2, receipt=receipt)
+        born = {i: dict(id=i, unit="archer", position=(12, 12, 0)) for i in (20, 21, 22)}
+        castle = replace(researching, game_s=180, age=2, castle_state=3, military={**initial.military, **born})
+        move = dict(action="rally_army", actors=[9, 20, 21, 22], point=[5, 5], game_s=181, sequence=5)
+        arrival = replace(castle, game_s=188,
+                          military={ident: dict(unit, position=(5, 5, 0)) for ident, unit in castle.military.items()})
+        orders = [*train, research, move]
+        self.assertFalse(evaluate_army([initial, researching, castle], orders, after_castle=False)["verified"])
+        proof = evaluate_army([initial, researching, castle, arrival], orders, after_castle=False)
+        self.assertTrue(proof["verified"])
+        self.assertEqual(proof["rallied_ids"], [20, 21, 22])
+        self.assertFalse(evaluate_army([initial, researching, castle, arrival], orders[1:], after_castle=False)["verified"])
+        before_castle = [initial, researching, replace(castle, age=1, castle_state=2),
+                         replace(arrival, age=1, castle_state=2)]
+        pending = dict(action="train_military", unit="militia", sequence=6, game_s=184)
+        early = evaluate_army(before_castle, [*orders, pending], after_castle=False)
+        progress = army_progress(early, before_castle[-1])
+        self.assertFalse(early["verified"])
+        self.assertEqual((progress["castle_status"], progress["rally_status"]), ("not_reached", "achieved"))
+        self.assertEqual((progress["remaining_to_rally"], progress["accepted_pending_birth_count"]), (0, 1))
+        redirect = dict(move, actors=[21], point=[15, 15], sequence=6, game_s=185)
+        dispersed = evaluate_army([initial, researching, castle, arrival], [*orders, redirect], after_castle=False)
+        self.assertFalse(dispersed["verified"])
+        self.assertEqual(army_progress(dispersed, arrival)["other_trained_unit_ids"], [21])
+        prompt = opening_instructions(castle_trial=True, army_trial=True)
+        self.assertIn("先尽快升到城堡时代", prompt)
+        self.assertIn('"action":"bring_livestock"', prompt)
+        self.assertIn('"action":"train_military"', prompt)
+        self.assertIn('"action":"rally_army"', prompt)
+
+    def test_castle_army_counts_only_post_castle_orders_even_when_earlier_units_spawn_late(self):
+        initial = replace(sample(1), age=1, castle_state=1)
+        research = dict(action="research_castle", target=42, sequence=1, game_s=10)
+        receipt = dict(sequence=1, verb=10, code=9, target=42, game_s=10, food_before=806, gold_before=202)
+        researching = replace(initial, game_s=10, castle_state=2, receipt=receipt)
+        # Orders 2–5 are pre-Castle. Order 6 shares the age-change timestamp.
+        orders = [research, *(dict(action="train_military", sequence=i, game_s=when, unit="militia")
+                              for i, when in enumerate((12, 13, 14, 15, 30, 31, 32, 33), start=2))]
+        ready = {i: dict(id=i, unit="militia", position=(5, 5, 0)) for i in (20, 21, 22)}
+        first_group = dict(action="rally_army", sequence=10, game_s=17, actors=[20, 21, 22], point=[5, 5])
+        before_castle = replace(researching, game_s=18, military=ready)
+        opening = [initial, researching, before_castle]
+        progress = army_progress(evaluate_army(opening, [*orders, first_group]), before_castle)
+        self.assertEqual((progress["stage"], progress["rally_status"]), ("reach_castle", "not_started"))
+        self.assertEqual(progress["accepted_pending_birth_count"], 0)
+        castle = replace(researching, game_s=30, age=2, castle_state=3, military=ready)
+        whole_group = {i: dict(id=i, unit="militia", position=(5, 5, 0)) for i in range(20, 27)}
+        two_recruits = replace(castle, game_s=35, military=whole_group)
+        second_group = dict(first_group, sequence=11, game_s=34, actors=[23, 25, 26])
+        evidence = evaluate_army([*opening, castle, two_recruits], [*orders, first_group, second_group])
+        progress = army_progress(evidence, two_recruits)
+        self.assertEqual((progress["stage"], progress["castle_reached_game_s"]), ("develop_army", 30))
+        self.assertEqual(progress["rallied_ids"], [25, 26])
+        self.assertEqual(progress["accepted_pending_birth_count"], 1)
+        self.assertFalse(evidence["verified"])
+        third = dict(id=27, unit="militia", position=(5, 5, 0))
+        recruits = replace(two_recruits, game_s=36, military={**whole_group, 27: third})
+        final_group = dict(first_group, sequence=12, game_s=36, actors=[25, 26, 27])
+        final = replace(recruits, game_s=37)
+        proof = evaluate_army([*opening, castle, two_recruits, recruits, final],
+                              [*orders, first_group, second_group, final_group])
+        self.assertTrue(proof["verified"])
+        self.assertEqual(set(proof["training_births"]), {7, 8, 9})
+        self.assertEqual(proof["rallied_ids"], [25, 26, 27])
+        self.assertTrue(uses_castle_recruitment({"evidence": proof}, ()))
+        self.assertTrue(uses_castle_recruitment({}, ({"army_progress": progress},)))
+        self.assertFalse(uses_castle_recruitment({"evidence": {"verified": True}}, ()))
+        concurrent = [research, *(dict(order, target=100 if order["game_s"] <= 30 else 200) for order in orders[1:])]
+        uncertain = evaluate_army([*opening, castle, two_recruits, recruits, final],
+                                  [*concurrent, first_group, second_group, final_group])
+        self.assertFalse(uncertain["verified"])
+        self.assertEqual(uncertain["uncertain_training_births"], [7, 8, 9])
+        self.assertEqual(uncertain["accepted_training_without_birth"], [])

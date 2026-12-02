@@ -39,6 +39,8 @@ def main(argv=None):
     play_trial.add_argument("--build-dropoffs", action="store_true", help="Test resource buildings and delivery")
     play_trial.add_argument("--feudal", action="store_true", help="Reach Feudal Age")
     play_trial.add_argument("--castle", action="store_true", help="Reach Castle Age from Dark or Feudal Age")
+    play_trial.add_argument("--first-army", action="store_true",
+                            help="Rush Castle Age, then train and rally three new military units")
     play_parser.add_argument("--resume", action="store_true", help="Continue this live match and log")
     play_parser.add_argument("--post-feudal-game-seconds", type=int,
                              help="Continue a resumed Feudal match for this many in-game seconds")
@@ -50,13 +52,14 @@ def main(argv=None):
     audit_trial.add_argument("--build-dropoffs", action="store_true")
     audit_trial.add_argument("--feudal", action="store_true")
     audit_trial.add_argument("--castle", action="store_true")
+    audit_trial.add_argument("--first-army", action="store_true")
     args = parser.parse_args(argv)
     if args.mode == "audit":
-        return audit(args.directory, args.build_dropoffs, args.feudal, castle=args.castle)
+        return audit(args.directory, args.build_dropoffs, args.feudal, castle=args.castle, first_army=args.first_army)
     if args.profile is None:
         parser.error("--profile is required for install, prepare and run")
-    if args.mode == "run" and args.resume and not (args.build_dropoffs or args.feudal or args.castle):
-        parser.error("--resume requires --build-dropoffs, --feudal or --castle")
+    if args.mode == "run" and args.resume and not (args.build_dropoffs or args.feudal or args.castle or args.first_army):
+        parser.error("--resume requires --build-dropoffs, --feudal, --castle or --first-army")
     if args.mode == "run" and args.post_feudal_game_seconds is not None:
         if not (args.resume and args.feudal) or args.post_feudal_game_seconds <= 0:
             parser.error("--post-feudal-game-seconds requires --resume --feudal and a positive duration")
@@ -69,6 +72,8 @@ def main(argv=None):
 
         if args.post_feudal_game_seconds is not None:
             limits = dict(seconds=600, turns=120, model_seconds=24, listen_wait=120)
+        elif args.first_army:
+            limits = dict(seconds=1620, turns=270, model_seconds=24, listen_wait=120)
         elif args.castle:
             limits = dict(seconds=1320, turns=220, model_seconds=24, listen_wait=120)
         elif args.feudal:

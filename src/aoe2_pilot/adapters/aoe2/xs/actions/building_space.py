@@ -1,10 +1,10 @@
 """Approximate ground footprints from already observed buildings and resources."""
 
-from collections import Counter
+from collections import Counter, defaultdict
 from math import dist, floor, hypot
 from statistics import median
 
-from ..trials.build_evidence import DROP_OFFS, complete
+from ..trials.build_evidence import DROP_OFFS, STOCKS, complete
 
 
 FOOTPRINT_WIDTHS = {"town_center": 4, "farm": 3, "barracks": 3, "house": 2, "mill": 2,
@@ -14,6 +14,7 @@ FOOD_BUILDINGS = {"town_center", "mill", "farm"}
 DROP_OFF_BUILDINGS = frozenset().union(*DROP_OFFS.values())
 OBSTACLE_QUANTITY = {"wood": "wood", "berries": "food", "gold": "wood", "stone": "food",
                      "livestock": "food", "hunt": "food"}
+STATIONARY_RESOURCES = {"wood", "berries", "gold", "stone"}
 
 
 def footprint_bounds(point, kind):
@@ -26,6 +27,77 @@ def footprint_relation(first, second):
     dx = max(first[0] - second[2], second[0] - first[2])
     dy = max(first[1] - second[3], second[1] - first[3])
     return hypot(max(dx, 0), max(dy, 0)), dx < 0 and dy < 0
+
+
+def footprint_tiles(bounds):
+    left, top, right, bottom = bounds
+    return {(x, y) for x in range(left, right) for y in range(top, bottom)}
+
+
+def placed_footprints(snapshot, placements=()):
+    """Keep pending footprints until the matching building is present in telemetry."""
+    footprints = {}
+    for row in snapshot.entities.values():
+        kind = row["kind"]
+        if kind in FOOTPRINT_WIDTHS:
+            bounds = footprint_bounds(row["position"], kind)
+            state = "completed" if kind == "town_center" or complete(row) else "foundation_seen"
+            footprints[kind, tuple(bounds)] = dict(id=row["id"], kind=kind, bounds=bounds, state=state)
+    for row in placements:
+        if row["state"] == "sent_pending":
+            kind = row["building"]
+            bounds = footprint_bounds(row["point"], kind)
+            footprints.setdefault((kind, tuple(bounds)), dict(id=None, kind=kind, bounds=bounds, state="sent_pending"))
+    return list(footprints.values())
+
+
+def edge_tiles(bounds):
+    left, top, right, bottom = bounds
+    edges = {(x, y) for x in range(left, right) for y in (top - 1, bottom)}
+    edges.update((x, y) for x in (left - 1, right) for y in range(top, bottom))
+    return {(x, y) for x, y in edges if x >= 1 and y >= 1}
+
+
+def access_layout(snapshot, footprints):
+    """Index the open edges of known footprints and stationary resources."""
+    references = list(footprints)
+    for row in snapshot.entities.values():
+        kind = row["kind"]
+        if kind in STATIONARY_RESOURCES and row[OBSTACLE_QUANTITY[kind]] > 0:
+            x, y = map(floor, row["position"][:2])
+            references.append(dict(id=row["id"], kind=kind, bounds=[x, y, x + 1, y + 1]))
+    occupied = set()
+    for row in references:
+        if row["kind"] != "farm":
+            occupied.update(footprint_tiles(row["bounds"]))
+    open_edges = []
+    by_tile = defaultdict(list)
+    for index, row in enumerate(references):
+        opened = edge_tiles(row["bounds"]) - occupied
+        open_edges.append(len(opened))
+        for tile in opened:
+            by_tile[tile].append(index)
+    return occupied, references, open_edges, by_tile
+
+
+def placement_access(bounds, kind, layout):
+    """Compare the approach tiles before and after placement using observed obstacles."""
+    occupied, references, open_edges, by_tile = layout
+    approach_tiles = len(edge_tiles(bounds) - occupied)
+    if kind == "farm":
+        return dict(approach_tiles=approach_tiles, reduced_access=[])
+    removed = Counter(index for tile in footprint_tiles(bounds) for index in by_tile.get(tile, ()))
+    changes = []
+    for index, loss in removed.items():
+        row, before = references[index], open_edges[index]
+        after = before - loss
+        stock = STOCKS.get(row["kind"])
+        expected_contact = stock is not None and kind in DROP_OFFS[stock]
+        if after == 0 or (after <= 2 and not expected_contact):
+            changes.append(dict(row, open_before=before, open_after=after))
+    changes.sort(key=lambda row: (row["open_after"], row["open_after"] - row["open_before"],
+                                  row["id"] if row["id"] is not None else -1))
+    return dict(approach_tiles=approach_tiles, reduced_access=changes)
 
 
 def finished_dropoffs(snapshot, stock):
@@ -75,22 +147,18 @@ def facing_edge(bounds, other):
     return None
 
 
-def site_space(snapshot, point, kind):
-    bounds = footprint_bounds(point, kind)
+def placement_geometry(bounds, kind, footprints, access):
     neighbors = []
-    for unit in snapshot.entities.values():
-        if unit["kind"] not in FOOTPRINT_WIDTHS:
-            continue
-        other = footprint_bounds(unit["position"], unit["kind"])
-        gap, overlaps = footprint_relation(bounds, other)
+    for row in footprints:
+        gap, overlaps = footprint_relation(bounds, row["bounds"])
         if gap <= 2.5:
-            neighbors.append(dict(id=unit["id"], kind=unit["kind"], bounds=other,
-                                  gap_tiles=round(gap, 1), overlaps=overlaps))
-    neighbors.sort(key=lambda row: (not row["overlaps"], row["gap_tiles"], row["id"]))
+            neighbors.append(dict(row, gap_tiles=round(gap, 1), overlaps=overlaps))
+    neighbors.sort(key=lambda row: (not row["overlaps"], row["gap_tiles"],
+                                    row["id"] if row["id"] is not None else -1))
     tight_food = any(row["kind"] in FOOD_BUILDINGS and row["gap_tiles"] < 1 and not row["overlaps"]
                      for row in neighbors)
-    space = dict(bounds=bounds, neighbors=neighbors[:6], resources=footprint_obstacles(snapshot, point, kind),
-                 tight_food_edge=tight_food)
+    space = dict(bounds=bounds, neighbors=neighbors[:6], tight_food_edge=tight_food,
+                 **placement_access(bounds, kind, access))
     if kind != "farm":
         gaps = [(edge, row) for row in neighbors if row["gap_tiles"] <= 1 and not row["overlaps"]
                 and (edge := facing_edge(bounds, row["bounds"])) is not None]
@@ -100,3 +168,9 @@ def site_space(snapshot, point, kind):
             space["passage_gaps"] = [row for _, row in gaps
                                      if row["gap_tiles"] == 0 and row["kind"] in DROP_OFF_BUILDINGS][:6]
     return space
+
+
+def site_space(snapshot, point, kind, placements=()):
+    footprints = placed_footprints(snapshot, placements)
+    return dict(placement_geometry(footprint_bounds(point, kind), kind, footprints, access_layout(snapshot, footprints)),
+                resources=footprint_obstacles(snapshot, point, kind))

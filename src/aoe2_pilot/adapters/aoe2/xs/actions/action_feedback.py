@@ -1,10 +1,11 @@
 """Record an action decision and the evidence for its delivery and result."""
 
 TRACKED_ACTIONS = ("train", "cancel_villager", "gather", "assign_farm", "build",
-                   "research_feudal", "research_castle", "research", "camera")
+                   "research_feudal", "research_castle", "research", "camera",
+                   "train_military", "bring_livestock", "rally_army")
 ACTION_PARAMETERS = ("actors", "actor", "resource", "resource_id", "building", "point", "site", "direction",
                      "reassign", "training_intent", "additional_market_purpose", "unbound_purpose",
-                     "technology", "research_cost", "depends_on")
+                     "technology", "research_cost", "depends_on", "unit", "training_cost")
 
 
 class ActionCheckError(ValueError):

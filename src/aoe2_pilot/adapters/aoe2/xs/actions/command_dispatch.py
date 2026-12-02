@@ -12,18 +12,21 @@ from .economic_research import validate_economic_research
 from .map_action_checks import REJECTIONS, check_villager_travel, require_available_worker
 from ..trials.records import append
 from ..bridge.transport import publish
-from ..bridge.xs_bridge import ACCEPTED_CODES, ECONOMIC_TECHS, INBOX, MAP_RESOURCES, encode
+from ..bridge.xs_bridge import ACCEPTED_CODES, ECONOMIC_TECHS, INBOX, MAP_RESOURCES, MILITARY_UNITS, encode
 
 
 ACCEPTED_FEEDBACK = {
     "train": ("training_accepted", "awaiting_birth_observation", "游戏接受训练请求，等待后续出生证据。"),
     "gather": ("gather_accepted", "awaiting_gather_observation", "XS 接受派工，等待核对村民当前目标。"),
-    "build": ("build_accepted", "awaiting_foundation_observation", "XS 已调用游戏建造接口，等待地基证据。"),
+    "build": ("build_attempted", "awaiting_foundation_observation", "XS 已尝试下达建造，游戏是否落下地基仍待观察。"),
     "research_feudal": ("research_accepted", "awaiting_research_observation", "游戏接受研发请求，等待队列和研发进度。"),
     "research_castle": ("research_accepted", "awaiting_research_observation", "游戏接受城堡研发请求，等待队列和研发进度。"),
     "research": ("research_accepted", "awaiting_research_observation", "游戏接受经济科技研发请求，等待观察队列和进度。"),
     "camera": ("camera_accepted", "awaiting_camera_observation", "游戏接受换镜头请求，等待新视野核对。"),
     "scout": ("scout_accepted", "awaiting_scout_observation", "XS 已下达斥候移动命令，等待观察。"),
+    "train_military": ("military_training_accepted", "awaiting_military_birth", "游戏接受军事训练，等待出生证据。"),
+    "bring_livestock": ("herd_move_attempted", "awaiting_group_arrival", "XS 已下达家畜移动命令，等待位置证据。"),
+    "rally_army": ("army_move_attempted", "awaiting_group_arrival", "XS 已下达部队集结命令，等待位置证据。"),
 }
 
 
@@ -114,8 +117,9 @@ def dispatch_command(profile, output, collector, sequence, verb, decision, view,
     submitted = time.monotonic()
     try:
         tech_id = ECONOMIC_TECHS[decision["technology"]][0] if decision["action"] == "research" else None
+        unit_id = MILITARY_UNITS[decision["unit"]][0] if decision["action"] == "train_military" else None
         packet = encode(collector.token, sequence, verb, decision["target"], decision["actors"], decision.get("point"),
-                        tech_id=tech_id)
+                        tech_id=tech_id, unit_id=unit_id)
     except ValueError as error:
         if feedback is not None:
             feedback(current=observed, stage="dispatch", decision=decision, sequence=sequence,
@@ -180,6 +184,10 @@ def dispatch_command(profile, output, collector, sequence, verb, decision, view,
         rejected_reason = "游戏报告这种建筑当前不可建，请核对时代和建筑前置。"
     if not accepted and action == "train":
         rejected_reason = "XS 回执未接受训练，具体原因未区分。"
+    if not accepted and action == "train_military":
+        rejected_reason = "游戏未接受军事训练，请核对建筑、兵种、队列和库存。"
+    if not accepted and action in ("bring_livestock", "rally_army"):
+        rejected_reason = "XS 未能下达移动，请核对单位列表和当前视野。"
     if receipt["code"] == 3 and action == "gather":
         rejected_reason = "XS 未接受这批派工。资源目标或至少一名村民未通过检查，具体原因未知。"
     reason_code, effect, message = (ACCEPTED_FEEDBACK[action] if accepted else

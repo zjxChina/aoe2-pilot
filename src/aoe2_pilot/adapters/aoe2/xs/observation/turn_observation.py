@@ -5,8 +5,10 @@ from dataclasses import dataclass
 from PIL.Image import Image
 
 from .action_evidence import observed_action_feedback, recent_action_summary
+from ..actions.unit_orders import military_observation
 from .economy_knowledge import cards_for_context, select_economy_cards
 from .farm_work import farm_assignments
+from ..trials.army_goal import army_progress
 from ..trials.feudal_goal import (
     feudal_prompt, feudal_queue_feedback, prerequisite_building_progress, prerequisite_stage, upcoming_research_costs,
 )
@@ -88,6 +90,19 @@ def farm_job_context(view, staffing, construction):
                                     if state["state"] == "under_construction"],
                 pending_foundations=sum(row["building"] == "farm" and row["state"] == "sent_pending"
                                         for row in construction))
+    recent_builds = sorted((row for row in construction if row["building"] == "farm"),
+                           key=lambda row: row["last_sent_game_s"], reverse=True)
+    if recent_builds:
+        evidence = []
+        for row in recent_builds[:3]:
+            entry = {key: row[key] for key in ("point", "state", "last_sent_game_s", "action_id",
+                                               "structure_id", "known_obstacles")
+                     if key in row}
+            if farm := view.farm_states.get(row.get("structure_id")):
+                entry.update(assignment=farm["state"], assigned_worker_ids=farm["workers"],
+                             possible_worker_ids=farm["possible_workers"])
+            evidence.append(entry)
+        jobs["recent_builds"] = evidence
     snapshot = view.snapshot
     if snapshot.farm_available is not True and (staffing["open_farm_ids"] or staffing["current_gather_targets"]["food"]):
         return jobs
@@ -204,7 +219,7 @@ def prepare_feudal_prompt(view, context, evidence, commands, previous_error, *,
                           pending_site_review, food_plan, last_model_choice, post_feudal, log, turn,
                           knowledge_plan=None, action_feedback=(), decision_reasons=(), pending_items=None,
                           pending_feedback=(), site_review_updates=(),
-                          samples=(), castle_trial=False, staffing_review=None):
+                          samples=(), castle_trial=False, army_trial=False, staffing_review=None):
     observed, capture_size = view.snapshot, view.capture_size
     descriptions, look_options, last_camera = view.descriptions, view.look_options, view.last_camera
 
@@ -246,6 +261,13 @@ def prepare_feudal_prompt(view, context, evidence, commands, previous_error, *,
                                      intent=search_intent, commands=commands)
     resource_views = [*search["other_recent_views"], search["current"]]
     research_options = economic_research_options(observed, commands)
+    units = {"owned_livestock": [dict(id=ident, tile=row["position"][:2], food=row["food"])
+                                for ident, row in observed.owned_livestock.items()]}
+    if army_trial:
+        units["military"] = military_observation(observed)
+        units["army_progress"] = army_progress(evidence, observed)
+    elif castle_trial and observed.military_options:
+        units["military_buildable"] = military_observation(observed)["buildable"]
     prompt = feudal_prompt(observed, commands, evidence, descriptions, previous_error,
                            food_transition=context.food,
                            placements=context.placements,
@@ -264,7 +286,7 @@ def prepare_feudal_prompt(view, context, evidence, commands, previous_error, *,
                            mining_survey=mine_review, site_review_updates=site_review_updates,
                            staffing_review=review,
                            castle_trial=castle_trial, include_instructions=False, owned_buildings=owned_buildings,
-                           building_progress=building_progress, research_options=research_options)
+                           building_progress=building_progress, research_options=research_options, unit_context=units)
     append(log, dict(event="food_observation", turn=turn, game_s=observed.game_s,
                      knowledge_cards=cards_for_context(cards, knowledge_plan), knowledge_plan=knowledge_plan,
                      dropoff_resources=sorted(dropoff_resources), dropoff_comparisons=comparisons,
@@ -280,6 +302,7 @@ def prepare_feudal_prompt(view, context, evidence, commands, previous_error, *,
                      auto_scout_result=auto_scout_result, camera_steps=look_options, last_camera=last_camera,
                      resource_search=search, research_queue=context.research_queue,
                      **({"economic_research": research_options} if research_options else {}),
+                     **units,
                      town_center_production=context.production, farm_targets=context.farm_targets,
                      view_activity=context.view_activity,
                      site_review=pending_site_review, site_review_updates=site_review_updates,

@@ -34,6 +34,15 @@ aoe2-pilot --profile $profilePath run --map arena --civ-id 2 --feudal --output r
 aoe2-pilot --profile $profilePath run --map arabia --civ-id 2 --castle --output runs/arabia-castle --confirm-offline-single-player
 ```
 
+首支部队模式用 `--first-army`。使用带新版 XS 的定制地图，并准备新局。第一阶段尽快升到城堡时代，报告记录到达时代的游戏时间。第二阶段由大肥鱼选择兵种、生产建筑和集结地。确认至少三名在到达城堡后下令训练的军事单位已出生，并在同一地点集结，即完成验收。兵营、射箭场和马厩仍可按本局开放状态提前准备，训练选项和费用以游戏反馈为准。
+
+```powershell
+aoe2-pilot --profile $profilePath run --map arena --civ-id 6 --first-army --output runs/china-first-army --confirm-offline-single-player
+aoe2-pilot audit runs/china-first-army --first-army
+```
+
+新版地图的开局模式会列出已归己方的活家畜。大肥鱼可以让一至四只羊走到当前画面选定的空地，例如城镇中心或磨坊旁，仍按游戏正常途径取得家畜所有权。移动回执记录下令，后续位置记录哪些单位到达。
+
 在等待时间内开始新局，并保持窗口化游戏在前台。每局先执行 `prepare`，并使用新的输出目录。没有将命令加入 `PATH` 时，可以用 `python -m aoe2_pilot.adapters.aoe2.xs` 运行同一入口。
 
 `run` 需要明确选择任务。以下默认值可用对应参数覆盖。`--seconds` 是连接对局后用于运行的现实秒数，`--post-feudal-game-seconds` 才是游戏内秒数。预算用尽时，报告区分运行时长用尽和决策轮数用尽。
@@ -42,6 +51,7 @@ aoe2-pilot --profile $profilePath run --map arabia --civ-id 2 --castle --output 
 | --- | ---: | ---: | ---: | ---: |
 | `--feudal` | 780 | 150 | 24 | 120 |
 | `--castle` | 1320 | 220 | 24 | 120 |
+| `--first-army` | 1620 | 270 | 24 | 120 |
 | `--feudal --resume --post-feudal-game-seconds N` | 600 | 120 | 24 | 120 |
 | `--build-dropoffs` | 600 | 100 | 24 | 120 |
 | `--xs-smoke-test` | 360 | 38 | 18 | 30 |

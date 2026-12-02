@@ -182,6 +182,24 @@ class ResourceLedgerTests(unittest.TestCase):
         self.assertEqual(food["orders_without_confirmed_cost"], {"train": 1})
         self.assertEqual(food["unattributed_net_change"], -40)
 
+    def test_military_spending_replays_actual_debits_and_leaves_masked_cost_unknown(self):
+        worker = entity(21, food=10)
+        before = replace(sample(100, worker, food=117), minerals={"gold": 190})
+        receipt = dict(sequence=47, code=2, target=61, food_before=117, gold_before=190)
+        paid = replace(sample(101, worker, food=67, receipt=receipt), minerals={"gold": 170},
+                       military_options={"militia": {"cost": {"food": 50, "gold": 20, "stone": -1}}})
+        old = dict(action="train_military", sequence=47, game_s=101, unit="militia", target=61)
+        rows = resource_ledger(paid, [before], [old])["resources"]
+        self.assertEqual(rows["food"]["spending_by_action"], {"train_military": 50})
+        self.assertEqual(rows["gold"]["spending_by_action"], {"train_military": 20})
+        self.assertEqual(rows["stone"]["orders_without_confirmed_cost"], {})
+
+        new = dict(old, training_cost={"food": 50, "gold": 20})
+        masked = replace(paid, food=77, entities={21: dict(worker, food=0)})
+        rows = resource_ledger(masked, [before], [new])["resources"]
+        self.assertEqual(rows["food"]["orders_without_confirmed_cost"], {"train_military": 1})
+        self.assertEqual(rows["gold"]["spending_by_action"], {"train_military": 20})
+
     def test_allocation_pairs_current_workforce_with_new_typed_destinations(self):
         quarry, berries = entity(41, "stone"), entity(51, "berries")
         worker = entity(21, target=41)

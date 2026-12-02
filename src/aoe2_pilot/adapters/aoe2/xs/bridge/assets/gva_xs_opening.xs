@@ -30,6 +30,10 @@ const int openingMarket = 84;
 const int openingBlacksmith = 103;
 const int openingArcheryRange = 87;
 const int openingStable = 101;
+const int openingMilitia = 74;
+const int openingSpearman = 93;
+const int openingArcher = 4;
+const int openingKnight = 38;
 int openingToken = 0;
 int openingSecond = 0;
 int frameRows = 0;
@@ -70,6 +74,7 @@ int markets = -1;
 int blacksmiths = -1;
 int archeryRanges = -1;
 int stables = -1;
+int militaryIds = -1;
 
 bool openingActor(int unit = -1, bool reassign = false) {
     if (xsDoesUnitExist(unit) == false) {
@@ -96,16 +101,17 @@ bool openingInView(vector point = cInvalidVector, vector view = cInvalidVector) 
     return (dx >= -18.0 && dx <= 18.0 && dy >= -18.0 && dy <= 18.0);
 }
 
-bool openingFarmTarget(int unit = -1) {
-    if (xsGetUnitOwner(unit) != 1 ||
-        openingInView(xsGetUnitPosition(unit), xsUnsyncGetViewPosition(1)) == false) {
-        return (false);
-    }
+bool openingCompletedBuilding(int unit = -1) {
     float required = xsGetUnitAttribute(unit, cTrainTime);
     float maximum = xsGetUnitAttribute(unit, cHitpoints);
     float buildPoints = xsGetUnitProperty(unit, cUnitBuildpoints, 0) + 0.01;
     float hitPoints = xsGetUnitProperty(unit, cUnitHitpoints, 0) + 0.01;
     return ((required > 0.0 && buildPoints >= required) || (maximum > 0.0 && hitPoints >= maximum));
+}
+
+bool openingFarmTarget(int unit = -1) {
+    return (xsGetUnitOwner(unit) == 1 && openingInView(xsGetUnitPosition(unit), xsUnsyncGetViewPosition(1)) &&
+            openingCompletedBuilding(unit));
 }
 
 bool openingResource(int unit = -1) {
@@ -137,6 +143,50 @@ int openingBuildingKind(int objectId = -1) {
 
 bool openingOwnedUnit(int unit = -1) {
     return (unit >= 0 && xsDoesUnitExist(unit) && xsGetUnitOwner(unit) == 1);
+}
+
+bool openingOwnedLivestock(int unit = -1) {
+    return (openingOwnedUnit(unit) && xsGetUnitClass(unit) == cLivestockClass &&
+            xsGetUnitProperty(unit, cUnitHitpoints, 0) > 0.0 && xsGetUnitAttributeHeld(unit, cAttributeFood) > 0);
+}
+
+int openingMilitaryBuilding(int objectId = -1) {
+    if (objectId == openingMilitia || objectId == openingSpearman) { return (openingBarracks); }
+    if (objectId == openingArcher) { return (openingArcheryRange); }
+    if (objectId == openingKnight) { return (openingStable); }
+    return (-1);
+}
+
+void openingGroupMove(int verb = 0, int count = 0) {
+    if (count < 1 || count > 4) { return; }
+    float x = xsArrayGetInt(requested, 4) / 1000.0;
+    float y = xsArrayGetInt(requested, 5) / 1000.0;
+    vector point = xsVectorSet(x, y, 0);
+    if (x < 1.0 || y < 1.0 || openingInView(point, xsUnsyncGetViewPosition(1)) == false) { return; }
+    xsArrayResizeInt(selected, count);
+    for (j = 0; < count) {
+        int unit = xsArrayGetInt(requested, j);
+        if (verb == 12) {
+            if (openingOwnedLivestock(unit) == false) { return; }
+        } else if (openingOwnedUnit(unit) == false || openingMilitaryBuilding(xsGetUnitObjectId(unit)) < 0 ||
+                   xsGetUnitProperty(unit, cUnitHitpoints, 0) <= 0.0) {
+            return;
+        }
+        for (k = 0; < j) {
+            if (xsArrayGetInt(selected, k) == unit) { return; }
+        }
+        xsArraySetInt(selected, j, unit);
+    }
+    xsTaskUnits(selected, cActionTypeMove, point, -1, false, false, false, 0);
+    lastCode = 13;
+}
+
+void openingTrainMilitary(int building = -1, int unit = -1) {
+    int required = openingMilitaryBuilding(unit);
+    if (required < 0 || openingOwnedUnit(building) == false || xsGetUnitObjectId(building) != required ||
+        openingCompletedBuilding(building) == false || xsGetObjectAttribute(1, unit, cAvailableFlag) == 0 ||
+        xsGetObjectAttribute(1, unit, cDisabledFlag) != 0) { return; }
+    if (xsTrainObject(building, unit, 1)) { lastCode = 2; }
 }
 
 int openingScoutId() {
@@ -193,7 +243,7 @@ void openingMapOrder(int verb = 0, int target = 0, int count = 0) {
     if (count != 1 || openingBuildingKind(target) == 0) {
         return;
     }
-    if (openingBuildingKind(target) >= 27 &&
+    if ((openingBuildingKind(target) >= 27 || target == openingBarracks) &&
         (xsGetObjectAttribute(1, target, cAvailableFlag) == 0 ||
          xsGetObjectAttribute(1, target, cDisabledFlag) != 0)) {
         lastCode = 15;
@@ -209,7 +259,7 @@ void openingMapOrder(int verb = 0, int target = 0, int count = 0) {
     }
     xsArrayResizeInt(selected, 1);
     xsArraySetInt(selected, 0, actor);
-    // This build accepts the native call as a statement. Placement is verified from the world.
+    // This game build exposes the native call as a statement, without a usable boolean result.
     xsBuildUnit(selected, target, point, cInvalidVector, false, false);
     lastCode = 4;
 }
@@ -350,6 +400,10 @@ void openingRead() {
         openingResearch(target, openingCastleTech);
     } else if (verb == 11 && count == 0) {
         openingEconomicResearch(target, xsArrayGetInt(requested, 0));
+    } else if ((verb == 12 || verb == 14) && target == -1) {
+        openingGroupMove(verb, count);
+    } else if (verb == 13 && count == 0) {
+        openingTrainMilitary(target, xsArrayGetInt(requested, 0));
     }
 }
 
@@ -395,6 +449,21 @@ void openingUnit(int kind = 0, int unit = -1) {
     openingRow(kind, unit, xsGetUnitObjectId(unit), action, xsGetUnitTargetUnitId(unit),
                xsGetUnitAttributeHeld(unit, cAttributeWood), xsGetUnitAttributeHeld(unit, cAttributeFood),
                xsGetUnitPosition(unit), order);
+}
+
+void openingMilitary(int objectId = -1) {
+    openingRow(34, objectId, openingMilitaryBuilding(objectId),
+               xsGetObjectAttribute(1, objectId, cAvailableFlag), xsGetObjectAttribute(1, objectId, cDisabledFlag),
+               xsGetObjectAttribute(1, objectId, cWoodCost) * 1000.0,
+               xsGetObjectAttribute(1, objectId, cFoodCost) * 1000.0,
+               xsVectorSet(0, xsGetObjectAttribute(1, objectId, cGoldCost), xsGetObjectAttribute(1, objectId, cStoneCost)));
+    militaryIds = xsGetPlayerUnitIds(1, objectId, militaryIds);
+    if (militaryIds < 0) { return; }
+    int n = xsArrayGetSize(militaryIds);
+    for (i = 0; < n) {
+        int unit = xsArrayGetInt(militaryIds, i);
+        if (xsGetUnitProperty(unit, cUnitHitpoints, 0) > 0.0) { openingUnit(33, unit); }
+    }
 }
 
 void openingResourceRow(int unit = -1, int kind = 0, vector point = cInvalidVector) {
@@ -614,12 +683,23 @@ void openingSnapshot() {
             openingScoutBerries(xsGetUnitPosition(scout));
         }
     }
+    ownedHerds = xsGetPlayerUnitIds(1, cLivestockClass, ownedHerds);
+    if (ownedHerds >= 0) {
+        int animals = xsArrayGetSize(ownedHerds);
+        for (i = 0; < animals) {
+            int unit = xsArrayGetInt(ownedHerds, i);
+            if (openingOwnedLivestock(unit)) { openingUnit(32, unit); }
+        }
+    }
+    openingMilitary(openingMilitia);
+    openingMilitary(openingSpearman);
+    openingMilitary(openingArcher);
+    openingMilitary(openingKnight);
     if (wantedView > reportedView) {
         viewRequest = wantedView;
         if (viewTarget < 0) {
             viewScope = 2;
             herds = xsGetPlayerUnitIds(0, cLivestockClass, herds);
-            ownedHerds = xsGetPlayerUnitIds(1, cLivestockClass, ownedHerds);
             prey = xsGetPlayerUnitIds(0, cPreyAnimalClass, prey);
             predators = xsGetPlayerUnitIds(0, cPredatorAnimalClass, predators);
             openingResources(treeIds, 3, view);

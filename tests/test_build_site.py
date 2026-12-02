@@ -9,7 +9,7 @@ from aoe2_pilot.adapters.aoe2.xs.actions.action_feedback import ActionCheckError
 from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
 from aoe2_pilot.adapters.aoe2.xs.actions.map_action_checks import build_site_review, map_command, needs_site_review
 from aoe2_pilot.adapters.aoe2.xs.actions.map_action_checks import recheck_build_binding, refresh_dropoff_review, site_context
-from aoe2_pilot.adapters.aoe2.xs.actions.build_site import better_base_site, overlaps_resource_tiles
+from aoe2_pilot.adapters.aoe2.xs.actions.build_site import nearby_build_option, overlaps_resource_tiles
 from aoe2_pilot.adapters.aoe2.xs.actions.build_site import recent_resource_obstacles, resolve_build_site
 from aoe2_pilot.adapters.aoe2.xs.actions.build_site import same_area_build_option
 from aoe2_pilot.adapters.aoe2.xs.actions.building_space import footprint_bounds
@@ -460,6 +460,47 @@ class BuildSiteTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "已完工"):
             self.resolve(view=view, answer=dict(answer, site=60))
 
+    def test_visible_tree_blocks_a_manual_farm_and_offers_a_site_at_the_same_dropoff(self):
+        center = entity(10, "town_center", position=(18, 18, 0))
+        worker = entity(11, position=(20, 20, 0))
+        tree = entity(21, "wood", wood=30, position=(21.5, 18.5, 0))
+        view = replace(sample(10, center, worker, tree), camera=(20, 20, 0), farm_available=True)
+        request = dict(action="build", building="farm", actors=[11], point=[21.5, 18.5], accept_site_tradeoff=True)
+        with self.assertRaises(ActionCheckError) as error:
+            self.resolve(view=view, answer=request)
+        self.assertEqual(error.exception.reason_code, "resource_footprint_occupied")
+        self.assertEqual(error.exception.details["footprint_blockers"][0]["id"], 21)
+        alternative = error.exception.details["same_area_candidate"]
+        self.assertEqual((alternative["dropoff"]["id"], alternative["dropoff"]["gap_tiles"]), (10, 0))
+        farm = self.resolve(view=view, answer=dict(request, point=alternative["point"]))
+        self.assertEqual(map_command(farm, view, view, self.size), 3)
+        self.assertIsNone(build_site_review(dict(farm, **site_context(farm, view, self.size))))
+
+    def test_layout_compares_combined_footprints_and_uses_the_same_review_when_delegated(self):
+        camp = entity(15, "mining_camp", position=(19, 21, 0))
+        gold = entity(21, "gold", wood=800, position=(20.5, 20.5, 0))
+        worker = entity(11, position=(22, 21, 0))
+        view = replace(sample(10, camp, gold, worker, wood=300), camera=(20, 20, 0))
+        pending = dict(building="house", point=[21, 19], state="sent_pending")
+        request = dict(action="build", building="archery_range", actors=[11], point=[22.5, 21.5])
+        decision = self.resolve(view=view, answer=request)
+        review = build_site_review(dict(decision, **site_context(decision, view, self.size, [pending])))
+        approach = next(row for row in review["site_space"]["reduced_access"] if row["id"] == 21)
+        self.assertEqual((approach["open_before"], approach["open_after"]), (2, 1))
+        self.assertIn("reduced_access", review["checks"])
+        self.assertTrue(review["requires_confirmation"])
+        self.assertFalse(needs_site_review(review, review, True))
+        self.assertIn("可接近空格 2→1", site_review_feedback(review))
+        delegated = dict(action="build", building="archery_range", actors=[11], site=request["point"])
+        alternate = resolve_build_site(delegated, view.entities, view, self.size, {}, [pending])
+        self.assertNotEqual(alternate["point"], request["point"])
+        self.assertFalse(site_context(alternate, view, self.size, [pending])["site_space"]["reduced_access"])
+        overlap = dict(decision, point=[21.5, 18.5])
+        with self.assertRaises(ActionCheckError) as conflict:
+            map_command(overlap, view, view, self.size, placements=[pending])
+        self.assertEqual(conflict.exception.reason_code, "building_footprint_occupied")
+        self.assertEqual(conflict.exception.details["footprint_blockers"][0]["state"], "sent_pending")
+
     def test_house_review_offers_open_space_before_minimizing_distance(self):
         center = entity(10, "town_center", position=(24, 24, 0))
         worker = entity(11, position=(27, 24, 0))
@@ -467,11 +508,32 @@ class BuildSiteTests(unittest.TestCase):
         touching = dict(action="build", building="house", actors=[11], point=[27, 24], resource_id=None,
                         reassign=False)
         touching.update(site_context(touching, view, self.size))
-        self.assertIn("uses_farm_space", build_site_review(touching)["checks"])
-        option = better_base_site(touching, view.entities, view, self.size, ())
+        review = build_site_review(touching)
+        self.assertIn("uses_farm_space", review["checks"])
+        self.assertTrue(review["requires_confirmation"])
+        option = nearby_build_option(touching, view.entities, view, self.size, ())
         self.assertEqual(option["layout"]["farm_space_tiles"], 0)
         self.assertGreater(dist(option["point"], center["position"][:2]), 3)
         self.assertLessEqual(dist(option["point"], touching["point"]), 6)
+
+    def test_equally_tight_clear_candidates_do_not_recommend_each_other(self):
+        worker = entity(11, position=(9, 9, 0))
+        left = entity(30, "house", position=(6, 9, 0))
+        right = entity(31, "house", position=(13, 9, 0))
+        view = replace(sample(10, worker, left, right, wood=300), camera=(9, 9, 0))
+        pair = ([9.5, 9.5], [9.5, 10.5])
+        for point, candidate in (pair, pair[::-1]):
+            with self.subTest(point=point):
+                request = dict(action="build", building="barracks", actors=[11], point=point)
+                decision = self.resolve(view=view, answer=request)
+                review = build_site_review(dict(decision, **site_context(decision, view, self.size)))
+                self.assertIn("limited_passage_space", review["checks"])
+                with patch("aoe2_pilot.adapters.aoe2.xs.actions.build_site.footprint_clear",
+                           side_effect=lambda point, *_: list(point) == candidate):
+                    option = nearby_build_option(decision, view.entities, view, self.size, ())
+                self.assertEqual(option["status"], "no_improvement")
+                self.assertNotIn("point", option)
+                self.assertIn("未找到能改善", site_review_feedback(dict(review, alternative=option)))
 
     def test_barracks_site_respects_the_side_chosen_even_far_from_center(self):
         center = entity(10, "town_center", position=(10, 10, 0))

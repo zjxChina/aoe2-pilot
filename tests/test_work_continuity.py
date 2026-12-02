@@ -80,6 +80,22 @@ class WorkContinuityTests(unittest.TestCase):
         self.assertEqual(accepted_reassignment(move, [first_receipt], 9)["batch_accepted_expected_vacancy_delta"], 1)
         self.assertEqual(accepted_reassignment(move, [first_receipt], 10)["batch_accepted_expected_vacancy_delta"], 0)
 
+    def test_reassignment_compares_last_seen_carcass_and_fresh_live_target(self):
+        previous = dict(entity(50, "hunt", food=73), predator=True, life_state="dead")
+        future = dict(entity(51, "hunt", food=400), predator=True, life_state="alive")
+        hunter = entity(11, target=50, action=609, food=8)
+        observed = sample(100, previous, future, hunter)
+        focused = replace(sample(102, future, hunter), view_scope="focused")
+        order = dict(action="gather", resource="hunt", target=51, actors=[11], reassign=True)
+        review = reassignment_review(order, focused, observed, [observed])
+        old, = review["previous_jobs"]
+        self.assertEqual((old["target"], old["carrying"]), ("D50", {"food": 8}))
+        self.assertNotIn("remaining", old)
+        self.assertEqual(old["last_seen_source"]["remaining"], 73)
+        self.assertEqual(old["last_seen_source"]["game_s"], 100)
+        self.assertEqual(review["destination"], dict(
+            kind="hunt", target="D51", remaining=400, life_state="alive", can_retaliate=True))
+
     def test_dispatch_only_reports_vacancy_after_acceptance(self):
         decision = dict(action="gather", target=50, actors=[1], resource="hunt", reassign=True)
         predicted = {"expected_vacancy_delta": 1, "farms_vacated_if_applied": [30]}

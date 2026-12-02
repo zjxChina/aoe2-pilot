@@ -1,10 +1,12 @@
 """Summarize observed food and scouting evidence."""
 
+from collections import defaultdict
 from math import dist
 
 from ..trials.build_evidence import complete, deposit
 from ..bridge.xs_bridge import FEUDAL_BUILDINGS, LABELS, available_worker
 from .game_observation import scout_feedback
+from .work_continuity import source_status
 
 
 FOOD_KINDS = ("livestock", "berries", "hunt")
@@ -123,6 +125,11 @@ def food_context(snapshot, samples, commands, actionable, *, camera_steps=None):
     full_views = [view for view in through_now if view.view_scope in ("full", "legacy")]
     last_seen = {row["id"]: (view.game_s, row) for view in through_now if view.view_scope != "compact"
                  for row in food_rows(view)}
+    workers = snapshot.records("worker").values()
+    workers_by_target = defaultdict(list)
+    for worker in workers:
+        if available_worker(worker, reassign=True):
+            workers_by_target[worker["target"]].append(worker["id"])
     wild_food = {}
     food_choices = dict(ordinary_targets=[], hunt_with_retaliation_risk=[], confirmed_depleted=[])
     for kind in FOOD_KINDS:
@@ -130,10 +137,10 @@ def food_context(snapshot, samples, commands, actionable, *, camera_steps=None):
         rows = [row for row in known if row["id"] in actionable and row["food"] > 0]
         wild_food[kind] = dict(targets=len(rows), remaining=sum(row["food"] for row in rows) if rows else None)
         for row in rows:
-            risky = kind == "hunt" and row.get("predator") and row.get("life_state") != "dead"
-            entry = dict(target=f"{LABELS[kind]}{row['id']}", kind=kind, remaining=row["food"])
-            if risky:
-                entry["life_state"] = row.get("life_state", "unknown")
+            entry = source_status(kind, row["id"], row)
+            if assigned := workers_by_target.get(row["id"]):
+                entry["worker_ids"] = sorted(assigned)
+            risky = entry.get("can_retaliate")
             food_choices["hunt_with_retaliation_risk" if risky else "ordinary_targets"].append(entry)
         food_choices["confirmed_depleted"].extend(
             f"{LABELS[kind]}{row['id']}" for row in known if row["food"] <= 0
@@ -141,7 +148,6 @@ def food_context(snapshot, samples, commands, actionable, *, camera_steps=None):
             and any(view.entities.get(row["id"], {}).get("food", 0) > 0 for view in full_views[-4:])
         )
     food_ids = {ident for ident, (_, row) in last_seen.items() if row["food"] > 0} | set(snapshot.records("farm"))
-    workers = snapshot.records("worker").values()
     recent = [sample for sample in through_now if snapshot.game_s - sample.game_s <= RECENT_GAME_SECONDS]
     gains = [after for before, after in zip(recent, recent[1:]) if after.food > before.food]
     dropoffs = [*snapshot.records("town_center").values(),

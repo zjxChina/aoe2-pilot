@@ -8,7 +8,7 @@ from ..trials.placement_feedback import tile
 
 
 LEDGER_GAME_SECONDS = 180
-DEBITS = {"train": (("food",), 2), "research_feudal": (("food",), 9),
+DEBITS = {"train": (("food",), 2), "train_military": (tuple(SOURCES), 2), "research_feudal": (("food",), 9),
           "research_castle": (("food", "gold"), 9), "research": (tuple(SOURCES), 9),
           "build": (("wood",), 4)}
 
@@ -28,7 +28,7 @@ def carried_drops(before, after, resource):
     return changes
 
 
-def observed_debit(command, pair, resource, code):
+def observed_debit(command, pair, resource, code, expected=None):
     if pair is None:
         return None
     before, after, drops = pair
@@ -36,10 +36,11 @@ def observed_debit(command, pair, resource, code):
     if (not receipt or (receipt["sequence"], receipt["code"], receipt["target"])
             != (command["sequence"], code, command["target"]) or drops[resource]):
         return None
-    paid = receipt.get(f"{resource}_before", 0) - stocks(after)[resource]
-    if paid <= 0:
+    prior, current = receipt.get(f"{resource}_before"), stocks(after).get(resource)
+    if prior is None or current is None:
         return None
-    if command["action"] == "research" and paid != command["research_cost"][resource]:
+    paid = prior - current
+    if paid <= 0 or (expected is not None and paid != expected):
         return None
     if command["action"] == "build":
         kind = command["building"]
@@ -90,10 +91,17 @@ def resource_ledger(snapshot, samples, commands, *, window_game_s=LEDGER_GAME_SE
             continue
         resources, code = DEBITS[action]
         category = f"build_{command['building']}" if action == "build" else action
+        pair = pairs.get(second)
+        if action == "train_military":
+            receipt_observation = pair[1] if pair is not None else snapshot
+            expected = command.get("training_cost", receipt_observation.military_options.get(command["unit"], {}).get("cost", {}))
+        else:
+            expected = command.get("research_cost", {}) if action == "research" else None
         for resource in resources:
-            if action == "research" and not command.get("research_cost", {}).get(resource):
+            amount = expected.get(resource, 0) if expected is not None else None
+            if amount is not None and amount <= 0:
                 continue
-            paid = observed_debit(command, pairs.get(second), resource, code)
+            paid = observed_debit(command, pair, resource, code, amount)
             if paid is None:
                 unconfirmed[resource][category] += 1
             else:

@@ -8,7 +8,18 @@ from .work_area import reconciled_delivery_intervals
 from .workforce import worker_target_kinds
 
 
-def worker_jobs(snapshot, samples, farms, *, actors=None):
+def source_status(kind, ident, row):
+    details = dict(kind=kind, target=f"{LABELS[kind]}{ident}")
+    quantity = RESOURCE_QUANTITY.get(kind)
+    if quantity and (remaining := row.get(quantity, -1)) >= 0:
+        details["remaining"] = remaining
+    if kind == "hunt":
+        life_state = row.get("life_state", "unknown")
+        details.update(life_state=life_state, can_retaliate=False if life_state == "dead" else row.get("predator"))
+    return details
+
+
+def worker_jobs(snapshot, samples, farms, *, actors=None, previous_view=None):
     workers = snapshot.records("worker")
     if actors is not None:
         workers = {actor: workers[actor] for actor in actors if actor in workers}
@@ -32,20 +43,19 @@ def worker_jobs(snapshot, samples, farms, *, actors=None):
         if carried:
             job["carrying"] = carried
         if kind in STOCK_BY_SOURCE:
-            job.update(kind=kind, target=f"{LABELS[kind]}{source}")
+            target = snapshot.entities.get(source)
+            job.update(source_status(kind, source, target or {}))
             if uncertain:
                 job["source_unconfirmed"] = True
             if not returning:
                 job["phase"] = "source_unconfirmed" if uncertain else "assigned"
-            target = snapshot.entities.get(source, {})
-            quantity = RESOURCE_QUANTITY.get(kind) if kind != "farm" else None
-            if quantity and (remaining := target.get(quantity, -1)) >= 0:
-                job["remaining"] = remaining
-                if remaining == 0 and not returning:
-                    job["phase"] = "depleted"
-            if kind == "hunt" and target:
-                job.update(life_state=target.get("life_state", "unknown"),
-                           can_retaliate=target.get("predator") if target.get("life_state") != "dead" else False)
+            if job.get("remaining") == 0 and not returning:
+                job["phase"] = "depleted"
+            if target is None and previous_view is not None:
+                previous_source = previous_view.entities.get(source, {})
+                if previous_source.get("kind") == kind:
+                    job["last_seen_source"] = dict(source_status(kind, source, previous_source),
+                                                   game_s=previous_view.game_s)
         jobs[ident] = job
     return jobs
 
@@ -61,7 +71,8 @@ def reassignment_review(decision, current, observed, samples):
         return None
     actors = set(decision["actors"])
     farms = farm_assignments(current, observed)
-    jobs = worker_jobs(current, samples, farms, actors=decision["actors"]) if reassign else {}
+    jobs = (worker_jobs(current, samples, farms, actors=decision["actors"], previous_view=observed)
+            if reassign else {})
     destination = decision.get("resource")
     destination_tag = f"{LABELS[destination]}{target}" if destination in LABELS else None
     previous_jobs = [dict(worker=actor, **job) for actor, job in jobs.items()
@@ -72,6 +83,8 @@ def reassignment_review(decision, current, observed, samples):
     if not (previous_jobs or vacated or filled):
         return None
     review = dict(previous_jobs=previous_jobs)
+    if destination in LABELS:
+        review["destination"] = source_status(destination, target, current.entities.get(target, {}))
     if vacated or filled:
         review.update(farms_vacated_if_applied=vacated, farms_filled_if_applied=filled,
                       expected_vacancy_delta=len(vacated) - len(filled))

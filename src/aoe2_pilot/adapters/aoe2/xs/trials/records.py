@@ -51,7 +51,8 @@ def trial_records(output):
     for line in (output / "telemetry.jsonl").read_text(encoding="utf-8").splitlines():
         record = json.loads(line)
         record["entities"] = {int(ident): entity for ident, entity in record["entities"].items()}
-        record["scout_berries"] = {int(ident): resource for ident, resource in record.get("scout_berries", {}).items()}
+        for key in ("scout_berries", "owned_livestock", "military"):
+            record[key] = {int(ident): entity for ident, entity in record.get(key, {}).items()}
         samples.append(Snapshot(**record))
     events = [json.loads(line) for line in (output / "actions.jsonl").read_text(encoding="utf-8").splitlines()]
     commands = [dict(event["command"], turn=event["turn"]) for event in events
@@ -79,6 +80,16 @@ def staffing_review_history(events):
     return None, ()
 
 
+def uses_castle_recruitment(recorded, events):
+    from .army_goal import CASTLE_RECRUITMENT
+
+    scope = (recorded.get("evidence") or {}).get("training_scope")
+    if scope is None:
+        scope = next((row["army_progress"]["training_scope"] for row in reversed(events)
+                      if "training_scope" in row.get("army_progress", {})), None)
+    return scope == CASTLE_RECRUITMENT
+
+
 def resume_history(args):
     history, events, commands = trial_records(args.output)
     magic, token, sent, *_ = PACKET.unpack((args.profile / INBOX).read_bytes())
@@ -88,7 +99,8 @@ def resume_history(args):
         raise ValueError("Cannot resume: last recorded receipt does not match the current command")
     result_path = args.output / "result.json"
     recorded = json.loads(result_path.read_text(encoding="utf-8"))
-    expected_trial = "castle" if getattr(args, "castle", False) else "feudal" if args.feudal else "build_dropoffs"
+    expected_trial = ("first_army" if getattr(args, "first_army", False) else "castle" if getattr(args, "castle", False)
+                      else "feudal" if args.feudal else "build_dropoffs")
     if (recorded.get("trial") != expected_trial
             or recorded.get("token", token) != token
             or recorded.get("scene", OPENING_SCENES["arena"]) != OPENING_SCENES[args.map]):
@@ -133,12 +145,18 @@ def resume_history(args):
     return (token, confirmed, history, next_turn, commands, last_model_choice,
             auto_scout_result, resource_views, search_intent, food_plan, previous_work_areas, knowledge_plan,
             action_feedback, decision_reasons, pending_items, pending_event.get("feedback", ()),
-            staffing_review_history(events))
+            staffing_review_history(events), uses_castle_recruitment(recorded, events))
 
 
-def audit(output, build_dropoffs=False, feudal=False, *, castle=False):
-    samples, _, commands = trial_records(output)
-    if castle:
+def audit(output, build_dropoffs=False, feudal=False, *, castle=False, first_army=False):
+    samples, events, commands = trial_records(output)
+    if first_army:
+        from .army_goal import evaluate_army
+
+        report = output / "result.json"
+        recorded = json.loads(report.read_text(encoding="utf-8")) if report.exists() else {}
+        evidence = evaluate_army(samples, commands, after_castle=uses_castle_recruitment(recorded, events))
+    elif castle:
         from .castle_goal import evaluate_castle
         evidence = evaluate_castle(samples, commands)
     elif feudal:

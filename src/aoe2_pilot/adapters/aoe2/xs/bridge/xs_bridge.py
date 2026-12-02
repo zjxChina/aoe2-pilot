@@ -40,6 +40,13 @@ VIEW_SCOPES = {0: "legacy", 1: "compact", 2: "full", 3: "focused"}
 VIEW_RESPONSE_TIMEOUT = 8
 SCOUT_MOVE = 9
 ECONOMIC_RESEARCH = 11
+HERD_MOVE = 12
+MILITARY_TRAIN = 13
+ARMY_MOVE = 14
+MILITARY_UNITS = {"militia": (74, "barracks"), "spearman": (93, "barracks"),
+                  "archer": (4, "archery_range"), "knight": (38, "stable")}
+MILITARY_NAMES = {ident: name for name, (ident, _) in MILITARY_UNITS.items()}
+MILITARY_BUILDINGS = {building for _, building in MILITARY_UNITS.values()}
 ECONOMIC_TECHS = {
     "loom": (22, "town_center"),
     "wheelbarrow": (213, "town_center"),
@@ -66,9 +73,10 @@ KINDS = {2: "worker", 3: "wood", 4: "berries", 5: "livestock", 6: "town_center",
 PREDATOR_CLASS = 910
 ACCEPTED_CODES = {1, 2, 4, 7, 9, 13}
 MAX_GATHER_ACTORS = 6
+MAX_MOVE_ACTORS = 4
 
 
-def encode(token, sequence=0, verb=0, target=-1, actors=(), point=None, *, tech_id=None):
+def encode(token, sequence=0, verb=0, target=-1, actors=(), point=None, *, tech_id=None, unit_id=None):
     ids = tuple(actors)
     if len(ids) > MAX_GATHER_ACTORS:
         raise ValueError("Up to six actor IDs are accepted in one command")
@@ -79,7 +87,17 @@ def encode(token, sequence=0, verb=0, target=-1, actors=(), point=None, *, tech_
         payload[0] = tech_id
     elif tech_id is not None:
         raise ValueError("Technology IDs are reserved for economic research")
-    if point is not None:
+    if verb == MILITARY_TRAIN:
+        if unit_id not in MILITARY_NAMES or ids or point is not None:
+            raise ValueError("Military training needs a supported unit type and a building target")
+        payload[0] = unit_id
+    elif unit_id is not None:
+        raise ValueError("Unit type IDs are reserved for military training")
+    if verb in (HERD_MOVE, ARMY_MOVE):
+        if not 1 <= len(ids) <= MAX_MOVE_ACTORS or point is None or target != -1:
+            raise ValueError("Group move requires one to four actor IDs and a point")
+        payload[4:6] = [round(value * 1000) for value in point]
+    elif point is not None:
         if verb not in (3, 4, 6, SCOUT_MOVE) or len(ids) > 1:
             raise ValueError("Map points are reserved for build, camera and scout commands")
         payload[1:3] = [round(value * 1000) for value in point]
@@ -129,6 +147,9 @@ class Snapshot:
     castle_research_seconds: int | None = None
     buildable_castle_buildings: dict = field(default_factory=dict)
     economic_techs: dict = field(default_factory=dict)
+    owned_livestock: dict = field(default_factory=dict)
+    military: dict = field(default_factory=dict)
+    military_options: dict = field(default_factory=dict)
 
     def records(self, kind):
         return {unit: value for unit, value in self.entities.items() if value["kind"] == kind}
@@ -179,15 +200,16 @@ def decode(data, token):
     castle_state = castle_food = castle_gold = castle_seconds = None
     buildable = {}
     economic_techs = {}
+    owned_livestock, military, military_options = {}, {}, {}
     for row in records[1:-1]:
         _, _, _, kind, unit, master, action, target, wood, food, x, y, z, extra, _ = row
         if kind == 7:
             receipt = dict(sequence=unit, verb=master, code=action, target=target, game_s=wood, food_before=food)
-            if master in (3, 6, ECONOMIC_RESEARCH):
+            if master in (3, 6, ECONOMIC_RESEARCH, MILITARY_TRAIN):
                 receipt["wood_before"] = x // 1000
-            if master in (10, ECONOMIC_RESEARCH):
+            if master in (10, ECONOMIC_RESEARCH, MILITARY_TRAIN):
                 receipt["gold_before"] = y // 1000
-            if master == ECONOMIC_RESEARCH:
+            if master in (ECONOMIC_RESEARCH, MILITARY_TRAIN):
                 receipt["stone_before"] = z // 1000
         elif kind == 14:
             minerals = {"gold": wood, "stone": food}
@@ -206,7 +228,7 @@ def decode(data, token):
                 return None
             if wood >= 0:
                 building_wood_costs[KINDS[unit]] = wood / 1000
-            if KINDS[unit] in CASTLE_BUILDINGS:
+            if KINDS[unit] in CASTLE_BUILDINGS or KINDS[unit] == "barracks":
                 buildable[KINDS[unit]] = action == 1 and target == 0
         elif kind == 25:
             villager_food_cost = food / 1000 if food >= 0 else None
@@ -223,6 +245,22 @@ def decode(data, token):
             cost = (dict(food=max(0, food), wood=max(0, wood), gold=max(0, y // 1000), stone=max(0, z // 1000))
                     if action >= 0 else None)
             economic_techs[name] = dict(state=master, seconds=action if action >= 0 else None, cost=cost)
+        elif kind in (32, 33):
+            if kind == 33 and master not in MILITARY_NAMES:
+                return None
+            table = owned_livestock if kind == 32 else military
+            table[unit] = dict(id=unit, master=master, position=(x / 1000, y / 1000, z / 1000))
+            if kind == 32:
+                table[unit]["food"] = food
+            else:
+                table[unit]["unit"] = MILITARY_NAMES[master]
+        elif kind == 34:
+            name = MILITARY_NAMES.get(unit)
+            if name is None or name in military_options:
+                return None
+            military_options[name] = dict(available=action == 1 and target == 0,
+                                          cost=dict(food=food / 1000, wood=wood / 1000,
+                                                    gold=y / 1000, stone=z / 1000))
         elif kind in KINDS:
             label = KINDS[kind]
             row_entity = dict(id=unit, kind=label, master=master, action=action, target=target,
@@ -242,7 +280,7 @@ def decode(data, token):
                     head[13], entities, receipt, minerals, age, feudal_state, view_request, VIEW_SCOPES[scope],
                     scout_berries, farm_available, building_wood_costs, villager_food_cost, feudal_food_cost,
                     feudal_research_seconds, castle_state, castle_food, castle_gold, castle_seconds, buildable,
-                    economic_techs)
+                    economic_techs, owned_livestock, military, military_options)
 
 
 def idle(unit):

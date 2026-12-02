@@ -9,6 +9,7 @@ from .building_space import footprint_bounds
 from .command_dispatch import command_from, resource_to_recheck
 from .economic_research import QUEUE_ACTIONS
 from .map_action_checks import map_command, recheck_build_binding
+from .unit_orders import UNIT_ACTIONS, validate_unit_order
 from ..bridge.xs_bridge import VIEW_RESPONSE_TIMEOUT
 from ..observation.game_observation import owned_building_status
 
@@ -86,8 +87,11 @@ def validate_action(decision, view, collector, deadline, *, placements=()):
             raise ActionCheckError("game_clock_stalled", "游戏时钟未推进，请求未发送。")
     require_current_view(observed, current)
     require_market_review(decision, current, placements)
-    if decision["action"] in ("build", "camera", "scout"):
-        validate = partial(map_command, decision, observed, size=view.capture_size, samples=collector.samples())
+    if decision["action"] in UNIT_ACTIONS:
+        validate = partial(validate_unit_order, decision, observed, size=view.capture_size)
+    elif decision["action"] in ("build", "camera", "scout"):
+        validate = partial(map_command, decision, observed, size=view.capture_size, samples=collector.samples(),
+                           placements=placements)
     else:
         validate = partial(command_from, decision, observed)
     try:

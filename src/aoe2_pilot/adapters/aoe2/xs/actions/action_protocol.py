@@ -37,6 +37,15 @@ def require_decision_action(answer):
     return action
 
 
+def map_point(answer):
+    point = answer.get("point")
+    if not isinstance(point, list) or len(point) != 2 or any(
+        type(value) not in (int, float) or not 1 <= value <= 1000 or (value * 2) % 1 for value in point
+    ):
+        raise ValueError("point 请使用画面的地图坐标，精确到半格，例如 [120, 84.5]")
+    return point
+
+
 def remembered_mine(reference, survey_sites, kind=None):
     """Resolve only an actionable and unambiguous historical mine for camera movement."""
     label = str(reference) if type(reference) is int else reference
@@ -118,11 +127,7 @@ def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_s
             raise ActionCheckError("scout_camera_disabled", "斥候独立探路。请按城镇中心、已知资源区或地图方向切镜头。")
         return dict(action=action, point=list(targets[target]["position"][:2]), target=target, actors=[])
     if map_actions and action in ("build", "camera", "scout"):
-        point = answer.get("point")
-        if not isinstance(point, list) or len(point) != 2 or any(
-            type(value) not in (int, float) or not 1 <= value <= 1000 or (value * 2) % 1 for value in point
-        ):
-            raise ValueError("point 请使用画面的地图坐标，精确到半格，例如 [120, 84.5]")
+        point = map_point(answer)
         if action == "camera":
             return dict(action=action, point=point, target=-1, actors=[])
         if action == "scout":

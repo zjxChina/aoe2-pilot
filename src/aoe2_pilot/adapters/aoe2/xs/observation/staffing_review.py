@@ -166,13 +166,18 @@ class StaffingReview:
         waiting_food = {entry["actor"] for entry in self.interruptions.values()
                         if entry["job"]["resource"] == "food" and entry["last_seen_s"] == snapshot.game_s
                         and snapshot.game_s - entry["stationary_since"] >= INTERRUPTION_GAME_SECONDS}
+        dispatches = accepted_dispatch_groups(action_summary, old_turn, turn)
         episode = self.food_recovery
         if episode and episode["phase"] == "recheck" and episode["delivered"] and options["workers_now"]:
             episode = self.food_recovery = None
         if episode is None:
             partial = options["workers_now"] > 0
             affected = sorted(waiting_food if partial else former_food.intersection(workers))
-            if not affected or not waiting_food or open_farms or (partial and open_jobs):
+            redirected_from_food = not partial and any(
+                other != "food" and other in SOURCES and self.jobs.get(ident, {}).get("resource") == other
+                for (_, other), actors in dispatches.items() for ident in actors.intersection(affected)
+            )
+            if not affected or not (waiting_food or redirected_from_food) or open_farms or (partial and open_jobs):
                 return None
             episode = self.food_recovery = dict(
                 start_turn=turn, phase="interrupted", delivered=False, notice_id=f"food-interruption:{turn}",
@@ -183,9 +188,9 @@ class StaffingReview:
             episode["former_food_workers"] = sorted(waiting_food.union(episode["former_food_workers"]))
         redirected = episode["redirected"]
         affected_workers = workers.keys() & set(episode["former_food_workers"])
-        for (action_turn, stock), actors in accepted_dispatch_groups(
-                action_summary, max(old_turn, episode["start_turn"]), turn).items():
-            if stock not in SOURCES or stock == "food":
+        first_dispatch_turn = old_turn if episode["start_turn"] == turn else episode["start_turn"]
+        for (action_turn, stock), actors in dispatches.items():
+            if stock not in SOURCES or stock == "food" or action_turn < first_dispatch_turn:
                 continue
             for ident in sorted(actors.intersection(affected_workers)):
                 if redirected.get(ident, {}).get("resource") == stock:
@@ -213,7 +218,10 @@ class StaffingReview:
             redirected_workers=[dict(actor=ident, **order, current_resource=self.jobs.get(ident, {}).get("resource"))
                                 for ident, order in sorted(redirected.items()) if ident in workers],
             open_farm_ids=open_farms, newly_completed_farm_ids=[f"P{ident}" for ident in sorted(new_farms)],
-            farm_construction=farm_construction(snapshot), notice_ids=[episode["notice_id"]], **options)
+            farm_construction=farm_construction(snapshot),
+            **({"owned_livestock_offered_for_move": sorted(snapshot.owned_livestock)}
+               if not open_jobs and snapshot.owned_livestock else {}),
+            notice_ids=[episode["notice_id"]], **options)
 
     def observe_interruptions(self, previous_s, snapshot, samples, current_jobs):
         jobs = dict(self.jobs)
@@ -447,6 +455,9 @@ def covered_costs(row):
     stock = row.get("stock")
     if stock is not None and costs and stock >= max(costs.values()):
         return dict(stock=stock, **costs)
+    if (stock is not None and stock > 0 and not costs and row.get("confirmed_spending") == 0
+            and not row.get("orders_without_confirmed_cost")):
+        return dict(stock=stock, demand="not_observed")
     return None
 
 

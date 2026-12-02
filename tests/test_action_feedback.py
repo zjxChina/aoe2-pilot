@@ -195,7 +195,7 @@ class TrainingFeedbackTests(unittest.TestCase):
     def test_receipts_carry_the_same_feedback_for_other_actions(self):
         cases = (
             (1, 1, dict(action="gather", target=30, actors=[11], resource="wood"), "gather_accepted"),
-            (3, 4, dict(action="build", target=70, actors=[11], building="house", point=[5, 6]), "build_accepted"),
+            (3, 4, dict(action="build", target=70, actors=[11], building="house", point=[5, 6]), "build_attempted"),
             (8, 9, dict(action="research_feudal", target=27535, actors=[]), "research_accepted"),
             (4, 7, dict(action="camera", target=-1, actors=[], site="S1", point=[9, 10]), "camera_accepted"),
         )
@@ -220,6 +220,24 @@ class TrainingFeedbackTests(unittest.TestCase):
                 self.assertEqual(result["reason_code"], expected)
                 self.assertEqual(result["receipt_game_s"], 103)
                 self.assertEqual(commands[0]["sequence"], result["sequence"])
+
+    def test_native_build_rejection_does_not_create_a_pending_placement(self):
+        decision = dict(action="build", target=68, actors=[11], building="mill", point=[5, 6])
+        rejected = replace(self.observed, game_s=103, receipt=dict(sequence=2, code=5, game_s=103))
+        collector = Mock(token=42)
+        collector.wait.return_value = rejected
+        commands = []
+        view = SimpleNamespace(snapshot=self.observed, image=Mock(), annotated=Mock())
+        feedback = partial(record_action_feedback, self.recent, self.log, 8, "frame-1", self.observed,
+                           decision, partial(action_facts, decision))
+        with (patch("aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch.publish"),
+              patch("aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch.mark_site")):
+            result = dispatch_command(self.output, self.output, collector, 2, 3, decision, view, turn=8,
+                                      log=self.log, commands=commands, action_failures=[], feudal_trial=True,
+                                      feedback=feedback)
+        self.assertEqual((result["delivery"], result["receipt_status"]), ("sent", "rejected"))
+        self.assertEqual(self.recent[-1]["reason_code"], "xs_rejected")
+        self.assertEqual(commands, [])
 
     def test_followup_uses_observed_targets_and_matching_camera_sequence(self):
         worker = entity(11, target=41)

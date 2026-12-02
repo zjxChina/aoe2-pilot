@@ -24,10 +24,14 @@ class FoodTransitionTests(unittest.TestCase):
         carcass = dict(live, id=43, life_state="dead")
         old = entity(44, "berries", food=100)
         unseen = dict(old, id=45)
-        now = full(11, live, carcass, dict(old, food=0))
+        hunter = entity(11, target=43, action=609, food=8)
+        now = full(11, live, carcass, dict(old, food=0), hunter)
         known = food_context(now, [full(10, old, unseen)], [], {42, 43})["food_choices"]
         self.assertEqual([row["target"] for row in known["hunt_with_retaliation_risk"]], ["D42"])
         self.assertEqual([row["target"] for row in known["ordinary_targets"]], ["D43"])
+        self.assertEqual(known["ordinary_targets"][0]["worker_ids"], [11])
+        self.assertEqual(known["ordinary_targets"][0]["life_state"], "dead")
+        self.assertTrue(known["hunt_with_retaliation_risk"][0]["can_retaliate"])
         self.assertEqual(known["confirmed_depleted"], ["B44"])
 
     def test_farm_gather_uses_newest_occupation_and_rejects_multiple_workers(self):

@@ -10,6 +10,8 @@ SITE_REVIEW_PROTOCOL = ("\naccept_site_tradeoff:true 和 reason 是对经复核�
 CHECKS = {
     "possible_footprint_overlap": "估计占地可能与已观察物体重叠",
     "limited_passage_space": "这处占地可能挤窄建筑间的通路",
+    "reduced_access": "加入拟建占地后，有对象周围的可接近空格明显减少",
+    "no_open_approach": "按已知占地估计，拟建建筑边缘没有相邻空格",
     "tight_food_area_edge": "占地紧邻交粮点或田区",
     "near_active_food_work": "占地可能影响当前采食活动",
     "uses_farm_space": "占用了潜在田区",
@@ -121,11 +123,14 @@ def site_review_feedback(review):
             lines.append("已观察到村民向现有交付点交付：" + "、".join(
                 f"{row['id']}（游戏 {row['game_s']} 秒）" for row in confirmed) + "。")
     if dropoff := review.get("site_dropoff"):
-        lines.append(f"最近的已完工交粮点是 {dropoff['kind']} {dropoff['id']}，与农田占地边缘相隔 {dropoff['gap_tiles']} 格。")
+        label = "本次选定的" if (review.get("site_grounding") or {}).get("dropoff") else "最近的"
+        lines.append(f"{label}已完工交粮点是 {dropoff['kind']} {dropoff['id']}，与农田占地边缘相隔 {dropoff['gap_tiles']} 格。")
     if dropoff := review.get("nearest_food_dropoff"):
         lines.append(f"拟建磨坊距最近的已完工交粮点 {dropoff['kind']} {dropoff['id']} 约 {dropoff['straight_tiles']} 格。")
     if space := review.get("site_space"):
         lines.append(f"估计地面占地 {space['bounds']}。")
+        if "approach_tiles" in space:
+            lines.append(f"拟建占地边缘约有 {space['approach_tiles']} 格相邻空地。")
         if space["neighbors"]:
             neighbors = (f"{row['kind']} {row['id']} 边缘相隔 {row['gap_tiles']} 格" for row in space["neighbors"][:3])
             lines.append("邻近建筑包括" + "、".join(neighbors) + "。")
@@ -135,13 +140,31 @@ def site_review_feedback(review):
         if gaps := space.get("passage_gaps"):
             measured = (f"{row['kind']} {row['id']} 相隔 {row['gap_tiles']:g} 格" for row in gaps)
             lines.append("占地边缘间隙估计为" + "、".join(measured) + "。")
+        if changes := space.get("reduced_access"):
+            estimates = (f"{row['kind']} {row['id'] if row['id'] is not None else row['bounds']}"
+                         f" 周围的可接近空格 {row['open_before']}→{row['open_after']}"
+                         for row in changes[:3])
+            lines.append("按当前已知占地估计，" + "、".join(estimates) + "。实际通行以游戏为准。")
     if activity := review.get("site_activity"):
         if activity["town_center_tiles"] is not None:
             lines.append(f"离最近城镇中心约 {activity['town_center_tiles']} 格，附近有 {activity['nearby_working_villagers']} 名工作村民。")
     if layout := review.get("site_layout"):
         lines.append(f"占地涉及 {layout['food_work_tiles']} 格采食活动区域、{layout['farm_space_tiles']} 格潜在田位。")
-    if alternative := review.get("alternative"):
+    alternative = review.get("alternative") or {}
+    if "point" in alternative:
         lines.append(f"同一活动区域内的空地候选为 {alternative['point']}。")
+        if dropoff := alternative.get("dropoff"):
+            lines.append(f"该候选仍在交粮点 {dropoff['id']} 附近。")
+        if layout := alternative.get("layout"):
+            lines.append(f"候选占地涉及 {layout['food_work_tiles']} 格采食活动区域、{layout['farm_space_tiles']} 格潜在田位。")
+    elif alternative.get("status") == "no_improvement":
+        lines.append(alternative["detail"])
+    option_access = (review.get("same_area_option") or alternative or {}).get("access")
+    if option_access is not None and (review.get("site_space") or {}).get("reduced_access"):
+        lines.append(f"候选的边缘可接近空格约 {option_access['approach_tiles']} 格，"
+                     f"明显减少周边空间的对象有 {len(option_access['reduced_access'])} 个。")
+    if option_access and option_access.get("passage_gaps"):
+        lines.append("这个候选仍有较窄的建筑间隙。")
     if option := review.get("same_area_option"):
         if option["status"] == "candidate":
             sources = "、".join(map(str, option["source_ids"]))
@@ -152,6 +175,8 @@ def site_review_feedback(review):
             lines.append("资源对象已变化，本次无法用同一组对象比较替代点。")
         elif option["status"] == "not_found":
             lines.append("本次在所选服务区未搜到另一个符合占地检查的点。" + option["detail"])
+        elif option["status"] == "no_improvement":
+            lines.append(option["detail"])
         else:
             lines.append("本次无法完成同区候选搜索。" + option["detail"])
     if blocker := review.get("blocked_by"):

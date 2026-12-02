@@ -14,6 +14,7 @@ from ..actions.action_preflight import check_batch_conflicts, require_current_vi
 from ..trials.records import append, model_usage_summary, resume_history
 from ..bridge.xs_bridge import Collector, VIEW_RESPONSE_TIMEOUT, prepared_token
 from ..actions.action_protocol import parse_decision
+from ..actions.unit_orders import UNIT_ACTIONS, parse_unit_order
 from ..observation.economy_knowledge import knowledge_choice
 from ..observation.action_evidence import action_facts
 from ..observation.work_continuity import reassignment_review
@@ -44,7 +45,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
          initial, sequence=0, first_turn=1, commands=None, last_model_choice=None, auto_scout_result=None,
          resource_views=(), search_intent=None, food_plan=None, previous_work_areas=None, economy_start=None,
          knowledge_plan=None, recent_action_feedback=(), recent_decision_reasons=(), pending_items=None, pending_feedback=(),
-         staffing_review_history=None):
+         staffing_review_history=None, army_after_castle=True):
     from aoe2_pilot.adapters.aoe2.live_capture import capture_window
     from aoe2_pilot.core.clock import SystemClock
     from aoe2_pilot.core.model import ModelImage
@@ -53,10 +54,11 @@ def play(args, collector, model, initial_snapshot, deadline, *,
     from aoe2_pilot.adapters.windows.wgc import system_dpi_context
     from ..actions.auto_scout import enable_auto_scout
     from ..trials.build_goal import build_prompt, pending_dropoffs
+    from ..trials.army_goal import evaluate_army
     from ..actions.map_action_checks import (
         build_site_review, needs_site_review, refresh_dropoff_review, same_service_area, site_context,
     )
-    from ..actions.build_site import BASE_BUILDINGS, better_base_site, resolve_build_site, same_area_build_option
+    from ..actions.build_site import explain_footprint_conflict, nearby_build_option, resolve_build_site, same_area_build_option
     from ..actions.train_queue import cancel_villager
     from ..observation.economy_knowledge import BASE_ECONOMY_CARD, load_economy_knowledge
     from ..trials.feudal_economy import evaluate_economy
@@ -72,7 +74,8 @@ def play(args, collector, model, initial_snapshot, deadline, *,
 
     clock = SystemClock()
     building_trial = args.build_dropoffs
-    castle_trial = getattr(args, "castle", False)
+    army_trial = getattr(args, "first_army", False)
+    castle_trial = army_trial or getattr(args, "castle", False)
     feudal_trial = args.feudal or castle_trial
     post_feudal = economy_start is not None
     economy_end = economy_start + args.post_feudal_game_seconds if post_feudal else None
@@ -92,11 +95,13 @@ def play(args, collector, model, initial_snapshot, deadline, *,
     log = output / "actions.jsonl"
     assess = evaluate_build if building_trial else lambda samples, orders: evaluate(samples, orders, initial)
     if feudal_trial:
-        assess = evaluate_castle if castle_trial else evaluate_feudal
+        assess = (partial(evaluate_army, after_castle=army_after_castle) if army_trial
+                  else evaluate_castle if castle_trial else evaluate_feudal)
         staffing_state, delivered_notices = staffing_review_history or (None, ())
         staffing_review = StaffingReview(staffing_state)
         staffing_review.acknowledge(delivered_notices)
-        instructions = opening_instructions(post_feudal=post_feudal, castle_trial=castle_trial)
+        instructions = opening_instructions(post_feudal=post_feudal, castle_trial=castle_trial, army_trial=army_trial,
+                                            army_after_castle=army_after_castle)
         knowledge_decision = KnowledgeDecision(load_economy_knowledge(), knowledge_plan,
                                                instructions=instructions, pinned_cards=(BASE_ECONOMY_CARD,))
     assessments = None
@@ -161,6 +166,10 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                                               economy_observation.work_areas, placements, samples=samples,
                                               farm_failures=farm_failures,
                                               resource_report=economy_observation.allocation["resource_report"])
+            if decision is None and feudal_trial and name in UNIT_ACTIONS:
+                if not army_trial and name != "bring_livestock":
+                    raise ActionCheckError("military_trial_required", "军事训练和集结在 first-army 模式可用。")
+                decision = parse_unit_order(request, observed)
             if decision is None:
                 decision = parse_decision(request, view.targets, map_actions=map_actions, feudal=feudal_trial,
                                           castle=castle_trial,
@@ -237,7 +246,8 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                 report = economy_observation.allocation["resource_report"] if feudal_trial else None
                 grounding = decision.get("site_grounding") or {}
                 bound = "source_ids" in grounding
-                decision.update(site_context(decision, current if bound else observed, view.capture_size, placements,
+                layout_snapshot = current if current.view_scope in ("full", "legacy") or bound else observed
+                decision.update(site_context(decision, layout_snapshot, view.capture_size, placements,
                                              previous_review=previous_review, construction=construction))
                 review = build_site_review(decision, resource_report=report)
                 accept_tradeoff = request.get("accept_site_tradeoff") is True
@@ -251,13 +261,14 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                 if review and (review["requires_confirmation"] or (bound and accept_tradeoff)):
                     if needs_site_review(review, previous_review, accept_tradeoff):
                         same_area = (same_area_build_option(
-                            request, review, view.targets, observed, view.capture_size, economy_observation.work_areas,
+                            request, review, view.targets, layout_snapshot, view.capture_size, economy_observation.work_areas,
                             placements, samples=samples, resource_report=report,
                             comparison_snapshot=current) if feudal_trial and bound else None)
                         if same_area is not None:
                             review["same_area_option"] = same_area
-                        if decision["building"] in BASE_BUILDINGS and not decision.get("site_grounding"):
-                            alternative = better_base_site(decision, view.targets, observed, view.capture_size, placements)
+                        if feudal_trial and not bound:
+                            alternative = nearby_build_option(decision, view.targets, layout_snapshot, view.capture_size,
+                                                              placements, samples=samples)
                             if alternative is not None:
                                 review["alternative"] = alternative
                         site_reviews.pop(previous_key, None)
@@ -265,12 +276,18 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                         append(log, dict(metadata, event="build_site_review", decision=decision, review=review))
                         details = {"checks": review["checks"], "service_comparison": (
                             review.get("site_resource") or {}).get("same_area_buildings", [])}
-                        if same_area and same_area["status"] == "candidate":
-                            details["same_area_candidate"] = {key: same_area[key] for key in ("site", "resource_id", "point")
-                                                              if key in same_area}
+                        option = same_area or review.get("alternative")
+                        if option:
+                            if option["status"] == "candidate":
+                                details["same_area_candidate"] = {
+                                    key: option[key] for key in ("site", "resource_id", "point", "dropoff") if key in option}
+                            elif option["status"] == "no_improvement":
+                                details["site_alternative"] = option
                         if gaps := review["site_space"].get("passage_gaps"):
                             details["passage_gaps"] = [
                                 {key: row[key] for key in ("id", "kind", "gap_tiles")} for row in gaps]
+                        if reduced := review["site_space"].get("reduced_access"):
+                            details["reduced_access"] = reduced[:3]
                         raise ActionCheckError("site_review_required", "建造待复核，指令未发送。", stage="review",
                                                details=details)
                     decision["site_review_accepted"] = review["checks"]
@@ -288,6 +305,12 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                 decision["start"] = list(current.entities[decision["target"]]["position"][:2])
         except (ValueError, TimeoutError) as error:
             reason = getattr(error, "reason_code", "invalid_parameters" if decision is None else "action_check_failed")
+            if (feudal_trial and decision is not None
+                    and reason in ("resource_footprint_occupied", "building_footprint_occupied")):
+                site_snapshot = getattr(error, "snapshot", observed)
+                explain_footprint_conflict(error, request, decision, view.targets, site_snapshot, view.capture_size,
+                                           economy_observation.work_areas, placements, samples=samples,
+                                           resource_report=economy_observation.allocation["resource_report"])
             previous_error = None if feedback else str(error)
             if feedback:
                 feedback(current=getattr(error, "snapshot", current), decision=decision,
@@ -349,6 +372,12 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                 previous_error = "Camera moved between observation and capture; requesting a new view"
                 continue
             samples = collector.samples() if map_actions else ()
+            if army_trial:
+                through_observation = [sample for sample in samples if sample.game_s < observed.game_s]
+                evidence = assess([*through_observation, observed], commands)
+                if evidence["verified"]:
+                    stop = "verified"
+                    break
             site_review_updates = []
             for key, review in list(site_reviews.items()):
                 update = refresh_dropoff_review(review, observed, image.size, samples)
@@ -384,7 +413,8 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                     view, economy_observation, evidence, commands, previous_error,
                     action_failures=action_failures, auto_scout_result=auto_scout_result, resource_views=resource_views,
                     search_intent=search_intent, pending_site_review=pending_site_review, food_plan=food_plan,
-                    last_model_choice=last_model_choice, post_feudal=post_feudal, castle_trial=castle_trial, log=log, turn=turn,
+                    last_model_choice=last_model_choice, post_feudal=post_feudal, castle_trial=castle_trial,
+                    army_trial=army_trial, log=log, turn=turn,
                     knowledge_plan=knowledge_decision.plan, action_feedback=list(action_feedback),
                     decision_reasons=list(decision_reasons), pending_items=pending_items,
                     pending_feedback=pending_feedback, site_review_updates=site_review_updates, samples=samples,
@@ -504,7 +534,8 @@ def play(args, collector, model, initial_snapshot, deadline, *,
             stop = "post_feudal_complete"
         elif not building_trial:
             stop = "verified"
-    trial = "post_feudal" if post_feudal else "castle" if castle_trial else "feudal" if feudal_trial else "build_dropoffs" if building_trial else "opening"
+    trial = ("post_feudal" if post_feudal else "first_army" if army_trial else "castle" if castle_trial
+             else "feudal" if feudal_trial else "build_dropoffs" if building_trial else "opening")
     return dict(status=stop, evidence=evidence, commands=commands, trial=trial, scene=OPENING_SCENES[args.map],
                 assessments=assessments,
                 initial=asdict(initial_snapshot), final=asdict(current), sample_count=len(samples))
@@ -524,11 +555,12 @@ def run(args, *, model_factory=None):
                                 model=getattr(args, "model", None), effort=args.effort)
     model = model_factory()
 
+    army_after_castle = True
     if args.resume:
         (token, confirmed, history, first_turn, commands, last_model_choice,
          auto_scout_result, resource_views, search_intent, food_plan, previous_work_areas,
          knowledge_plan, recent_action_feedback, recent_decision_reasons, pending_items, pending_feedback,
-         staffing_review_history) = resume_history(args)
+         staffing_review_history, army_after_castle) = resume_history(args)
         if continue_economy and history[-1].age < 1:
             raise ValueError("The recorded match has not reached Feudal Age yet")
     else:
@@ -561,8 +593,11 @@ def run(args, *, model_factory=None):
             else:
                 first = collector.wait(lambda sample: sample.civ > 0, timeout=args.listen_wait)
             initial = starting_workers(first, feudal=args.feudal, expected_civ=args.civ_id)
-            if getattr(args, "castle", False) and (first.age not in (0, 1) or first.castle_state is None):
+            army_trial = getattr(args, "first_army", False)
+            if (army_trial or getattr(args, "castle", False)) and (first.age not in (0, 1) or first.castle_state is None):
                 raise ValueError("Castle objective needs Dark or Feudal Age and the updated XS map script")
+            if army_trial and not collector.samples()[-1].military_options:
+                raise ValueError("First-army objective needs the updated XS map script with military observations")
             economy_start = None
             if continue_economy:
                 last_game_s = collector.samples()[-1].game_s
@@ -578,7 +613,8 @@ def run(args, *, model_factory=None):
                           previous_work_areas=previous_work_areas, economy_start=economy_start,
                           knowledge_plan=knowledge_plan, recent_action_feedback=recent_action_feedback,
                           recent_decision_reasons=recent_decision_reasons, pending_items=pending_items,
-                          pending_feedback=pending_feedback, staffing_review_history=staffing_review_history)
+                          pending_feedback=pending_feedback, staffing_review_history=staffing_review_history,
+                          army_after_castle=army_after_castle)
     except Exception as error:
         evidence = (dict(run_status="incomplete", goal_status="unverified") if continue_economy
                     else {"verified": False})

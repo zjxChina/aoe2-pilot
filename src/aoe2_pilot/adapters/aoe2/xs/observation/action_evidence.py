@@ -5,8 +5,10 @@ from math import dist
 
 from ..actions.action_protocol import entity_reference
 from ..actions.economic_research import research_state
+from ..actions.unit_orders import GROUP_MOVES, group_movement
 from ..bridge.xs_bridge import FEUDAL_BUILDINGS, MAX_GATHER_ACTORS, TECH_STATES
 from ..trials.castle_goal import castle_building_status
+from ..trials.army_goal import training_births
 from .game_observation import RESOURCE_QUANTITY
 from .production import town_center_targets, training_observation
 from .work_area import WORK_AREA_TILES
@@ -23,7 +25,7 @@ def recent_action_summary(commands, feedback, reasons=(), *, limit=6):
         key = ("action", action_id) if action_id else ("sequence", sequence) if sequence is not None else ("turn", turn)
         row = {key: order[key] for key in ("turn", "sequence", "action_id", "game_s", "action", "target", "actors",
                                           "resource", "resource_id", "building", "point", "site", "site_advice",
-                                          "technology", "work_reassignment")
+                                          "technology", "work_reassignment", "unit")
                if key in order and order[key] not in (None, [])}
         rows[key] = dict(row, delivery="sent", receipt_status="accepted")
         if turn is not None and not action_id:
@@ -54,7 +56,7 @@ def recent_action_summary(commands, feedback, reasons=(), *, limit=6):
             row["target"] = target
         params = entry.get("applied_parameters") or entry.get("requested_parameters", {})
         row.update({field: params[field] for field in ("actors", "actor", "resource", "resource_id", "building", "point", "site",
-                                                        "direction", "technology") if field in params and params[field] not in (None, [])})
+                                                        "direction", "technology", "unit") if field in params and params[field] not in (None, [])})
         if entry["receipt_status"] != "accepted":
             row.update(reason_code=entry["reason_code"], feedback=entry["message"])
         else:
@@ -64,8 +66,8 @@ def recent_action_summary(commands, feedback, reasons=(), *, limit=6):
         if recovery := details.get("camera_action"):
             row["camera_action"] = recovery
         for key in ("farm_options", "resource_options", "castle_buildings", "farm", "worker", "conflicting_build",
-                    "existing_markets", "market_trade_supported", "passage_gaps",
-                    "footprint_blockers", "same_area_candidate", "max_actions", "unsent_actions",
+                    "existing_markets", "market_trade_supported", "passage_gaps", "reduced_access",
+                    "footprint_blockers", "same_area_candidate", "site_alternative", "max_actions", "unsent_actions",
                     "unaffordable", "work_reassignment", "dependency_outcomes"):
             if key in details:
                 row[key] = details[key]
@@ -74,7 +76,8 @@ def recent_action_summary(commands, feedback, reasons=(), *, limit=6):
         if effect := entry.get("observed_effect"):
             row["observed"] = {key: effect[key] for key in (
                 "state", "game_s", "workers_matching_target", "structure_id", "delivery",
-                "site_destination", "accepted_pending_birth_at_least", "player_births_since_last_training_receipt")
+                "site_destination", "accepted_pending_birth_at_least", "player_births_since_last_training_receipt",
+                "arrived_ids", "moved_ids", "unavailable_ids", "new_unit")
                 if key in effect}
         elif entry.get("effect"):
             row["observed"] = {"state": entry["effect"]}
@@ -160,6 +163,8 @@ def mining_recheck(view, report, samples, entry):
 def observed_action_feedback(view, context, commands, feedback, *, samples=()):
     observed = view.snapshot
     accepted = {order["sequence"]: order for order in commands if "sequence" in order}
+    births = (training_births([sample for sample in samples if sample.game_s < observed.game_s] + [observed], commands)
+              if any(order["action"] == "train_military" for order in accepted.values()) else {})
     result = []
     for entry in feedback:
         if context is not None and (recheck := mining_recheck(view, context.allocation["resource_report"], samples, entry)):
@@ -167,7 +172,7 @@ def observed_action_feedback(view, context, commands, feedback, *, samples=()):
         order = accepted.get(entry.get("sequence")) if entry["receipt_status"] == "accepted" else None
         effect = None
         if order is not None and observed.game_s > order["game_s"]:
-            effect = observed_effect(view, context, order)
+            effect = observed_effect(view, context, order, birth=births.get(order["sequence"]))
             if review := order.get("work_reassignment"):
                 entry = dict(entry, details=dict(entry.get("details") or {},
                                                 work_reassignment=observed_reassignment(review, view.farm_states)))
@@ -175,7 +180,7 @@ def observed_action_feedback(view, context, commands, feedback, *, samples=()):
     return result
 
 
-def observed_effect(view, context, order):
+def observed_effect(view, context, order, *, birth=None):
     action = order["action"]
     observed = view.snapshot
     if action == "gather":
@@ -196,4 +201,8 @@ def observed_effect(view, context, order):
     if action == "train":
         return next((center for center in context.production["centers"] if center["id"] == order["target"]
                      and center["last_training_game_s"] == order["game_s"]), None)
+    if action in GROUP_MOVES:
+        return group_movement(order, observed)
+    if action == "train_military":
+        return dict(state="birth_observed", new_unit=birth) if birth else dict(state="birth_unconfirmed")
     return None

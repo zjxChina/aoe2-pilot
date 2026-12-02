@@ -78,6 +78,18 @@ class CastleGoalTests(unittest.TestCase):
                                  [{"tag": "K7", "tile": [100, 120], "state": "completed"}] if market_count else [])
                 self.assertIn("买卖资源和贸易车目前没有可用动作", prompt)
 
+    def test_locked_farm_context_uses_actual_mill_and_latest_placement(self):
+        blocked = dict(building="mill", point=[32, 80], last_sent_game_s=90, state="no_foundation_seen")
+        current = replace(self.ready, farm_available=False)
+        prompt = feudal_prompt(current, [], {}, [], None, castle_trial=True, placements=[blocked])
+        self.assertIn("本轮未见完工磨坊", prompt)
+        self.assertIn("磨坊落点 [32, 80] 尚未出现地基", prompt)
+        mill = dict(entity(51, "mill"), build_points=20, required_points=40, hit_points=20, max_hit_points=300)
+        current = replace(current, entities={**current.entities, 51: mill})
+        prompt = feudal_prompt(current, [], {}, [], None, castle_trial=True, placements=[blocked])
+        self.assertIn("已见磨坊在建", prompt)
+        self.assertNotIn("磨坊落点 [32, 80] 尚未出现地基", prompt)
+
     def test_acceptance_and_progress_are_distinct_from_age_transition(self):
         order = dict(action="research_castle", target=42, sequence=2, game_s=101)
         receipt = dict(sequence=2, verb=10, code=9, target=42, game_s=101,

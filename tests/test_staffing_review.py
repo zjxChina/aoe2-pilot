@@ -138,7 +138,8 @@ class StaffingReviewTests(unittest.TestCase):
 
     def test_missing_or_uncovered_spending_evidence_does_not_trigger_group_review(self):
         current = sample(10, entity(11), entity(12))
-        for wood in (dict(stock=150, confirmed_spending=0), dict(stock=None, confirmed_spending=50),
+        for wood in (dict(stock=150), dict(stock=150, confirmed_spending=0, orders_without_confirmed_cost={"build": 1}),
+                     dict(stock=None, confirmed_spending=50),
                      dict(stock=150, known_plan_cost=200, confirmed_spending=50)):
             with self.subTest(wood=wood):
                 state = allocation()
@@ -150,6 +151,23 @@ class StaffingReviewTests(unittest.TestCase):
                 action = dict(turn=1, action="gather", receipt_status="accepted", resource="wood", actors=[11, 12])
                 self.assertFalse(tracker.observe(replace(current, game_s=20), state, {}, [action], turn=2))
 
+    def test_reports_positive_stock_without_observed_demand_as_a_reviewable_fact(self):
+        current = sample(10, entity(11), entity(12))
+        state = allocation()
+        state["resources"]["stone"] = dict(worker_ids=[11, 12], workers=2, current_targets=["S21"])
+        state["comparison"] = dict(window_game_s=180, resources={
+            "stone": dict(stock=380, confirmed_income=63, confirmed_spending=0),
+            "food": dict(stock=133, known_plan_cost=800, known_plan_shortfall=667),
+        })
+        tracker = StaffingReview()
+        tracker.observe(current, state, {}, (), turn=76)
+        sent = dict(turn=76, action="gather", receipt_status="accepted", resource="stone", actors=[11, 12])
+        review, = tracker.observe(replace(current, game_s=20), state, {}, [sent], turn=77)["stocked_dispatches"]
+        self.assertEqual(review["coverage"], {"stock": 380, "demand": "not_observed"})
+        self.assertEqual(review["shortages"][0]["shortfall"], 667)
+        tracker.acknowledge()
+        self.assertFalse(tracker.observe(replace(current, game_s=30), state, {}, [sent], turn=78))
+
     def test_only_unpaid_research_costs_contribute_to_current_shortages(self):
         observed = replace(sample(10), age=0, feudal_state=1, feudal_food_cost=460,
                            castle_food_cost=780, castle_gold_cost=180)
@@ -157,6 +175,11 @@ class StaffingReviewTests(unittest.TestCase):
         castle = replace(observed, age=1, castle_state=1)
         self.assertEqual(upcoming_research_costs(castle, castle_trial=True, post_feudal=False),
                          {"food": 780, "gold": 180})
+        for paid in (2, 4):
+            feudal_paid = replace(observed, feudal_state=paid, castle_state=0)
+            self.assertEqual(upcoming_research_costs(feudal_paid, castle_trial=True, post_feudal=False),
+                             {"food": 780, "gold": 180})
+            self.assertEqual(upcoming_research_costs(feudal_paid, castle_trial=False, post_feudal=False), {})
         for phase in (replace(castle, castle_state=4), replace(castle, castle_state=2)):
             self.assertEqual(upcoming_research_costs(phase, castle_trial=True, post_feudal=False), {})
         self.assertEqual(upcoming_research_costs(castle, castle_trial=False, post_feudal=True), {})
@@ -204,6 +227,26 @@ class StaffingReviewTests(unittest.TestCase):
         tracker.acknowledge()
         repeated = tracker.observe(replace(lost, game_s=25), offered, {}, (), turn=7)
         self.assertNotIn("food_recovery", repeated)
+
+    def test_food_recovery_starts_when_former_gatherers_are_already_on_other_jobs(self):
+        center = entity(99, "town_center")
+        food = entity(20, "berries", food=10)
+        wood = entity(30, "wood", wood=100)
+        gatherer = entity(11, action=609, target=20)
+        earlier = sample(10, center, food, wood, gatherer)
+        later = replace(sample(18, center, wood, dict(gatherer, target=30)), farm_available=True)
+        old_allocation = allocation(food_workers=[11], targets=["B20"])
+        new_allocation = allocation()
+        new_allocation["resources"]["wood"] = dict(workers=1, worker_ids=[11], current_targets=["W30"])
+        dispatched = dict(turn=1, action="gather", receipt_status="accepted", resource="wood", actors=[11])
+        tracker = StaffingReview()
+        tracker.observe(earlier, old_allocation, {}, (), turn=1)
+        shift = tracker.observe(later, new_allocation, {}, [dispatched], turn=3)["food_recovery"]
+        self.assertEqual((shift["phase"], shift["former_food_workers"]), ("interrupted", [11]))
+        self.assertEqual(shift["redirected_workers"], [dict(actor=11, resource="wood", turn=1, current_resource="wood")])
+        self.assertTrue(shift["farm_construction"]["can_attempt"])
+        tracker.acknowledge()
+        self.assertNotIn("food_recovery", tracker.observe(replace(later, game_s=21), new_allocation, {}, (), turn=4))
 
     def test_partial_food_recovery_preserves_the_redirected_cohort_until_an_open_job(self):
         tracker = StaffingReview()
@@ -325,6 +368,24 @@ class StaffingReviewTests(unittest.TestCase):
                     self.assertEqual(jobs["new_farm"]["dropoff_sites"], ["T99"])
                 else:
                     self.assertEqual(jobs["new_farm"]["dropoff_sites"], [])
+
+        finished = dict(farm, build_points=15)
+        assigned = dict(worker, action=609, target=50)
+        latest = replace(snapshot, game_s=23, entities={99: center, 11: assigned, 21: berries, 50: finished})
+        settled = dict(accepted, point=[23.5, 24.5], game_s=21, sequence=2)
+        view = observe_turn(latest, Image.new("RGB", (1616, 909)), (), (), (accepted, settled),
+                            feudal_trial=True, map_actions=True)
+        context = describe_feudal_turn(view, (), (accepted, settled), (), {}, None, post_feudal=False)
+        plan = dict(purpose="补粮", next_step="照看农田进度", review_when="田完工")
+        prompt = feudal_prompt(latest, (), {}, [], None, allocation=context.allocation, food_plan=plan,
+                               include_instructions=False)
+        economy = json.loads(next(text.split("：", 1)[1] for text in prompt.splitlines()
+                                  if text.startswith("当前调配表：")))
+        self.assertEqual(economy["food_plan"], plan)
+        self.assertNotIn("recent_builds", economy["staffing"]["farm_jobs"])
+        newest, previous = economy["recent_farm_progress"]
+        self.assertEqual((newest["state"], newest["assigned_worker_ids"]), ("completed", [11]))
+        self.assertEqual(previous["state"], "sent_pending")
 
     def test_lost_source_enters_same_prompt_and_journal_once(self):
         center = entity(99, "town_center")
