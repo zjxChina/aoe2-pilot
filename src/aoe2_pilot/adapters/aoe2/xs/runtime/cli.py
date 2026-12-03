@@ -27,6 +27,7 @@ def main(argv=None):
     play_parser.add_argument("--output", type=Path, required=True)
     play_parser.add_argument("--seconds", type=float, help="Wall-clock play budget after the game connects")
     play_parser.add_argument("--turns", type=int, help="Maximum decision rounds for this invocation")
+    play_parser.add_argument("--max-model-requests", type=int, help="Maximum API request attempts for this invocation")
     play_parser.add_argument("--model-seconds", type=float, help="Wall-clock timeout per model decision")
     play_parser.add_argument("--listen-wait", type=float, help="Wall-clock wait for the game to connect")
     play_parser.add_argument("--window-title", default="Age of Empires II: Definitive Edition")
@@ -69,6 +70,8 @@ def main(argv=None):
             audit_parser.error(str(error))
     if args.profile is None:
         parser.error("--profile is required for installation, prepare and run")
+    if args.mode == "run" and args.max_model_requests is not None and args.max_model_requests <= 0:
+        play_parser.error("--max-model-requests must be positive")
     if args.mode == "run" and args.resume and args.xs_smoke_test:
         parser.error("--resume requires a supported objective mode")
     if args.mode == "run" and args.post_feudal_game_seconds is not None:

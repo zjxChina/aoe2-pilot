@@ -5,6 +5,7 @@ import unicodedata
 from math import dist
 
 from ..bridge.xs_bridge import LABELS, SOURCES, available_worker
+from .resource_report import referenced_site
 from .work_area import WORK_AREA_TILES
 from .work_continuity import delivery_review
 
@@ -168,15 +169,19 @@ def parse_pending_item(request, previous, sites, *, worker_ids=None, game_s=None
         if same_site and "site_tile" in current:
             item["site_tile"] = current["site_tile"]
         else:
-            anchor = next((row for row in sites if row["site"] == item["site"] and row.get("tile")), None)
-            if anchor is not None:
-                item["site_tile"] = list(anchor["tile"])
+            anchor = referenced_site(sites, item["site"])
+            if anchor and anchor.get("tile"):
+                item["site_tile"] = list(anchor.get("scout_alias_tiles", {}).get(item["site"], anchor["tile"]))
     return item, None
 
 
 def pending_item_site(item, sites):
     site = next((row for row in sites if row["site"] == item["site"]
                  and ("site_tile" not in item or list(row.get("tile", ())) == item["site_tile"])), None)
+    if site is None and (berry := referenced_site(sites, item["site"])) and berry.get("resource_kind") == "berries":
+        if (item["site"].startswith("berries-") or "site_tile" not in item
+                or berry.get("scout_alias_tiles", {}).get(item["site"]) == item["site_tile"]):
+            site = berry
     if site is not None or "temporary_work" not in item:
         return site
     # The representative mine can change as a new part of the same patch becomes visible.

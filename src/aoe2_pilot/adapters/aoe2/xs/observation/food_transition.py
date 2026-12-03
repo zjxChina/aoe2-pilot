@@ -20,6 +20,9 @@ FOOD_CONTINUITY_GUIDE = (
     "food_continuity 将现有采食来源、仍在携粮的村民和能马上派工的目标分开。"
     "余量为 null 时，当前没有读到可靠余量。羊、浆果、狩猎和农田可以同时供粮。"
     "现有来源仍有产出时，也可以给其他村民安排另一处来源或开田。"
+    "food_recovery_options 汇总采食中断后的造田、回查和当前可用人手。"
+    "farm_builds 是可委托选址的建造参数，仍须自行选择一名村民；reassign_worker_ids 按当前岗位列出，"
+    "改派时填 reassign:true。回查后用新观察的资源编号。"
 )
 INDEPENDENT_FOOD_GUIDE = (
     "已可采的食物和独立建造可以同批下令。只有后项必须等前项被受理时才填 depends_on；"
@@ -66,20 +69,24 @@ def food_rows(snapshot):
     return (row for row in snapshot.entities.values() if row["kind"] in FOOD_KINDS)
 
 
-def berry_sites(last_seen, snapshot, actionable):
-    sites = []
+def berry_groups(last_seen):
     berries = sorted(((second, row) for second, row in last_seen.values()
                       if row["kind"] == "berries" and row["food"] > 0), key=lambda item: -item[0])
-    while berries and len(sites) < 2:
+    for _ in range(2):
+        if not berries:
+            break
         _, anchor = berries[0]
         point = anchor["position"][:2]
         nearby = [(seen, row) for seen, row in berries if dist(point, row["position"][:2]) <= 5]
         group = {row["id"] for _, row in nearby}
         berries = [(seen, row) for seen, row in berries if row["id"] not in group]
-        sites.append(dict(tile=point, last_seen_game_s=max(seen for seen, _ in nearby),
-                          last_seen_bushes=len(nearby), currently_actionable=bool(group & actionable),
-                          distance_from_camera=round(dist(point, snapshot.camera[:2]), 1)))
-    return sites
+        yield point, group, max(seen for seen, _ in nearby)
+
+
+def berry_sites(last_seen, snapshot, actionable):
+    return [dict(tile=point, last_seen_game_s=seen, last_seen_bushes=len(group),
+                 currently_actionable=bool(group & actionable), distance_from_camera=round(dist(point, snapshot.camera[:2]), 1))
+            for point, group, seen in berry_groups(last_seen)]
 
 
 def scout_berry_sites(snapshot, samples, full_views, actionable, camera_steps):
@@ -91,30 +98,26 @@ def scout_berry_sites(snapshot, samples, full_views, actionable, camera_steps):
             last_seen[row["id"]] = view.game_s, row
 
     sites = []
-    for site in berry_sites(last_seen, snapshot, actionable):
-        group = [row for _, row in last_seen.values()
-                 if dist(site["tile"], row["position"][:2]) <= 5]
-        if site["currently_actionable"]:
+    for index, (point, group, seen) in enumerate(berry_groups(last_seen), 1):
+        reachable = all(abs(value - center) <= CAMERA_REACH_TILES for value, center in zip(point, snapshot.camera))
+        entry = dict(site=f"S{index}", tile=point, last_seen_game_s=seen,
+                     bushes_seen=len(group), source_ids=sorted(group), camera_reachable=reachable, state="unreviewed")
+        if group & actionable:
+            sites.append(dict(entry, state="visible"))
             continue
-        first = min(first_seen[row["id"]] for row in group)
+        first = min(first_seen[ident] for ident in group)
         last_check = next((view for view in reversed(full_views)
-                           if view.game_s >= first and dist(site["tile"], view.camera[:2]) <= SITE_REVIEW_TILES),
+                           if view.game_s >= first and dist(point, view.camera[:2]) <= SITE_REVIEW_TILES),
                           None)
-        reviewed_at = last_check.game_s if last_check is not None else None
-        reachable = all(abs(value - center) <= CAMERA_REACH_TILES
-                        for value, center in zip(site["tile"], snapshot.camera))
-        entry = dict(site=f"S{len(sites) + 1}", tile=site["tile"], last_seen_game_s=site["last_seen_game_s"],
-                     bushes_seen=len(group), camera_reachable=reachable,
-                     state="unreviewed" if reviewed_at is None else "reviewed_no_current_target")
-        if reviewed_at is not None:
-            entry["last_checked_game_s"] = reviewed_at
-            entry["currently_centered"] = dist(site["tile"], snapshot.camera[:2]) <= SITE_REVIEW_TILES
-            entry["new_sighting_after_check"] = site["last_seen_game_s"] > reviewed_at
-            if any(row["food"] > 0 and dist(site["tile"], row["position"][:2]) <= 5
+        if last_check is not None:
+            entry.update(state="reviewed_no_current_target", last_checked_game_s=last_check.game_s,
+                         currently_centered=dist(point, snapshot.camera[:2]) <= SITE_REVIEW_TILES,
+                         new_sighting_after_check=seen > last_check.game_s)
+            if any(row["food"] > 0 and dist(point, row["position"][:2]) <= 5
                    for row in last_check.records("berries").values()):
                 entry["state"] = "previously_seen_no_current_target"
         if not reachable and camera_steps:
-            entry["toward"] = min(camera_steps, key=lambda direction: dist(site["tile"], camera_steps[direction]))
+            entry["toward"] = min(camera_steps, key=lambda direction: dist(point, camera_steps[direction]))
         sites.append(entry)
     return sites
 
@@ -122,15 +125,19 @@ def scout_berry_sites(snapshot, samples, full_views, actionable, camera_steps):
 def scout_berry_review(snapshot, commands, actionable):
     """Report the result of inspecting a remembered sighting in the current full view."""
     order = next((item for item in reversed(commands)
-                  if item["action"] == "camera" and (item.get("site") or "").startswith("S")
-                  and item["game_s"] <= snapshot.game_s), None)
-    if (order is None or snapshot.view_scope not in ("full", "legacy")
-            or dist(order["point"], snapshot.camera[:2]) > SITE_REVIEW_TILES):
+                  if item["action"] == "camera" and item["game_s"] <= snapshot.game_s), None)
+    if order is None or snapshot.view_scope not in ("full", "legacy"):
+        return None
+    destination = order.get("site_destination") or {}
+    site = destination.get("site", order.get("site")) or ""
+    point = destination.get("tile", order.get("point"))
+    if (not (site.startswith("berries-") or (site.startswith("S") and site[1:].isdecimal()))
+            or point is None or dist(point, snapshot.camera[:2]) > SITE_REVIEW_TILES):
         return None
     berries = snapshot.records("berries").values()
     targets = sorted(row["id"] for row in berries if row["id"] in actionable and row["food"] > 0
-                     and dist(order["point"], row["position"][:2]) <= 5)
-    return dict(site=order["site"], tile=order["point"], viewed_game_s=snapshot.game_s, target_ids=targets,
+                     and dist(point, row["position"][:2]) <= 5)
+    return dict(site=site, tile=point, viewed_game_s=snapshot.game_s, target_ids=targets,
                 state="targets_visible" if targets else "no_current_target")
 
 

@@ -13,7 +13,7 @@ from ..trials.build_evidence import complete, construction_workers, unfinished_b
 from .game_observation import RESOURCE_QUANTITY
 from .production import town_center_targets, training_observation
 from .work_area import WORK_AREA_TILES
-from .work_continuity import observed_reassignment
+from .work_continuity import build_work_reassignment, observed_reassignment
 
 
 def recent_action_summary(commands, feedback, reasons=(), *, limit=6):
@@ -191,13 +191,25 @@ def observed_action_feedback(view, context, commands, feedback, *, samples=()):
     for entry in feedback:
         if context is not None and (recheck := resource_recheck(view, context.allocation["resource_report"], samples, entry)):
             entry = dict(entry, details=dict(entry.get("details") or {}, **recheck))
+        if context is not None and entry.get("reason_code") == "farm_outside_view":
+            farm = entity_reference(entry.get("requested_target"), view.targets)
+            staffing = context.allocation.get("staffing", {}).get("farm_jobs", {})
+            option = next((row for row in staffing.get("open_farms_to_recheck", ()) if row["site"] == f"P{farm}"), None)
+            if option:
+                entry = dict(entry, details=dict(entry.get("details") or {}, camera_action=option["camera_action"]))
         order = accepted.get(entry.get("sequence")) if entry["receipt_status"] == "accepted" else None
         effect = None
         if order is not None and observed.game_s > order["game_s"]:
             effect = observed_effect(view, context, order, birth=births.get(order["sequence"]))
-            if review := order.get("work_reassignment"):
+            review = order.get("work_reassignment")
+            if review is None and order["action"] in ("build", "continue_build"):
+                review = build_work_reassignment(order, samples)
+            if review:
+                workforce = getattr(context, "workforce", {})
+                food_workers = workforce.get("gathering_by_resource", {}).get("food")
                 entry = dict(entry, details=dict(entry.get("details") or {},
-                                                work_reassignment=observed_reassignment(review, view.farm_states)))
+                                                work_reassignment=observed_reassignment(
+                                                    review, view.farm_states, food_workers=food_workers)))
         result.append(dict(entry, observed_effect=dict(effect, game_s=observed.game_s)) if effect else entry)
     return result
 
@@ -211,7 +223,9 @@ def observed_effect(view, context, order, *, birth=None):
         return dict(state="target_observed" if matching else "target_unconfirmed", workers_matching_target=matching)
     if action == "build":
         return next((site for site in context.placements if site["building"] == order["building"]
-                     and site["point"] == order["point"] and site["last_sent_game_s"] == order["game_s"]), None)
+                     and site["point"] == order["point"] and site["last_sent_game_s"] == order["game_s"]
+                     and all(site[key] == order[key] for key in ("action_id", "sequence")
+                             if key in site and key in order)), None)
     if action == "continue_build":
         target = order["target"]
         structure = observed.entities.get(target, {})

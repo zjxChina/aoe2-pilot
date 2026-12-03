@@ -28,6 +28,13 @@ def carried_drops(before, after, resource):
     return changes
 
 
+def confirmed_income_amount(opening, current, resource, changes):
+    if resource not in opening or resource not in current:
+        return 0
+    observed_drop = sum(amount for _, _, amount in changes)
+    return observed_drop if 0 < observed_drop <= current[resource] - opening[resource] else 0
+
+
 def observed_debit(command, pair, resource, code, expected=None):
     if pair is None:
         return None
@@ -72,11 +79,7 @@ def resource_ledger(snapshot, samples, commands, *, window_game_s=LEDGER_GAME_SE
         pairs[after.game_s] = (before, after, deposits)
         left, right = stocks(before), stocks(after)
         for resource, changes in deposits.items():
-            if resource not in left or resource not in right:
-                continue
-            gain = right[resource] - left[resource]
-            matched_drop = sum(amount for _, _, amount in changes)
-            if not 0 < matched_drop <= gain:
+            if not confirmed_income_amount(left, right, resource, changes):
                 continue
             for old, new, amount in changes:
                 source = old["target"]

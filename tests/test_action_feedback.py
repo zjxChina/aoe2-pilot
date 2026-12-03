@@ -16,6 +16,7 @@ from aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch import command_from, d
 from aoe2_pilot.adapters.aoe2.xs.observation.production import town_center_production, training_observation
 from aoe2_pilot.adapters.aoe2.xs.observation.action_evidence import action_facts, observed_action_feedback, recent_action_summary
 from aoe2_pilot.adapters.aoe2.xs.observation.pending_item import pending_item_view, update_pending_item
+from aoe2_pilot.adapters.aoe2.xs.observation.prompt_context import action_summary_for_prompt
 from aoe2_pilot.adapters.aoe2.xs.observation.turn_observation import describe_feudal_turn, observe_turn
 from aoe2_pilot.adapters.aoe2.xs.trials.feudal_goal import feudal_prompt
 
@@ -23,6 +24,29 @@ from xs_fixtures import entity, sample
 
 
 class DecisionContinuityTests(unittest.TestCase):
+    def test_prompt_references_a_matching_build_and_keeps_a_different_observation(self):
+        completed = dict(action_id="3.1", state="completed", structure_id=55, delivery={"wood": 10})
+        observed = dict(state="completed", structure_id=55, delivery={"wood": 10}, game_s=70)
+        receipt = dict(action="build", action_id="3.1", observed=observed)
+        summarized = action_summary_for_prompt([receipt], [completed])[0]
+        self.assertEqual(summarized["observed"], dict(state="completed", game_s=70, build_site="3.1"))
+        self.assertEqual(receipt["observed"], observed)
+        different = dict(completed, state="foundation_seen")
+        self.assertEqual(action_summary_for_prompt([receipt], [different]), [receipt])
+
+    def test_two_build_receipts_at_the_same_site_and_second_keep_their_own_evidence(self):
+        first = dict(action="build", building="farm", point=[7.5, 8.5], action_id="3.1", sequence=1, game_s=60)
+        latest = dict(first, action_id="3.2", sequence=2)
+        completed = dict(action_id="3.2", sequence=2, building="farm", point=[7.5, 8.5], last_sent_game_s=60,
+                         state="completed", structure_id=55)
+        view = SimpleNamespace(snapshot=sample(70))
+        context = SimpleNamespace(placements=[completed], allocation={"resource_report": {}})
+        receipts = [dict(action="build", turn=3, action_id=order["action_id"], sequence=order["sequence"],
+                         receipt_status="accepted", delivery="sent", game_s=60) for order in (first, latest)]
+        first_feedback, latest_feedback = observed_action_feedback(view, context, [first, latest], receipts)
+        self.assertNotIn("observed_effect", first_feedback)
+        self.assertEqual(latest_feedback["observed_effect"]["structure_id"], 55)
+
     def test_stale_mine_feedback_points_to_its_own_camera_site_without_sending(self):
         mine = entity(9916, "gold", wood=800, position=(18, 12, 0))
         old = replace(sample(56, mine), view_scope="full")
@@ -147,7 +171,7 @@ class TrainingFeedbackTests(unittest.TestCase):
 
     def recorder(self, request):
         return partial(record_action_feedback, self.recent, self.log, 8, "frame-1", self.observed,
-                       request, training_observation)
+                       request, action_facts)
 
     def test_parse_uses_current_ids_and_keeps_original_target(self):
         request = dict(action="train", target="T10352")
@@ -238,8 +262,7 @@ class TrainingFeedbackTests(unittest.TestCase):
                 collector.wait.return_value = current
                 commands = []
                 view = SimpleNamespace(snapshot=self.observed, image=Mock(), annotated=Mock())
-                feedback = partial(record_action_feedback, self.recent, self.log, 8, "frame-1", self.observed,
-                                   decision, partial(action_facts, decision))
+                feedback = self.recorder(decision)
                 with patch("aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch.publish"), patch(
                     "aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch.mark_site"
                 ):
@@ -253,6 +276,19 @@ class TrainingFeedbackTests(unittest.TestCase):
                 self.assertEqual(result["receipt_game_s"], 103)
                 self.assertEqual(commands[0]["sequence"], result["sequence"])
 
+    def test_build_feedback_reads_the_resolved_anchor_and_keeps_the_requested_label(self):
+        sheep = entity(21, "livestock", food=40)
+        current = sample(103, entity(11), sheep)
+        request = dict(action="build", building="mill", site="F21", actors=[11])
+        decision = dict(action="build", building="mill", target=68, resource_id=21, resource="livestock",
+                        actors=[11], point=[7, 5])
+        entry = self.recorder(request)(current=current, stage="receipt", decision=decision,
+                                       reason_code="build_attempted", message="等待观察地基。",
+                                       delivery="sent", receipt_status="accepted")
+        self.assertEqual(entry["requested_parameters"]["site"], "F21")
+        self.assertEqual(entry["applied_parameters"]["resource_id"], 21)
+        self.assertEqual(entry["facts"]["target_observation"], dict(id=21, kind="livestock", remaining=40))
+
     def test_native_build_rejection_does_not_create_a_pending_placement(self):
         decision = dict(action="build", target=68, actors=[11], building="mill", point=[5, 6])
         rejected = replace(self.observed, game_s=103, receipt=dict(sequence=2, code=5, game_s=103))
@@ -260,8 +296,7 @@ class TrainingFeedbackTests(unittest.TestCase):
         collector.wait.return_value = rejected
         commands = []
         view = SimpleNamespace(snapshot=self.observed, image=Mock(), annotated=Mock())
-        feedback = partial(record_action_feedback, self.recent, self.log, 8, "frame-1", self.observed,
-                           decision, partial(action_facts, decision))
+        feedback = self.recorder(decision)
         with (patch("aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch.publish"),
               patch("aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch.mark_site")):
             result = dispatch_command(self.output, collector, 2, 3, decision, view, turn=8,

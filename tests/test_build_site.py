@@ -47,6 +47,22 @@ class BuildSiteTests(unittest.TestCase):
         self.assertLess(context["site_resource"]["median_tiles"], context["site_resource"]["existing_median_tiles"])
         self.assertEqual(map_command(decision, self.view, self.view, self.size), 6)
 
+    def test_resource_label_in_site_uses_same_anchor_as_resource_id(self):
+        sheep = entity(1, "livestock", food=100, position=(27.5, 23.5, 0))
+        view = replace(self.view, entities={**self.view.entities, 1: sheep})
+        for point in ({}, {"point": [29, 24]}):
+            with self.subTest(point=point):
+                request = dict(self.answer, site="B41", **point)
+                tagged = self.resolve(view, request)
+                direct = self.resolve(view, dict(request, site=None, resource_id="B41"))
+                self.assertEqual(tagged, direct)
+                self.assertEqual(request["site"], "B41")
+                self.assertEqual(tagged["site_grounding"]["source_ids"], [41])
+        # A current working area keeps its meaning even if a unit has the same tag.
+        self.assertEqual(self.resolve(view)["site_grounding"]["source_ids"], [41, 42])
+        with self.assertRaises(ValueError):
+            self.resolve(view, dict(self.answer, site="B41", resource_id="B43"))
+
     def test_manual_mill_review_can_compare_alternative_for_exactly_the_same_sources(self):
         request = dict(self.answer, point=[23, 20])
         decision = self.resolve(answer=request)
@@ -221,17 +237,18 @@ class BuildSiteTests(unittest.TestCase):
                        camera_action=dict(action="camera", site="forest-51"))
         report = {"wood": {"sites": [option, recheck]}}
         selected = dict(action="build", building="lumber_camp", actors=[11], accept_site_tradeoff=True)
-        for point in ({}, {"point": [18, 19]}):
-            with self.subTest(point=point), self.assertRaises(ActionCheckError) as rejected:
-                resolve_build_site(dict(selected, resource_id=40, **point), view.entities,
-                                   view, self.size, {}, resource_report=report)
-            self.assertEqual(rejected.exception.reason_code, "woodline_unconfirmed")
-            feedback = dict(turn=3, game_s=30, action="build", delivery="not_sent", receipt_status="not_applicable",
-                            reason_code=rejected.exception.reason_code, message=str(rejected.exception),
-                            details=rejected.exception.details)
-            summary, = recent_action_summary([], [feedback])
-            self.assertEqual(summary["resource_options"], [option, recheck])
-            self.assertEqual(summary["delivery"], "not_sent")
+        for anchor in ({"resource_id": 40}, {"site": "W40"}):
+            for point in ({}, {"point": [18, 19]}):
+                with self.subTest(anchor=anchor, point=point), self.assertRaises(ActionCheckError) as rejected:
+                    resolve_build_site(dict(selected, **anchor, **point), view.entities,
+                                       view, self.size, {}, resource_report=report)
+                self.assertEqual(rejected.exception.reason_code, "woodline_unconfirmed")
+                feedback = dict(turn=3, game_s=30, action="build", delivery="not_sent", receipt_status="not_applicable",
+                                reason_code=rejected.exception.reason_code, message=str(rejected.exception),
+                                details=rejected.exception.details)
+                summary, = recent_action_summary([], [feedback])
+                self.assertEqual(summary["resource_options"], [option, recheck])
+                self.assertEqual(summary["delivery"], "not_sent")
         plan = resolve_build_site(dict(selected, site="forest-41"), view.entities,
                                   view, self.size, {}, resource_report=report)
         self.assertEqual(plan["site_grounding"]["source_ids"], [41, 42, 43])

@@ -13,7 +13,8 @@ MEDAL_DEADLINES = (("gold", 480), ("silver", 600), ("bronze", 780))
 
 GUIDANCE = """原版教学建议持续出村，人口接近上限时提前补房，用斥候探索城镇中心周边。左侧树林旁可建伐木场，基地北侧浆果旁可建磨坊。教学还介绍由村民引野猪回基地，斥候负责探路。根据当前视野、可用行动和资源选择采食方式。"""
 
-FOOD_ACTIONS = (("gather", "food"), ("gather", "wood"), ("build", "farm"), ("bring_livestock", None))
+WOOD_ACTIONS = (("gather", "wood"), ("build", "lumber_camp"))
+FOOD_ACTIONS = (("gather", "food"), *WOOD_ACTIONS, ("build", "farm"), ("build", "mill"), ("bring_livestock", None))
 
 EARLY_ECONOMY = TaskProfile(
     name="孙子兵法·早期经济",
@@ -23,13 +24,12 @@ EARLY_ECONOMY = TaskProfile(
         Objective("villagers", "达到 21 名村民（开局 3 名已计入）", partial(villager_progress, target=VILLAGER_TARGET),
                   (*FOOD_ACTIONS, ("train", None), ("build", "house")), villager_target=VILLAGER_TARGET),
         Objective("lumber_camp", "建成一座伐木场", partial(building_progress, kind="lumber_camp"),
-                  (("gather", "wood"), ("build", "lumber_camp"))),
+                  WOOD_ACTIONS),
         Objective("mill", "建成一座磨坊", partial(building_progress, kind="mill"),
-                  (("gather", "wood"), ("build", "mill"))),
+                  (*WOOD_ACTIONS, ("build", "mill"))),
         Objective("feudal", "升到封建时代", partial(age_progress, age=1),
                   (*FOOD_ACTIONS, ("research_feudal", None), ("cancel_villager", None))),
     ),
-    resources=("food", "wood"),
     guidance=GUIDANCE,
     medal_deadlines=MEDAL_DEADLINES,
 )

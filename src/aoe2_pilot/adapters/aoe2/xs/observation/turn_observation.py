@@ -1,6 +1,7 @@
 """Capture-derived observations, model prompt data and turn screenshots."""
 
 from dataclasses import dataclass
+from math import dist
 
 from PIL.Image import Image
 
@@ -13,11 +14,13 @@ from ..trials.army_goal import army_progress
 from ..trials.feudal_goal import (
     feudal_prompt, feudal_queue_feedback, prerequisite_building_progress, prerequisite_stage, upcoming_research_costs,
 )
+from ..trials.task_mode import task_stockpile_targets
 from .food_transition import food_context, food_continuity, food_status
 from .game_observation import build_observation, camera_result, camera_steps, encoded_image
 from .game_observation import map_point_visible, mark_failed_placements, mark_site, resource_search_context
 from .game_observation import owned_building_status, visible_resource_stats
-from ..actions.build_site import farm_search_options, occupied_tiles
+from ..actions.build_site import farm_camera_action, farm_search_options, occupied_tiles
+from ..actions.building_space import finished_dropoffs
 from ..actions.economic_research import economic_research_options
 from ..actions.map_action_checks import local_activity
 from ..actions.train_queue import cancellation_target
@@ -25,10 +28,13 @@ from ..trials.placement_feedback import placement_history, summarize_placements
 from ..trials.records import append
 from .production import town_center_production
 from .resource_ledger import food_budget, planned_building_budget, resource_comparison, resource_ledger
-from .resource_report import dropoff_comparisons, dropoff_focus, mining_survey_feedback, resource_report
+from .resource_report import dropoff_comparisons, dropoff_focus, mining_survey_feedback, referenced_site
+from .resource_report import resource_report, scout_site_view
 from .pending_item import pending_item_view, pending_sites
+from .staffing_balance import staffing_balance_context
+from .task_observation import task_turn_context
 from .work_area import WORK_AREAS, resource_work_area, summarize_work_areas
-from .work_continuity import worker_jobs
+from .work_continuity import build_work_reassignment, observed_reassignment, worker_jobs
 from .workforce import dispatch_descriptions, recent_dispatch, resource_allocation, staffing_context
 from .workforce import work_source_status, workforce_context
 from ..bridge.xs_bridge import BUILDINGS, LABELS, Snapshot, available_worker
@@ -80,6 +86,8 @@ def observe_turn(observed, image, samples, initial, commands, *, feudal_trial, m
     for row in descriptions:
         if row["kind"] == "worker" and row["id"] in jobs:
             row["current_job"] = jobs[row["id"]]
+        if row["kind"] == "farm" and farms is not None:
+            farms[row["id"]]["on_screen"] = row["on_screen"]
     look_options = camera_steps(observed, capture_size) if map_actions else {}
     last_camera = camera_result(observed, commands) if map_actions else None
     foundations = foundation_observation(observed, kinds=None if feudal_trial else BUILDINGS) if map_actions else []
@@ -88,15 +96,23 @@ def observe_turn(observed, image, samples, initial, commands, *, feudal_trial, m
                            foundations)
 
 
-def farm_job_context(view, staffing, construction):
+def farm_job_context(view, staffing, construction, commands, samples):
     """Describe confirmed openings separately from unfinished work and possible new farms."""
+    snapshot = view.snapshot
     jobs = dict(under_construction=[f"P{ident}" for ident, state in sorted(view.farm_states.items())
                                     if state["state"] == "under_construction"],
                 pending_foundations=sum(row["building"] == "farm" and row["state"] == "sent_pending"
                                         for row in construction))
+    offscreen_open = (snapshot.entities[ident] for ident, state in view.farm_states.items()
+                      if state["state"] == "open" and state.get("on_screen") is False)
+    if rechecks := farm_view_options(view, offscreen_open):
+        jobs["open_farms_to_recheck"] = rechecks
     recent_builds = sorted((row for row in construction if row["building"] == "farm"),
                            key=lambda row: row["last_sent_game_s"], reverse=True)
     if recent_builds:
+        orders = {order["sequence"]: order for order in commands
+                  if order["action"] == "build" and order["building"] == "farm" and "sequence" in order}
+        food_workers = staffing["resource_balance"]["food"]["workers"]
         evidence = []
         for row in recent_builds[:3]:
             entry = {key: row[key] for key in ("point", "state", "last_sent_game_s", "action_id",
@@ -105,9 +121,12 @@ def farm_job_context(view, staffing, construction):
             if farm := view.farm_states.get(row.get("structure_id")):
                 entry.update(assignment=farm["state"], assigned_worker_ids=farm["workers"],
                              possible_worker_ids=farm["possible_workers"])
+            if order := orders.get(row.get("sequence")):
+                entry["builder_id"] = order["actors"][0]
+                if review := build_work_reassignment(order, samples):
+                    entry["work_reassignment"] = observed_reassignment(review, view.farm_states, food_workers=food_workers)
             evidence.append(entry)
         jobs["recent_builds"] = evidence
-    snapshot = view.snapshot
     if snapshot.farm_available is not True and (staffing["open_farm_ids"] or staffing["current_gather_targets"]["food"]):
         return jobs
     cost = snapshot.building_cost("farm")
@@ -118,7 +137,28 @@ def farm_job_context(view, staffing, construction):
         occupied = occupied_tiles(snapshot, construction)
         options = farm_search_options(view.targets, snapshot, view.capture_size, occupied)
         build["dropoff_sites"] = [f"{LABELS[view.targets[option['site']]['kind']]}{option['site']}" for option in options]
+        if not options and (rechecks := farm_view_options(view, finished_dropoffs(snapshot, "food"))):
+            build["sites_to_recheck"] = rechecks
     return dict(jobs, new_farm=build)
+
+
+def farm_view_options(view, rows):
+    """Give a route to known off-screen farm jobs or drop-offs for a fresh check."""
+    options = []
+    for row in rows:
+        point = row["position"][:2]
+        if map_point_visible(point, view.snapshot, view.capture_size):
+            continue
+        camera = farm_camera_action(view.snapshot, point, row)
+        target = view.targets.get(camera["target"]) if camera else None
+        distance = dist(point, view.snapshot.camera[:2])
+        if target is None or dist(point, target["position"][:2]) >= distance:
+            direction = min(view.look_options, key=lambda name: dist(point, view.look_options[name]), default=None)
+            if direction is None or dist(point, view.look_options[direction]) >= distance:
+                continue
+            camera = dict(action="camera", direction=direction)
+        options.append(dict(site=f"{LABELS[row['kind']]}{row['id']}", camera_action=camera))
+    return options[:3]
 
 
 def describe_feudal_turn(view, samples, commands, action_failures, previous_work_areas,
@@ -175,9 +215,14 @@ def describe_feudal_turn(view, samples, commands, action_failures, previous_work
         allocation["work_areas"] = summarize_work_areas(work_areas)
     reports = resource_report(observed, samples, view.targets.keys(), descriptions, food, farm_targets,
                               work_areas, look_options)
+    if berry_review := food.get("scout_berry_review"):
+        if site := referenced_site(reports["food"]["sites"], berry_review["site"]):
+            berry_review["site"] = site["site"]
+        if berry_review["state"] == "no_current_target":
+            berry_review.update(scout_site_view(view, berry_review["tile"], commands) or {})
     allocation["resource_report"] = reports
     allocation["staffing"] = staffing_context(workforce, production, allocation, farm_targets)
-    allocation["staffing"]["farm_jobs"] = farm_job_context(view, allocation["staffing"], construction)
+    allocation["staffing"]["farm_jobs"] = farm_job_context(view, allocation["staffing"], construction, commands, samples)
     food["continuity"] = food_continuity(observed, descriptions, open_farms=farm_targets,
                                          rejected_targets=allocation["resources"]["food"].get("recently_rejected_targets", ()))
     if depleted := food["food_choices"]["confirmed_depleted"]:
@@ -235,24 +280,35 @@ def economy_decision_context(view, context, samples, commands, *, research_costs
     actions = recent_action_summary(commands, feedback, decision_reasons)
     review = (staffing_review.observe(view.snapshot, allocation, context.production, actions, turn=turn, samples=samples)
               if staffing_review is not None else {})
+    if staffing_review is not None and (recovery := staffing_review.food_recovery_options(allocation, view.targets)):
+        allocation["food_recovery_options"] = recovery
+    if balance := staffing_balance_context(view.snapshot, allocation, view.targets):
+        allocation["staffing_balance"] = balance
     return allocation, feedback, actions, review
 
 
-def prepare_feudal_prompt(view, context, evidence, commands, previous_error, *,
-                          action_failures, auto_scout_result, resource_views, search_intent,
-                          pending_site_review, food_plan, last_model_choice, post_feudal, log, turn,
-                          knowledge_plan=None, action_feedback=(), decision_reasons=(), pending_items=None,
-                          pending_feedback=(), site_review_updates=(),
-                          samples=(), castle_trial=False, army_trial=False, staffing_review=None):
+def prepare_opening_prompt(view, context, evidence, commands, previous_error, *,
+                           action_failures, auto_scout_result, resource_views, search_intent,
+                           pending_site_review, food_plan, last_model_choice, post_feudal, log, turn,
+                           knowledge_plan=None, action_feedback=(), decision_reasons=(), pending_items=None,
+                           pending_feedback=(), site_review_updates=(), samples=(), castle_trial=False,
+                           army_trial=False, staffing_review=None, task_profile=None):
+    """Build the same game observation for both entry points, adding lesson progress when supplied."""
     observed, capture_size = view.snapshot, view.capture_size
     descriptions, look_options, last_camera = view.descriptions, view.look_options, view.last_camera
 
+    task_prompt, task_state = "", {}
+    if task_profile is not None:
+        task_prompt, task_state = task_turn_context(
+            task_profile, observed, samples, production=context.production, foundations=view.foundations)
+    stockpile_targets = task_stockpile_targets(task_state["task_progress"]) if task_state else None
     resource_stats = visible_resource_stats(observed, capture_size)
     owned_buildings = owned_building_status(observed)
     research_costs = upcoming_research_costs(observed, post_feudal=post_feudal, castle_trial=castle_trial)
     allocation, action_feedback, action_summary, review = economy_decision_context(
         view, context, samples, commands, research_costs=research_costs, food_plan=food_plan,
-        action_feedback=action_feedback, decision_reasons=decision_reasons, staffing_review=staffing_review, turn=turn)
+        stockpile_targets=stockpile_targets, action_feedback=action_feedback, decision_reasons=decision_reasons,
+        staffing_review=staffing_review, turn=turn)
     report = context.allocation["resource_report"]
     dropoff_resources = dropoff_focus(report, context.work_areas, pending_site_review)
     comparisons = dropoff_comparisons(report, context.work_areas, dropoff_resources,
@@ -305,7 +361,8 @@ def prepare_feudal_prompt(view, context, evidence, commands, previous_error, *,
                            castle_trial=castle_trial, include_instructions=False, owned_buildings=owned_buildings,
                            building_progress=building_progress, research_options=research_options, unit_context=units,
                            foundations=view.foundations)
-    append(log, dict(event="food_observation", turn=turn, game_s=observed.game_s,
+    append(log, dict(event="task_observation" if task_profile is not None else "food_observation",
+                     turn=turn, game_s=observed.game_s, **task_state,
                      knowledge_cards=cards_for_context(cards, knowledge_plan), knowledge_plan=knowledge_plan,
                      dropoff_resources=sorted(dropoff_resources), dropoff_comparisons=comparisons,
                      mining_survey=mine_review,
@@ -328,4 +385,4 @@ def prepare_feudal_prompt(view, context, evidence, commands, previous_error, *,
                      **({"staffing_review": review} if review else {}),
                      **({"staffing_review_state": staffing_review.state()} if staffing_review is not None else {}),
                      **{f"{resource}_area": context.work_areas.get(resource) for resource in WORK_AREAS}))
-    return prompt, resource_views, cards
+    return task_prompt + prompt, resource_views, cards

@@ -1,6 +1,7 @@
 """Request a game decision using the OpenAI Chat Completions format."""
 
 from base64 import b64encode
+from datetime import datetime, timezone
 from hashlib import sha256
 from http.client import HTTPException
 import json
@@ -11,6 +12,7 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from aoe2_pilot.core.model import ModelError
+from .pricing import estimate_cost
 
 
 DECISION_PROMPT = (
@@ -96,6 +98,7 @@ class OpenAICompatibleModel:
             request.add_unredirected_header("Authorization", f"Bearer {self._api_key}")
         error_code = None
         usage = {}
+        requested_at = datetime.now(timezone.utc)
         try:
             answer = self._read(request, deadline)
             response = json.loads(answer)
@@ -116,10 +119,12 @@ class OpenAICompatibleModel:
             raise
         finally:
             if record_usage is not None:
-                record_usage(dict(event="model_usage", model=self.model, image_count=len(content) - 1,
-                                  system_sha256=sha256(system.encode("utf-8")).hexdigest(),
+                record_usage(dict(event="model_usage", model=self.model, requested_at=requested_at.isoformat(),
+                                  image_count=len(content) - 1, system_sha256=sha256(system.encode("utf-8")).hexdigest(),
                                   system_characters=len(system), dynamic_characters=len(prompt),
-                                  usage=usage, error_code=error_code))
+                                  usage=usage, error_code=error_code,
+                                  estimated_cost=estimate_cost(urlsplit(self.endpoint).hostname, self.model,
+                                                               usage, requested_at)))
 
     @staticmethod
     def _read(request, deadline):

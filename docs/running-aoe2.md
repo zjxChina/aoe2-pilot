@@ -30,7 +30,9 @@ aoe2-pilot --profile $profilePath run --map early-economy --task-mode --output r
 
 任务模式按场景加载任务定义。每轮核对任务栏和 XS 进度，将尚未完成的项目匹配到相关动作。大肥鱼结合教学字幕、资源、队列和近期结果决定行动顺序。发令前再次核对动作与剩余任务的关联，逐项记录进度和回执。可以执行住房、农田、侦察等支持任务的动作。
 
-「早期经济」是第一个已接入的关卡。新增关卡时，只需在具备 XS 遥测的场景中提供任务定义、对应证据、可用动作和教学指导，即可沿用这个模式。运行器的 `task_objectives_observed` 表示遥测已看到任务条件全部达标，任务栏和奖牌以游戏的显示为准。
+「早期经济」是第一个已接入的关卡。新增关卡时，只需在具备 XS 遥测的场景中提供任务定义、对应证据、可用动作和教学指导，即可沿用这个模式。采食中断期间，`food_recovery_options` 每轮汇总可委托的田位、当前采食目标、回查动作和可选村民。
+
+结束时，运行器用本机 Windows OCR 读取简中或英文的获胜或失败横幅，识别后的画面存为 `task-result.jpg`。识别依赖本机 OCR 的语言支持。`scenario_result` 记录关卡判定，缺少可读的对应画面时保留 `unknown`。`player_age` 单独记录 XS 最后读到的时代和封建研发状态。`task_objectives_observed` 表示 XS 观察到任务条件达标，`task_victory` 表示读取到了官方获胜横幅。若关卡判胜时仍在研发，封建仍记为尚未观测到。奖牌以游戏的显示为准。
 
 ```powershell
 aoe2-pilot audit runs/early-economy-first --task-mode
@@ -96,6 +98,12 @@ aoe2-pilot --profile $profilePath run --map arena --feudal --output runs/arena-o
 
 `actions.jsonl` 的 `model_usage` 记录每次模型请求的固定前缀摘要、图片张数和接口返回的 token 计数。结果 JSON 的 `model_usage` 汇总了本局已记录请求。命中率以返回完整缓存计数的响应为准，使用命中输入 token 除以命中和未命中输入 token 之和。
 
+联调可给原来的 `run` 命令加 `--max-model-requests 30`。这个上限按本次运行尝试的请求计数，包含查阅知识后的追加请求和超时请求。`--resume` 实行本次指定的上限，`model_usage` 仍汇总目录中累积的请求。
+
+用量记录包含请求的 UTC 时间和费用估算。DeepSeek Flash 采用北京时间的人民币峰谷价，工作日高峰按普通工作日估算。GPT-6 Luna 采用标准美元价格。报告分别汇总不同币种和缺少费用估算的次数，实际扣费以服务商账单为准。[DeepSeek 定价](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/) · [GPT-6 Luna 定价](https://developers.openai.com/api/docs/models/gpt-6-luna)
+
+模型明确选择 `observe` 时可以附上 `wait_for`。XS 在本地等候已确认的入库、指定地基完工或指定时代研发状态变化。任一事件出现就刷新画面，最多等 10 秒且受整局时间预算限制。`observe_wait` 记录等到了哪项证据或等候到期。
+
 ### 查看结果
 
 `actions.jsonl` 记录模型决策、执行指令和游戏回执。`telemetry.jsonl` 记录游戏观察。`result.json` 给出停止原因和验收证据。日志与关键截图保存在 `--output` 指定的本地目录。
@@ -110,6 +118,7 @@ aoe2-pilot --profile $profilePath run --map arena --feudal --output runs/arena-o
 - 封建研发中，`research_economy` 给出四种资源当前在岗人数、最近最多 30 游戏秒内确认的入库量和实际观察窗口。
 - 调配表的 `work_areas` 把各采集区的人数、最近一次确认的交付、交付点直线距离与最近一次转场放在一起。`site` 可供模型回查或委托选址。
 - `staffing` 汇总闲置和持续停工的村民、待核对出生的订单、可选采集目标和空田，以及最近的食物收支。模型据此安排工作和训练。
+- `staffing_balance` 将四种资源的当前分工、库存覆盖、缺口和岗位选项放在一起。已有采集者随当前观察列入复核，近期派工提醒仍按回执记录。回查动作指向需要重新观察的位置，农田选项来自当前视野中已找到的田位。模型自行决定是否调整人手。
 - 斥候独立探路。镜头按基地、固定资源区或方向移动。派工或派建造者的直线距离超过 34 格时，须明确附 `allow_long_travel:true` 才会下令。工作区把已到资源附近的人和仍在外面的人分开计数。
 - 封建后续跑写入 `post-feudal-result.json`。`run_status` 表示是否达到指定游戏时长并保持封建或以上，宽泛的经营目标保留 `goal_status: unverified`，经济变化汇总在同份报告中。
 - `visible_resource_stats` 汇总当前画面内可见资源的数量和余量，`current_targets` 提供本轮可用编号，包括图上省略的标号。最近的派工拒绝作为历史反馈。侦察看到的旧资源点可用来回查，派工使用新画面的编号。

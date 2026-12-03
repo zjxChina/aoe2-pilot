@@ -1,4 +1,5 @@
 from dataclasses import replace
+import json
 import unittest
 
 from PIL import Image
@@ -9,6 +10,7 @@ from aoe2_pilot.adapters.aoe2.xs.observation.farm_work import farm_assignments
 from aoe2_pilot.adapters.aoe2.xs.trials.feudal_goal import feudal_prompt
 from aoe2_pilot.adapters.aoe2.xs.observation.food_transition import food_context, food_status, update_food_plan
 from aoe2_pilot.adapters.aoe2.xs.observation.resource_ledger import resource_ledger
+from aoe2_pilot.adapters.aoe2.xs.observation.prompt_context import OBJECT_COLUMNS
 from aoe2_pilot.adapters.aoe2.xs.observation.turn_observation import describe_feudal_turn, observe_turn
 from aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch import command_from
 from aoe2_pilot.adapters.aoe2.xs.actions.action_feedback import ActionCheckError
@@ -219,9 +221,15 @@ class FoodTransitionTests(unittest.TestCase):
         self.assertEqual(comparisons["wood"]["can_recheck"], [dict(
             site="forest-1", last_seen_sources=22, last_seen_remaining=1900, last_seen_game_s=75,
             camera_action=camera)])
-        prompt = feudal_prompt(full(9), [], {}, [], None, dropoff_comparisons=comparisons)
+        prompt = feudal_prompt(full(9), [], {}, [], None, dropoff_comparisons=comparisons,
+                               allocation={"resource_report": report}, wood_area=area)
         self.assertIn('"site": "forest-1"', prompt)
         self.assertLess(prompt.index("可回查的资源区"), prompt.index("当前对象"))
+        encoded_comparison = prompt.split("\n交付点比较：", 1)[1].splitlines()[0]
+        self.assertEqual(json.loads(encoded_comparison)["wood"]["can_recheck"], [dict(
+            site="forest-1", last_seen_sources=22, camera_action=camera)])
+        self.assertIn(json.dumps(camera), prompt)
+        self.assertEqual(comparisons["wood"]["can_recheck"][0]["camera_action"], camera)
 
     def test_standard_prerequisites_are_supplied_by_a_knowledge_card(self):
         self.assertNotIn("feudal-prerequisites", select_economy_cards())
@@ -331,6 +339,10 @@ class FoodTransitionTests(unittest.TestCase):
         prompt = feudal_prompt(snapshot, [], {}, model_objects, None, allocation=allocation)
         self.assertIn('"work_state": "open"', prompt)
         self.assertIn('"dispatch_status": "recently_rejected"', prompt)
+        encoded_objects = json.loads(prompt.split("\n当前对象：", 1)[1])
+        decoded = [dict(zip(OBJECT_COLUMNS, row[:-1], strict=True), **row[-1])
+                   if isinstance(row, list) else row for row in encoded_objects]
+        self.assertEqual(decoded, model_objects)
         refreshed = resource_allocation(workforce, ledger, descriptions)
         self.assertEqual(dispatch_descriptions(descriptions, refreshed)[0]["work_state"], "open")
         self.assertEqual(food_status(food, refreshed)["current_targets"], ["P45", "B46"])

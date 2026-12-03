@@ -2,11 +2,13 @@
 
 from math import dist
 
-from ..actions.building_space import finished_dropoffs
-from ..bridge.xs_bridge import LABELS, SOURCES, STOCK_BY_SOURCE, available_worker
+from ..bridge.xs_bridge import SOURCES, STOCK_BY_SOURCE, available_worker, idle
 from ..trials.build_evidence import complete
 from .game_observation import RESOURCE_QUANTITY
 from .resource_report import dropoff_site_option
+from .staffing_balance import (
+    current_options, farm_build_options, farm_construction, shortage_options, staffing_resource_comparison,
+)
 from .workforce import worker_target_kinds
 
 
@@ -103,6 +105,25 @@ class StaffingReview:
                         for row in (section if isinstance(section, list) else [section])
                         for notice_id in row["notice_ids"]]
         return review
+
+    def food_recovery_options(self, allocation, targets):
+        """Keep current choices available after the interruption notice has been delivered."""
+        episode = self.food_recovery
+        if episode is None:
+            return None
+        food = current_options(allocation, "food")
+        staffing = allocation["staffing"]
+        workers = {ident: row for ident, row in targets.items() if available_worker(row, reassign=True)}
+        idle_ids = sorted(ident for ident, row in workers.items() if idle(row))
+        former = sorted(workers.keys() & set(episode["former_food_workers"]))
+        reassign = {}
+        for ident in sorted(workers.keys() - set(idle_ids)):
+            resource = self.jobs.get(ident, {}).get("resource")
+            reassign.setdefault(resource or "unconfirmed", []).append(ident)
+        return dict(since_turn=episode["start_turn"], food_workers=food["workers_now"],
+                    open_farms=staffing["open_farm_ids"], current_food_targets=food["current_target_examples"],
+                    recheck_actions=food["recheck_actions"], idle_worker_ids=idle_ids,
+                    reassign_worker_ids=reassign, former_food_worker_ids=former, **farm_build_options(staffing))
 
     def review_wood_recheck(self, snapshot, allocation, action_summary, old_turn, turn, former_wood):
         wood = allocation["resources"].get("wood", {})
@@ -378,17 +399,8 @@ class StaffingReview:
         for actor, row in self.recent_dispatches.items():
             grouped.setdefault(row["resource"], {})[actor] = row["turn"]
 
-        comparison = allocation.get("comparison", {})
-        resources = comparison.get("resources", {})
-        shortages = {stock: (row, gap) for stock, row in resources.items()
-                     if (gap := max(row.get("known_plan_shortfall") or 0, row.get("stockpile_shortfall") or 0)) > 0}
-        covered = {stock: coverage for stock, row in resources.items()
-                   if shortages and stock in grouped and stock not in shortages and (coverage := covered_costs(row))}
-        open_farms = allocation["staffing"].get("open_farm_ids", [])
-        construction = farm_construction(snapshot) if "food" in shortages else None
-        if (construction and not open_farms and construction["unlocked"] and construction["dropoffs"]
-                and construction["wood"] < construction["wood_cost"]):
-            covered.pop("wood", None)
+        shortages, coverage = staffing_resource_comparison(snapshot, allocation)
+        covered = {stock: facts for stock, facts in coverage.items() if stock in grouped}
         self.stocked_dispatches = {stock: entry for stock, entry in self.stocked_dispatches.items() if stock in covered}
         for stock in covered:
             orders = grouped[stock]
@@ -402,12 +414,11 @@ class StaffingReview:
         pending = [entry for entry in self.stocked_dispatches.values() if not entry["delivered"]]
         if not pending:
             return []
-        gaps = [dict(resource=stock, stock=row["stock"], shortfall=gap, **current_options(allocation, stock),
-                     **{key: row[key] for key in ("known_plan_cost", "stockpile_target") if key in row})
-                for stock, (row, gap) in shortages.items()]
-        if construction:
+        gaps = shortage_options(allocation, shortages)
+        if "food" in shortages:
+            construction = farm_construction(snapshot)
             food = next(row for row in gaps if row["resource"] == "food")
-            food["open_farm_ids"] = open_farms
+            food["open_farm_ids"] = allocation["staffing"].get("open_farm_ids", [])
             if construction["can_attempt"]:
                 food["farm_construction_option"] = {key: construction[key] for key in ("wood_cost", "dropoffs")}
         notices = []
@@ -421,16 +432,9 @@ class StaffingReview:
             notices.append(dict(resource=stock, turn=entry["turn"], actors=entry["actors"],
                                 dispatch_turns=entry["dispatch_turns"], observed_resource_assignment_ids=sorted(assigned),
                                 worker_source_status=source_status, coverage=covered[stock],
-                                spending_window_game_s=comparison["window_game_s"], workers_now=work["workers"],
+                                spending_window_game_s=allocation["comparison"]["window_game_s"], workers_now=work["workers"],
                                 shortages=gaps, notice_ids=[entry["notice_id"]]))
         return notices
-
-
-def farm_construction(snapshot):
-    cost = snapshot.building_cost("farm")
-    dropoffs = [f"{LABELS[row['kind']]}{row['id']}" for row in finished_dropoffs(snapshot, "food")]
-    return dict(unlocked=snapshot.farm_available, wood=snapshot.wood, wood_cost=cost, dropoffs=dropoffs,
-                can_attempt=snapshot.farm_available is True and snapshot.wood >= cost and bool(dropoffs))
 
 
 def accepted_dispatch_groups(action_summary, old_turn, turn):
@@ -449,17 +453,6 @@ def accepted_dispatches(action_summary, old_turn, turn):
         stock = STOCK_BY_SOURCE.get(source, source)
         actors = row.get("actors") or ([row["actor"]] if row.get("actor") is not None else [])
         yield row["turn"], stock, actors
-
-
-def covered_costs(row):
-    costs = {key: row[key] for key in ("known_plan_cost", "confirmed_spending") if (row.get(key) or 0) > 0}
-    stock = row.get("stock")
-    if stock is not None and costs and stock >= max(costs.values()):
-        return dict(stock=stock, **costs)
-    if (stock is not None and stock > 0 and not costs and row.get("confirmed_spending") == 0
-            and not row.get("orders_without_confirmed_cost")):
-        return dict(stock=stock, demand="not_observed")
-    return None
 
 
 def visible_job(worker, entities):
@@ -486,13 +479,3 @@ def observed_jobs(snapshot, allocation, samples, workers):
 def without_job(worker):
     return (worker is not None and worker["target"] == -1 and available_worker(worker, reassign=True)
             and all(worker.get(resource, 0) == 0 for resource in SOURCES))
-
-
-def current_options(allocation, stock):
-    row = allocation["resources"][stock]
-    rejected = set(row.get("recently_rejected_targets", ()))
-    targets = [target for target in row["current_targets"] if target not in rejected]
-    sites = allocation["resource_report"][stock]["sites"]
-    return dict(workers_now=row["workers"], current_target_count=len(set(targets)),
-                current_target_examples=list(dict.fromkeys(targets))[:3],
-                recheck_actions=[site["camera_action"] for site in sites if site.get("camera_action")][:2])

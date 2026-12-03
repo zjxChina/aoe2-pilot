@@ -99,6 +99,37 @@ class PlacementFeedbackTests(unittest.TestCase):
         self.assertEqual(recent_placements(sample(30), [before, started, finished], [order])[0]["state"],
                          "completed")
 
+    def test_rebuilt_farm_reports_the_new_foundation_and_its_completion(self):
+        old_order = dict(action="build", action_id="1.1", sequence=1, building="farm",
+                         point=[7.5, 8.5], actors=[21], game_s=10)
+        rebuilt = dict(old_order, action_id="9.1", sequence=2, actors=[22], game_s=40)
+        old_farm = dict(entity(41, "farm", position=(7.5, 8.5, 0)), build_points=15,
+                        required_points=15, hit_points=480, max_hit_points=480)
+        samples = [sample(20, old_farm), sample(39)]
+        worker = entity(22, action=602, target=42)
+        waiting = sample(40, worker)
+        pending, = placement_history(waiting, samples, [old_order, rebuilt])
+        self.assertEqual((pending["action_id"], pending["state"]), ("9.1", "sent_pending"))
+        self.assertNotIn("structure_id", pending)
+        self.assertEqual(pending_duplicate(waiting, samples, [old_order, rebuilt], rebuilt), pending)
+
+        foundation = sample(41, worker, dict(old_farm, id=42, build_points=0, hit_points=1))
+        complete = sample(56, dict(old_farm, id=42))
+        for current, state in ((foundation, "foundation_seen"), (complete, "completed")):
+            with self.subTest(state=state):
+                record, = placement_history(current, [*samples, foundation], [old_order, rebuilt])
+                self.assertEqual((record["sequence"], record["structure_id"], record["state"]), (2, 42, state))
+
+    def test_a_same_second_sample_with_an_earlier_receipt_is_preexisting(self):
+        order = dict(action="build", building="farm", point=[7.5, 8.5], actors=[21], sequence=2, game_s=40)
+        old = dict(entity(41, "farm", position=(7.5, 8.5, 0)), build_points=15,
+                   required_points=15, hit_points=480, max_hit_points=480)
+        before = sample(40, old, receipt={"sequence": 1})
+        after = sample(41, old, receipt={"sequence": 2})
+        record, = placement_history(after, [before], [order])
+        self.assertEqual(record["state"], "sent_pending")
+        self.assertNotIn("structure_id", record)
+
     def test_builder_working_on_another_structure_does_not_extend_old_wait(self):
         order = dict(action="build", action_id="24.1", sequence=17, building="mill",
                      point=[8, 8], actors=[21], game_s=10)

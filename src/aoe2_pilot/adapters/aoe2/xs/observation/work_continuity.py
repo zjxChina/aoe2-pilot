@@ -5,7 +5,7 @@ from ..trials.build_evidence import available_dropoff, iter_deposits
 from .farm_work import farm_assignments
 from .game_observation import RESOURCE_QUANTITY
 from .work_area import reconciled_delivery_intervals
-from .workforce import worker_target_kinds
+from .workforce import gathering_workers, worker_target_kinds
 
 
 def source_status(kind, ident, row):
@@ -17,6 +17,11 @@ def source_status(kind, ident, row):
         life_state = row.get("life_state", "unknown")
         details.update(life_state=life_state, can_retaliate=False if life_state == "dead" else row.get("predator"))
     return details
+
+
+def vacates_farm(farm, actors):
+    return (farm["state"] == "occupied" and actors.issuperset(farm["workers"])
+            and actors.issuperset(farm["possible_workers"]))
 
 
 def worker_jobs(snapshot, samples, farms, *, actors=None, previous_view=None):
@@ -51,6 +56,8 @@ def worker_jobs(snapshot, samples, farms, *, actors=None, previous_view=None):
                 job["phase"] = "source_unconfirmed" if uncertain else "assigned"
             if job.get("remaining") == 0 and not returning:
                 job["phase"] = "depleted"
+            if kind == "farm" and (farm := farms.get(source)) and vacates_farm(farm, {ident}):
+                job["farm_would_open_if_reassigned"] = True
             if target is None and previous_view is not None:
                 previous_source = previous_view.entities.get(source, {})
                 if previous_source.get("kind") == kind:
@@ -62,33 +69,51 @@ def worker_jobs(snapshot, samples, farms, *, actors=None, previous_view=None):
 
 def reassignment_review(decision, current, observed, samples):
     """Project changes using only the actors actually in the outgoing packet."""
-    if decision["action"] != "gather":
+    action = decision["action"]
+    construction = action in ("build", "continue_build")
+    builds_farm = action == "build" and decision.get("building") == "farm"
+    if action != "gather" and not construction:
         return None
-    target = decision["target"]
-    target_farm = decision.get("resource") == "farm"
+    target = None if construction else decision["target"]
+    destination = None if construction else decision.get("resource")
+    target_farm = destination == "farm"
     reassign = decision.get("reassign", False)
-    if not target_farm and not reassign:
+    if not (construction or target_farm or reassign):
         return None
     actors = set(decision["actors"])
     farms = farm_assignments(current, observed)
     jobs = (worker_jobs(current, samples, farms, actors=decision["actors"], previous_view=observed)
-            if reassign else {})
-    destination = decision.get("resource")
+            if reassign or construction else {})
     destination_tag = f"{LABELS[destination]}{target}" if destination in LABELS else None
     previous_jobs = [dict(worker=actor, **job) for actor, job in jobs.items()
-                     if job.get("target") != destination_tag]
-    vacated = [farm for farm, row in sorted(farms.items()) if farm != target and row["state"] == "occupied"
-               and actors.issuperset(row["workers"]) and actors.issuperset(row["possible_workers"])]
+                     if construction or job.get("target") != destination_tag]
+    vacated = [farm for farm, row in sorted(farms.items()) if farm != target and vacates_farm(row, actors)]
     filled = [target] if target_farm and farms.get(target, {}).get("state") == "open" else []
-    if not (previous_jobs or vacated or filled):
+    if not (previous_jobs or vacated or filled or builds_farm):
         return None
     review = dict(previous_jobs=previous_jobs)
     if destination in LABELS:
         review["destination"] = source_status(destination, target, current.entities.get(target, {}))
+    if builds_farm or (construction and (vacated or any(STOCK_BY_SOURCE.get(job.get("kind")) == "food"
+                                                       for job in previous_jobs))):
+        groups, _ = gathering_workers(current, samples, current.records("worker"))
+        review.update(food_workers_before=len(groups["food"]), before_game_s=current.game_s)
     if vacated or filled:
         review.update(farms_vacated_if_applied=vacated, farms_filled_if_applied=filled,
                       expected_vacancy_delta=len(vacated) - len(filled))
     return review
+
+
+def build_work_reassignment(order, samples):
+    """Read the accepted order's staffing baseline or recover it from a recent earlier sample."""
+    if "work_reassignment" in order:
+        return order["work_reassignment"]
+    before = next((sample for sample in reversed(samples) if sample.game_s < order["game_s"]), None)
+    if before is None or order["game_s"] - before.game_s > 5:
+        return None
+    if not all(before.entities.get(actor, {}).get("kind") == "worker" for actor in order["actors"]):
+        return None
+    return reassignment_review(order, before, before, samples)
 
 
 def accepted_reassignment(review, commands, turn):
@@ -99,12 +124,16 @@ def accepted_reassignment(review, commands, turn):
     return dict(review, batch_accepted_expected_vacancy_delta=earlier_delta + review["expected_vacancy_delta"])
 
 
-def observed_reassignment(review, farms):
+def observed_reassignment(review, farms, *, food_workers=None):
     affected = (*review.get("farms_vacated_if_applied", ()), *review.get("farms_filled_if_applied", ()))
-    if not affected:
-        return review
-    return dict(review, current_farm_states={farm: farms.get(farm, {}).get("state", "unobserved")
-                                           for farm in affected})
+    result = dict(review)
+    if affected:
+        result["current_farm_states"] = {farm: farms.get(farm, {}).get("state", "unobserved") for farm in affected}
+        if occupants := {farm: farms[farm]["workers"] for farm in affected if farms.get(farm, {}).get("workers")}:
+            result["current_farm_workers"] = occupants
+    if food_workers is not None and "food_workers_before" in review:
+        result.update(food_workers_now=food_workers, food_workers_net_change=food_workers - review["food_workers_before"])
+    return result
 
 
 def delivery_review(plan, snapshot, samples):

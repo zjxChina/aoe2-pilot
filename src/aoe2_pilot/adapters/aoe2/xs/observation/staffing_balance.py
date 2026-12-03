@@ -1,0 +1,90 @@
+"""Compare current resource assignments with known needs and available jobs."""
+
+from ..actions.building_space import finished_dropoffs
+from ..bridge.xs_bridge import LABELS, available_worker, idle
+
+
+def staffing_balance_context(snapshot, allocation, targets):
+    """Include existing jobs while there is a gap, regardless of recent orders."""
+    shortages, coverage = staffing_resource_comparison(snapshot, allocation)
+    resources = allocation["resources"]
+    staffed = {stock: facts for stock, facts in coverage.items() if resources[stock]["worker_ids"]}
+    if not staffed:
+        return None
+
+    workers = {ident: row for ident, row in targets.items() if available_worker(row, reassign=True)}
+    idle_ids = {ident for ident, row in workers.items() if idle(row)}
+    reassignable = workers.keys() - idle_ids
+    comparison = allocation["comparison"]
+    covered = {}
+    for stock, facts in staffed.items():
+        pending_costs = comparison["resources"][stock].get("orders_without_confirmed_cost")
+        covered[stock] = dict(
+            coverage=facts, reassign_worker_ids=sorted(reassignable.intersection(resources[stock]["worker_ids"])),
+            **({"orders_without_confirmed_cost": pending_costs} if pending_costs else {}))
+
+    gaps = shortage_options(allocation, shortages)
+    if "food" in shortages:
+        staffing = allocation["staffing"]
+        food_gap = next(row for row in gaps if row["resource"] == "food")
+        rejected = set(resources["food"].get("recently_rejected_targets", ()))
+        food_gap.update(open_farm_ids=[tag for tag in staffing.get("open_farm_ids", ()) if tag not in rejected],
+                        **farm_build_options(staffing))
+    return dict(worker_counts={stock: row["workers"] for stock, row in resources.items()},
+                idle_worker_ids=sorted(idle_ids), covered_resources=covered, shortages=gaps,
+                spending_window_game_s=comparison["window_game_s"])
+
+
+def staffing_resource_comparison(snapshot, allocation):
+    """Use the same observed spending and plan costs for both kinds of staffing review."""
+    resources = allocation.get("comparison", {}).get("resources", {})
+    shortages = {stock: (row, gap) for stock, row in resources.items()
+                 if (gap := max(row.get("known_plan_shortfall") or 0, row.get("stockpile_shortfall") or 0)) > 0}
+    covered = {stock: coverage for stock, row in resources.items()
+               if shortages and stock not in shortages and (coverage := covered_costs(row))}
+    if "food" in shortages and not allocation["staffing"].get("open_farm_ids"):
+        farm = farm_construction(snapshot)
+        if farm["unlocked"] and farm["dropoffs"] and farm["wood"] < farm["wood_cost"]:
+            covered.pop("wood", None)
+    return shortages, covered
+
+
+def shortage_options(allocation, shortages):
+    return [dict(resource=stock, stock=row["stock"], shortfall=gap, **current_options(allocation, stock),
+                 **{key: row[key] for key in ("known_plan_cost", "stockpile_target") if key in row})
+            for stock, (row, gap) in shortages.items()]
+
+
+def covered_costs(row):
+    costs = {key: row[key] for key in ("known_plan_cost", "stockpile_target", "confirmed_spending")
+             if (row.get(key) or 0) > 0}
+    stock = row.get("stock")
+    if stock is not None and costs and stock >= max(costs.values()):
+        return dict(stock=stock, **costs)
+    if (stock is not None and stock > 0 and not costs and row.get("confirmed_spending") == 0
+            and not row.get("orders_without_confirmed_cost")):
+        return dict(stock=stock, demand="not_observed")
+    return None
+
+
+def current_options(allocation, stock):
+    row = allocation["resources"][stock]
+    rejected = set(row.get("recently_rejected_targets", ()))
+    targets = list(dict.fromkeys(target for target in row["current_targets"] if target not in rejected))
+    sites = allocation["resource_report"][stock]["sites"]
+    return dict(workers_now=row["workers"], current_target_count=len(targets), current_target_examples=targets[:3],
+                recheck_actions=[site["camera_action"] for site in sites if site.get("camera_action")][:2])
+
+
+def farm_construction(snapshot):
+    cost = snapshot.building_cost("farm")
+    dropoffs = [f"{LABELS[row['kind']]}{row['id']}" for row in finished_dropoffs(snapshot, "food")]
+    return dict(unlocked=snapshot.farm_available, wood=snapshot.wood, wood_cost=cost, dropoffs=dropoffs,
+                can_attempt=snapshot.farm_available is True and snapshot.wood >= cost and bool(dropoffs))
+
+
+def farm_build_options(staffing):
+    farm = staffing.get("farm_jobs", {}).get("new_farm", {})
+    sites = farm.get("dropoff_sites", ())
+    return dict(farm_builds=[dict(action="build", building="farm", site=site) for site in sites],
+                **({"farm_wood_cost": farm["wood_cost"]} if sites else {}))

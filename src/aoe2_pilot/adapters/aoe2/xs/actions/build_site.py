@@ -13,6 +13,7 @@ from ..bridge.xs_bridge import CASTLE_BUILDINGS, RESOURCES
 from .action_protocol import entity_reference, parse_decision
 from .action_feedback import ActionCheckError
 from ..observation.game_observation import RESOURCE_QUANTITY, entity_in_playfield, map_point_visible
+from ..observation.resource_report import referenced_site
 from ..observation.work_area import WORK_AREAS, WORK_AREA_TILES, connected_trees
 
 
@@ -121,12 +122,17 @@ def passage_risk(geometry, building):
 
 
 def service_area_option(area):
-    option = {key: area[key] for key in ("site", "tile", "state", "build_anchor", "camera_action",
+    option = {key: area[key] for key in ("site", "tile", "state", "resource_kind", "build_anchor", "camera_action",
                                         "known_resources", "current_target_count") if key in area}
     if (area.get("state") in (None, "reviewed_no_current_target")
             and (area.get("camera_reachable") or area.get("toward"))):
         option["camera_action"] = dict(action="camera", site=area["site"])
     return option
+
+
+def working_area(work_areas, site):
+    return next((area for main in work_areas.values() for area in (main, main.get("other_area"))
+                 if area and area["site"] == site), None)
 
 
 def resource_area(building, site, anchor_id, targets, snapshot, size, work_areas, known_sites=()):
@@ -135,12 +141,20 @@ def resource_area(building, site, anchor_id, targets, snapshot, size, work_areas
     if known is not None:
         stock, area = known
         center = area["tile"]
-        kinds = {"berries" if stock == "food" else stock}
+        kind = area.get("resource_kind")
+        if kind is None:
+            # Older reports identify food areas by their prefix or a scout berry label.
+            kind = area["site"].partition("-")[0] if stock == "food" else stock
+            if stock == "food" and kind.startswith("S") and kind[1:].isdecimal():
+                kind = "berries"
+        if kind not in kinds or STOCKS[kind] != stock:
+            raise ActionCheckError("resource_type_mismatch", "该建筑不适用于所选资源区的类型。",
+                                   stage="site_resolution", details=service_area_option(area))
+        kinds = {kind}
     elif site is not None:
-        area = next((current for row in work_areas.values() for current in (row, row.get("other_area"))
-                     if current is not None and current["site"] == site), None)
+        area = working_area(work_areas, site)
         if area is None:
-            raise ValueError("本轮没有该工作区编号。可用当前同类资源 ID 指定区域，或先换视野查找。")
+            raise ValueError("本轮没有该资源区、工作区或资源编号。可从当前观察重选，或先换视野回查。")
         if area.get("dropoff_building", AREA_BUILDINGS.get(site)) != building:
             raise ValueError("该建筑不适用于指定的当前工作区")
         center = area["tile"]
@@ -202,18 +216,21 @@ def resource_grounding(building, point, sources, snapshot):
                 existing_dropoffs=references)
 
 
-def farm_view_error(snapshot, point, *, dropoff=None, stage=None):
-    """Return a camera action that can bring the farm's intended area into view."""
-    target = dropoff
+def farm_camera_action(snapshot, point, target=None):
     if target is None or (target["kind"] != "town_center" and any(abs(value - center) > VIEW_REACH_TILES
                             for value, center in zip(point, snapshot.camera))):
         target = min(snapshot.records("town_center").values(), default=None,
                      key=lambda row: dist(point, row["position"][:2]))
+    return dict(action="camera", target=target["id"]) if target is not None else None
+
+
+def farm_view_error(snapshot, point, *, dropoff=None, stage=None):
+    """Return a camera action that can bring the farm's intended area into view."""
     details = dict(site_point=list(point))
     message = "拟建农田区域不在当前可确认地面内。需要新视野才能重新选址。"
-    if target is not None:
-        details["camera_action"] = dict(action="camera", target=target["id"])
-        message += f"可用 camera 的 target={target['id']} 回看附近，按新画面选择田位。"
+    if camera := farm_camera_action(snapshot, point, dropoff):
+        details["camera_action"] = camera
+        message += f"可用 camera 的 target={camera['target']} 回看附近，按新画面选择田位。"
     return ActionCheckError("farm_site_outside_view", message, stage=stage, details=details)
 
 
@@ -231,7 +248,7 @@ def farm_search_options(targets, snapshot, size, occupied, *, failed_dropoff=Non
                for point in nearby_points(center, search_radius, 0.5)):
             options.append(dict(site=ident, search_radius=search_radius))
         elif failed_dropoff and ident != failed_id and not map_point_visible(center, snapshot, size):
-            camera = farm_view_error(snapshot, center, dropoff=row).details.get("camera_action")
+            camera = farm_camera_action(snapshot, center, row)
             if camera and camera["target"] == ident:
                 options.append(dict(camera_action=camera))
     return sorted(options, key=lambda option: (option.get("site") != failed_id, "site" not in option))[:3]
@@ -263,21 +280,29 @@ def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(
     known_sites = []
     resource_building = isinstance(building, str) and building in RESOURCES
     purpose = answer.get("unbound_purpose")
-    unbound_mill = building == "mill" and purpose == "farm_area" and "site" in answer and site is None and anchor_id is None
+    unbound_mill = building == "mill" and purpose == "farm_area" and site is None and anchor_id is None
     if building == "mill" and purpose is not None:
         if not unbound_mill or (answer.get("point") is None and unbound_mill_area is None):
             raise ActionCheckError("service_area_required",
-                                   '磨坊需要绑定可核对的采食区。计划在拟建磨坊周围造田时，才可用 point、site:null 和 unbound_purpose:"farm_area"。',
+                                   "磨坊需要绑定可核对的采食区。若准备在磨坊周围造田，"
+                                   '请提供 point 和 unbound_purpose:"farm_area"，并省略 site 和 resource_id。',
                                    stage="site_resolution")
     if resource_building and not unbound_mill:
         known_sites = [(stock, row) for stock in AREA_RESOURCES[building]
                        for row in (resource_report or {}).get(stock, {}).get("sites", ())]
+        if area := referenced_site([row for _, row in known_sites], site):
+            site = area["site"]
+        elif site is not None and anchor_id is None and working_area(work_areas, site) is None:
+            ident = entity_reference(site, targets)
+            if ident in targets:
+                site, anchor_id = None, ident
+                answer = dict(answer, site=None, resource_id=anchor_id)
         if site is None and anchor_id is None:
             working_sites = [area for row in work_areas.values() for area in (row, row.get("other_area"))
                              if area and area.get("dropoff_building", AREA_BUILDINGS.get(area["site"])) == building]
             options = [service_area_option(row) for row in (*working_sites, *(row for _, row in known_sites))]
             message = ("磨坊须用 site 或本轮 resource_id 绑定采食区。"
-                       '计划在磨坊周围造田时可用 unbound_purpose:"farm_area"。' if building == "mill" else
+                       '计划在磨坊周围造田时可用 point 和 unbound_purpose:"farm_area"。' if building == "mill" else
                        "伐木场和采矿营地须用 site 或本轮 resource_id 绑定服务区，用作升级前置时也一样。"
                        "可保留原 point。如还没确认合适的资源区，可以回查，或选择另一种前置建筑。")
             raise ActionCheckError("service_area_required", message,

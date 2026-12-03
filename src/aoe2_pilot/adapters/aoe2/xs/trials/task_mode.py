@@ -4,7 +4,6 @@ from dataclasses import dataclass
 from typing import Callable
 
 from ..actions.action_feedback import ActionCheckError
-from ..actions.action_protocol import entity_reference
 from ..bridge.xs_bridge import STOCK_BY_SOURCE, TECH_STATES
 from .build_evidence import complete
 
@@ -26,7 +25,6 @@ class Objective:
 class TaskProfile:
     name: str
     objectives: tuple[Objective, ...]
-    resources: tuple[str, ...]
     guidance: str = ""
     medal_deadlines: tuple[tuple[str, int], ...] = ()
 
@@ -94,11 +92,25 @@ def task_stockpile_targets(progress):
     return targets
 
 
-def evaluate_tasks(profile, samples, _commands):
+def evaluate_tasks(profile, samples, _commands, *, scenario_result=None):
     progress = task_progress(profile, samples[-1], samples) if samples else None
-    verified = progress is not None and not progress["remaining_tasks"]
-    return dict(verified=verified, task_progress=progress, medal_awarded=None,
-                goal_status="objectives_observed" if verified else "unknown" if progress is None else "not_reached")
+    objectives_observed = progress is not None and not progress["remaining_tasks"]
+    outcome = scenario_result or dict(status="unknown")
+    status = outcome["status"]
+    if status == "unknown":
+        goal_status = "objectives_observed" if objectives_observed else "not_reached" if progress else "unknown"
+    else:
+        goal_status = status
+    last_age = next((sample for sample in reversed(samples) if sample.age is not None), None)
+    first_feudal = next((sample.game_s for sample in samples if sample.age is not None and sample.age >= 1), None)
+    age = dict(last_observed_age=last_age.age if last_age is not None else None,
+               observed_game_s=last_age.game_s if last_age is not None else None,
+               feudal_observed=first_feudal is not None if last_age is not None else None,
+               first_feudal_game_s=first_feudal,
+               feudal_research_state=TECH_STATES.get(samples[-1].feudal_state, "unknown") if samples else "unknown")
+    verified = status == "victory" or (status == "unknown" and objectives_observed)
+    return dict(verified=verified, goal_status=goal_status, scenario_result=outcome,
+                player_age=age, xs_objectives_observed=objectives_observed, task_progress=progress, medal_awarded=None)
 
 
 def actions_for_tasks(profile, remaining):
@@ -110,34 +122,20 @@ def actions_for_tasks(profile, remaining):
     return actions
 
 
-def matched_tasks(allowed, request, targets):
-    action = request["action"]
+def matched_tasks(allowed, decision):
+    """Check a resolved action against the remaining scenario objectives."""
+    action = decision["action"]
     subject = None
-    if action in ("build", "research"):
-        subject = request.get("building" if action == "build" else "technology")
-    elif action == "continue_build":
-        action = "build"
-        subject = targets.get(entity_reference(request.get("target"), targets), {}).get("kind")
-    elif action == "assign_farm":
-        action, subject = "gather", "food"
+    if action in ("build", "continue_build"):
+        action, subject = "build", decision["building"]
+    elif action == "research":
+        subject = decision["technology"]
     elif action == "gather":
-        target = targets.get(entity_reference(request.get("target"), targets), {})
-        kind = target.get("kind")
-        if kind == "farm":
-            subject = "food"
-        elif kind is not None:
-            subject = STOCK_BY_SOURCE.get(kind)
-        else:
-            resource = request.get("resource")
-            subject = STOCK_BY_SOURCE.get(resource, resource) if isinstance(resource, str) else None
-    if isinstance(subject, str):
-        matches = allowed.get((action, subject), [])
-    else:
-        # Preserve the normal parser's error on missing or malformed parameters.
-        matches = list(dict.fromkeys(task for (name, _), tasks in allowed.items() if name == action for task in tasks))
+        subject = STOCK_BY_SOURCE[decision["resource"]]
+    matches = allowed.get((action, subject), [])
     if not matches:
         raise ActionCheckError("action_not_matched_to_task", "这条动作未匹配本轮剩余任务，请根据任务进度和允许动作重新选择。",
-                               details={"action": action, "subject": subject})
+                               stage="task_match", details={"action": action, "subject": subject})
     return matches
 
 

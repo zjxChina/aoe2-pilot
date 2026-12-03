@@ -21,18 +21,29 @@ def service_sources(order):
     return source_ids or []
 
 
+def before_placement(sample, order):
+    if sample.game_s != order["game_s"]:
+        return sample.game_s < order["game_s"]
+    sequence = order.get("sequence")
+    observed_sequence = (sample.receipt or {}).get("sequence")
+    return sequence is not None and observed_sequence is not None and observed_sequence < sequence
+
+
 def placement_record(snapshot, history, kind, site, attempts):
-    first, latest = attempts[0], attempts[-1]
+    latest = attempts[-1]
     prior_ids = set()
     new_structure = None
     completed_at = None
     for sample in history:
-        matching = [row for row in sample.records(kind).values() if tile(row["position"]) == site]
-        if sample.game_s < first["game_s"]:
-            prior_ids.update(row["id"] for row in matching)
-            continue
-        observed = next((row for row in matching if row["id"] not in prior_ids), None)
-        if observed:
+        if new_structure is None:
+            matching = [row for row in sample.records(kind).values() if tile(row["position"]) == site]
+            if before_placement(sample, latest):
+                prior_ids.update(row["id"] for row in matching)
+                continue
+            observed = next((row for row in matching if row["id"] not in prior_ids), None)
+        else:
+            observed = sample.entities.get(new_structure["id"])
+        if observed and observed["kind"] == kind:
             new_structure = observed
             if complete(observed):
                 completed_at = sample.game_s
@@ -46,7 +57,8 @@ def placement_record(snapshot, history, kind, site, attempts):
     if builder_busy:
         targets = [snapshot.entities.get(latest_actor.get(key), {}) for key in ("target", "secondary_target")]
         structures = [row for row in targets if row.get("kind") in FOOTPRINT_WIDTHS]
-        if structures and all(row["kind"] != kind or tile(row["position"]) != site for row in structures):
+        if structures and all(row["id"] in prior_ids or row["kind"] != kind or tile(row["position"]) != site
+                              for row in structures):
             other_structure = structures[0]["id"]
             builder_busy = False
     if new_structure:

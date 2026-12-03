@@ -4,6 +4,7 @@ from ..bridge.xs_bridge import BUILDINGS, ECONOMIC_TECHS, FEUDAL_BUILDINGS, LABE
 from ..bridge.xs_bridge import RESOURCES, STOCK_BY_SOURCE, available_worker, idle
 from ..observation.farm_work import require_open_farm
 from ..observation.production import town_center_targets, training_intent
+from ..observation.resource_report import referenced_site
 from ..trials.build_evidence import unfinished_building
 from .action_feedback import ActionCheckError
 from .economic_research import research_building
@@ -12,7 +13,7 @@ from .economic_research import research_building
 WORK_ACTIONS_GUIDE = """
 派工用 {"action":"gather","actors":[村民数字ID],"target":本轮资源编号,"reason":"依据"}。从本轮 current_targets 选可派工目标。resource 可省略，也可填与目标匹配的资源大类或具体类型。调动正在工作的村民时填 reassign:true。单条采集命令最多发送六人，整组改派超过六人时，回执会列出还有哪些人尚未发送。
 编号失效时，若 action_summary 有 camera_action，可回查旧地点。last_seen_resource 是上次读数，回查后用新观察提供的编号派工。
-派村民耕田也用 gather，从 farm_targets 选空田，每块田只派一人。造新田用 {"action":"build","building":"farm","actors":[村民数字ID],"site":交粮点编号}，从 farm_jobs 的 new_farm.dropoff_sites 选已完工的城镇中心或磨坊。手选田位时给 point:[地图X,地图Y] 并省略 site。
+派村民耕田也用 gather，从 farm_targets 选空田，每块田只派一人。造新田用 {"action":"build","building":"farm","actors":[村民数字ID],"site":交粮点编号}，从 farm_jobs 的 new_farm.dropoff_sites 选已完工的城镇中心或磨坊。手选田位时给 point:[地图X,地图Y] 并省略 site。farm_jobs 的 open_farms_to_recheck 和 new_farm.sites_to_recheck 提供回看动作，切回后按新画面核对。
 staffing_review 汇总岗位中断、近期调动、资源缺口和可补的岗位。结合当前在岗人手、来源和近期收支决定怎么分工。"""
 
 
@@ -87,7 +88,7 @@ def camera_target(answer, targets, survey_sites, camera_steps):
     if answer.get("point") is not None or ("site" in answer and answer.get("target") is not None):
         raise ValueError("换视野请只指定 direction、point、target 或 site 其中一种")
     reference = answer.get("site", answer.get("target"))
-    site = next((item for item in survey_sites if item["site"] == reference), None)
+    site = referenced_site(survey_sites, reference)
     if site is None:
         ident = entity_reference(reference, targets)
         if ident in targets:
@@ -126,8 +127,8 @@ def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_s
             raise ActionCheckError("invalid_direction", "请使用本轮 camera_steps 中列出的方向")
         return dict(action=action, target=-1, point=list(camera_steps[direction]), direction=direction, actors=[])
     if feudal and map_actions and action == "auto_scout":
-        target = answer.get("target")
-        if type(target) is not int or targets.get(target, {}).get("kind") != "scout":
+        target = entity_reference(answer.get("target"), targets)
+        if targets.get(target, {}).get("kind") != "scout":
             raise ValueError("请指定当前列出的己方开局斥候 ID")
         return dict(action=action, target=target, actors=[])
     if feudal and map_actions and action == "camera" and ("site" in answer or "target" in answer):
@@ -138,8 +139,8 @@ def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_s
             raise ValueError("Describe the outcome or rationale for both optional resource buildings")
         return dict(action=action, assessments=assessments)
     if map_actions and action == "camera" and "target" in answer:
-        target = answer["target"]
-        if type(target) is not int or target not in targets:
+        target = entity_reference(answer["target"], targets)
+        if target not in targets:
             raise ValueError("镜头目标请用当前列出的资源或建筑 ID")
         if targets[target]["kind"] == "scout":
             raise ActionCheckError("scout_camera_disabled", "斥候独立探路。请按城镇中心、已知资源区或地图方向切镜头。")
@@ -149,8 +150,8 @@ def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_s
         if action == "camera":
             return dict(action=action, point=point, target=-1, actors=[])
         if action == "scout":
-            target = answer.get("target")
-            if type(target) is not int or targets.get(target, {}).get("kind") != "scout":
+            target = entity_reference(answer.get("target"), targets)
+            if targets.get(target, {}).get("kind") != "scout":
                 raise ValueError("请指定当前列出的己方斥候 ID")
             return dict(action=action, point=point, target=target, actors=[])
         building = answer.get("building")
@@ -231,7 +232,11 @@ def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_s
             if type(actors[0]) is not int or targets.get(actors[0], {}).get("kind") != "worker":
                 raise ActionCheckError("invalid_farm_worker", "耕田请指定一名当前列出的村民。")
             if farm_states is not None and target in farm_states and f"P{target}" not in farm_targets:
-                require_open_farm(target, farm_states[target])
+                farm = farm_states[target]
+                require_open_farm(target, farm)
+                if farm.get("on_screen") is False:
+                    raise ActionCheckError("farm_outside_view", f"农田 P{target} 已观察为空田，但不在当前视野。"
+                                           "可用 farm_jobs 的 open_farms_to_recheck 回看，再核对空闲状态。")
             if not farm_targets:
                 raise ActionCheckError("no_open_farm", "本轮没有可接手的空田。可核对其他可采食物或委托建新田。")
             if kind != "farm" or f"P{target}" not in farm_targets:

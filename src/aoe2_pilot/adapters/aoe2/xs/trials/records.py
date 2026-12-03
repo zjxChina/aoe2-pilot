@@ -1,6 +1,7 @@
 """Read, validate and replay journals from an AoE2 XS session."""
 
-from collections import Counter, deque
+from collections import Counter, defaultdict, deque
+from decimal import Decimal, InvalidOperation
 import json
 
 from .build_evidence import evaluate_build
@@ -23,7 +24,9 @@ def model_usage_summary(path):
     if not path.exists():
         return None
     totals = Counter()
+    costs = defaultdict(Decimal)
     request_count = with_usage = with_cache_counts = hit = miss = 0
+    with_estimate = 0
     with path.open(encoding="utf-8") as journal:
         for line in journal:
             try:
@@ -41,10 +44,21 @@ def model_usage_summary(path):
                 with_cache_counts += 1
                 hit += usage["prompt_cache_hit_tokens"]
                 miss += usage["prompt_cache_miss_tokens"]
+            estimate = row.get("estimated_cost")
+            if estimate:
+                try:
+                    amount = Decimal(estimate["amount"])
+                except (InvalidOperation, KeyError, TypeError, ValueError):
+                    continue
+                if amount.is_finite() and amount >= 0 and estimate.get("currency") in ("CNY", "USD"):
+                    costs[estimate["currency"]] += amount
+                    with_estimate += 1
     if not request_count:
         return None
     return dict(requests=request_count, responses_with_usage=with_usage, responses_with_cache_counts=with_cache_counts,
-                tokens=dict(totals), input_cache_hit_rate=hit / (hit + miss) if hit + miss else None)
+                tokens=dict(totals), input_cache_hit_rate=hit / (hit + miss) if hit + miss else None,
+                estimated_costs={currency: format(amount, "f") for currency, amount in costs.items()},
+                responses_with_estimated_cost=with_estimate, requests_without_cost_estimate=request_count - with_estimate)
 
 
 def trial_records(output):
@@ -166,7 +180,8 @@ def audit(output, build_dropoffs=False, feudal=False, *, castle=False, first_arm
                         if OPENING_SCENES[map_name] == recorded.get("scene")), None)
         if profile is None:
             raise ValueError("The run report does not identify a supported task scene")
-        evidence = evaluate_tasks(profile, samples, commands)
+        outcome = next((row["result"] for row in reversed(events) if row.get("event") == "task_result_observed"), None)
+        evidence = evaluate_tasks(profile, samples, commands, scenario_result=outcome)
     elif first_army:
         from .army_goal import evaluate_army
 

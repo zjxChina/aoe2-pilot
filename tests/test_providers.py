@@ -2,6 +2,8 @@ import io
 import json
 import os
 from contextlib import redirect_stderr
+from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -16,6 +18,7 @@ from aoe2_pilot.adapters.aoe2.xs.trials.records import append, model_usage_summa
 from aoe2_pilot.core.model import ModelError, ModelImage
 from aoe2_pilot.providers import create_model
 from aoe2_pilot.providers.deepseek import DeepSeekModel
+from aoe2_pilot.providers.pricing import estimate_cost
 
 
 _OPEN = "aoe2_pilot.providers.openai_compatible.urlopen"
@@ -98,14 +101,33 @@ class DeepSeekTests(unittest.TestCase):
         self.assertNotEqual(messages[0][1], messages[1][1])
         self.assertEqual(reported[0]["system_sha256"], reported[1]["system_sha256"])
         self.assertEqual(reported[0]["image_count"], 1)
+        self.assertIsNotNone(datetime.fromisoformat(reported[0]["requested_at"]).utcoffset())
+        self.assertEqual(reported[0]["estimated_cost"]["currency"], "CNY")
         self.assertEqual(reported[1]["error_code"], "invalid_json")
         self.assertEqual(reported[1]["usage"], {k: v for k, v in usage.items() if type(v) is int})
+
+    def test_cost_estimate_follows_beijing_hours_and_currency(self):
+        usage = dict(prompt_cache_hit_tokens=10000, prompt_cache_miss_tokens=20000, completion_tokens=1000)
+        peak = datetime(2026, 12, 2, 1, tzinfo=timezone.utc)
+        off_peak = datetime(2026, 12, 2, 4, tzinfo=timezone.utc)
+        for host, model, when, currency, expected in (
+            ("api.deepseek.com", "deepseek-flash", peak, "CNY", "0.0484"),
+            ("api.deepseek.com", "deepseek-flash", off_peak, "CNY", "0.0242"),
+            ("api.openai.com", "gpt-6-luna", peak, "USD", "0.0026"),
+        ):
+            with self.subTest(model=model, when=when):
+                cost = estimate_cost(host, model, usage, when)
+                self.assertEqual((cost["currency"], Decimal(cost["amount"])), (currency, Decimal(expected)))
+        self.assertIsNone(estimate_cost("api.deepseek.com", "deepseek-flash", {}, peak))
+        self.assertIsNone(estimate_cost("model.example", "deepseek-flash", usage, peak))
 
     def test_run_usage_aggregates_only_known_cache_pairs(self):
         with TemporaryDirectory() as folder:
             journal = Path(folder) / "actions.jsonl"
-            append(journal, dict(event="model_usage", usage=dict(prompt_cache_hit_tokens=50, prompt_cache_miss_tokens=50)))
-            append(journal, dict(event="model_usage", usage=dict(prompt_cache_hit_tokens=100, prompt_cache_miss_tokens=0)))
+            append(journal, dict(event="model_usage", usage=dict(prompt_cache_hit_tokens=50, prompt_cache_miss_tokens=50),
+                                 estimated_cost=dict(currency="CNY", amount="0.002")))
+            append(journal, dict(event="model_usage", usage=dict(prompt_cache_hit_tokens=100, prompt_cache_miss_tokens=0),
+                                 estimated_cost=dict(currency="USD", amount="0.00001")))
             append(journal, dict(event="model_usage", usage=dict(prompt_tokens=900, completion_tokens=2)))
             append(journal, dict(event="model_usage", usage={}, error_code="api_rejected"))
             summary = model_usage_summary(journal)
@@ -113,6 +135,8 @@ class DeepSeekTests(unittest.TestCase):
         self.assertEqual(summary["responses_with_usage"], 3)
         self.assertEqual(summary["responses_with_cache_counts"], 2)
         self.assertEqual(summary["input_cache_hit_rate"], 0.75)
+        self.assertEqual(summary["estimated_costs"], {"CNY": "0.002", "USD": "0.00001"})
+        self.assertEqual(summary["requests_without_cost_estimate"], 2)
 
     def test_run_reports_a_missing_key_before_waiting_for_the_game(self):
         with TemporaryDirectory() as folder:
@@ -208,6 +232,9 @@ class OpenAICompatibleTests(unittest.TestCase):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as result:
             main(base)
         self.assertEqual(result.exception.code, 2)
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as result:
+            main(base + ["--feudal", "--max-model-requests", "0"])
+        self.assertEqual(result.exception.code, 2)
 
         for flags, expected in ((["--feudal"], (780, 150, 24, 120)),
                                 (["--build-dropoffs"], (600, 100, 24, 120)),
@@ -218,3 +245,6 @@ class OpenAICompatibleTests(unittest.TestCase):
                 self.assertEqual(main(base + flags), 0)
                 args = invoked.call_args.args[0]
                 self.assertEqual((args.seconds, args.turns, args.model_seconds, args.listen_wait), expected)
+        with patch("aoe2_pilot.adapters.aoe2.xs.runtime.runner.run", return_value=0) as invoked:
+            self.assertEqual(main(base + ["--feudal", "--max-model-requests", "30"]), 0)
+        self.assertEqual(invoked.call_args.args[0].max_model_requests, 30)

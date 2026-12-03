@@ -6,6 +6,7 @@ from unittest.mock import patch
 from PIL import Image
 
 from aoe2_pilot.adapters.aoe2.xs.actions.action_feedback import ActionCheckError
+from aoe2_pilot.adapters.aoe2.xs.actions.build_site import resolve_build_site
 from aoe2_pilot.adapters.aoe2.xs.actions.map_action_checks import map_command
 from aoe2_pilot.adapters.aoe2.xs.trials.feudal_goal import feudal_prompt
 from aoe2_pilot.adapters.aoe2.xs.observation.food_transition import food_context
@@ -15,8 +16,10 @@ from aoe2_pilot.adapters.aoe2.xs.observation.game_observation import build_obser
 from aoe2_pilot.adapters.aoe2.xs.observation.game_observation import resource_search_context, scout_feedback, view_point
 from aoe2_pilot.adapters.aoe2.xs.observation.game_observation import remember_decision_reason
 from aoe2_pilot.adapters.aoe2.xs.observation.action_evidence import recent_action_summary
+from aoe2_pilot.adapters.aoe2.xs.observation.pending_item import pending_item_view, update_pending_item
 from aoe2_pilot.adapters.aoe2.xs.observation.game_observation import retain_view_reason, update_resource_search_intent
 from aoe2_pilot.adapters.aoe2.xs.observation.resource_report import mining_survey_feedback, resource_report
+from aoe2_pilot.adapters.aoe2.xs.observation.turn_observation import describe_feudal_turn, observe_turn
 from xs_fixtures import entity, sample
 from aoe2_pilot.adapters.aoe2.xs.actions.auto_scout import enable_auto_scout
 from aoe2_pilot.adapters.aoe2.xs.actions.scout_panel import auto_scout_button_point, scout_panel_visible
@@ -217,7 +220,7 @@ class ScoutTests(unittest.TestCase):
         food = food_context(current, [sighting, current], [], current.entities)
         sites = food["scout_berry_sites"]
         self.assertEqual(sites, [dict(site="S1", tile=(89.5, 164.5), last_seen_game_s=18, bushes_seen=1,
-                                      camera_reachable=True, state="unreviewed")])
+                                      source_ids=[77], camera_reachable=True, state="unreviewed")])
         self.assertEqual(food["actionable_wild_food"]["berries"]["targets"], 0)
         swapped = parse_decision({"action": "camera", "site": "S1"}, {}, map_actions=True,
                                  feudal=True, survey_sites=sites)
@@ -245,9 +248,10 @@ class ScoutTests(unittest.TestCase):
     def test_auto_scout_exposes_active_order_without_a_manual_destination(self):
         scout = entity(51, "scout", position=(7, 5, 0))
         before = sample(5, scout)
-        decision = parse_decision({"action": "auto_scout", "target": 51}, before.entities,
-                                  map_actions=True, feudal=True)
-        self.assertEqual(decision, {"action": "auto_scout", "target": 51, "actors": []})
+        for target in (51, "51", "E51"):
+            decision = parse_decision({"action": "auto_scout", "target": target}, before.entities,
+                                      map_actions=True, feudal=True)
+            self.assertEqual(decision, {"action": "auto_scout", "target": 51, "actors": []})
         after = sample(6, dict(scout, action=601, order=801))
         self.assertEqual(scout_feedback(after, [])["state"], "auto_scouting")
         _, _, descriptions = build_observation(after, Image.new("RGB", (1628, 909)), set(), map_actions=True)
@@ -355,6 +359,8 @@ class ScoutTests(unittest.TestCase):
         snapshot = decode(head + row + tail, 42)
         answer = {"action": "scout", "target": 51, "point": [7, 5.5]}
         decision = parse_decision(answer, snapshot.entities, map_actions=True)
+        for target in ("51", "E51"):
+            self.assertEqual(parse_decision(dict(answer, target=target), snapshot.entities, map_actions=True), decision)
         self.assertEqual(map_command(decision, snapshot, snapshot, (1280, 720)), SCOUT_MOVE)
         self.assertEqual(
             PACKET.unpack(encode(42, 1, SCOUT_MOVE, 51, (), decision["point"])),
@@ -384,6 +390,9 @@ class ScoutTests(unittest.TestCase):
         tree = entity(11, "wood", position=(98, 173, 0), wood=100)
         snapshot = replace(sample(20, center, tree), camera=(74, 108, 0))
         decision = parse_decision({"action": "camera", "target": 10}, snapshot.entities, map_actions=True, feudal=True)
+        for feudal in (False, True):
+            self.assertEqual(parse_decision({"action": "camera", "target": "T10"}, snapshot.entities,
+                                            map_actions=True, feudal=feudal), decision)
         self.assertEqual(map_command(decision, snapshot, snapshot, (1304, 728)), 4)
         with self.assertRaisesRegex(ValueError, "目标离当前镜头"):
             map_command(decision, snapshot, replace(snapshot, entities={11: tree}), (1304, 728))
@@ -426,6 +435,53 @@ class ScoutTests(unittest.TestCase):
         self.assertEqual(visible["scout_berry_review"]["target_ids"], [77])
         compact = replace(revealed, view_scope="compact")
         self.assertIsNone(food_context(compact, [before, looked], [order], set())["scout_berry_review"])
+
+    def test_same_berries_keep_one_site_through_camera_arrival_and_new_visibility(self):
+        first = entity(77, "berries", food=125, position=(88.5, 164.5, 0))
+        other = entity(78, "berries", food=125, position=(89.5, 164.5, 0))
+        scout = entity(51, "scout", position=(93, 166, 0))
+        worker = entity(11, position=(94, 165, 0))
+        size = (1616, 909)
+        before = replace(sample(18, first, other, scout, worker), scout_berries={78: other, 77: first})
+        away = replace(sample(21, scout, worker), camera=(113, 175, 0), view_scope="full")
+        waypoint = {"left": [103, 167]}
+        food = food_context(away, [before], (), set(), camera_steps=waypoint)
+        report = resource_report(away, [before], set(), (), food, (), {}, waypoint)
+        site, = report["food"]["sites"]
+        self.assertEqual((site["site"], site["aliases"]), ("berries-77", ["S1", "berries-78"]))
+        for name in ("S1", "berries-77", "berries-78"):
+            camera = parse_decision(dict(action="camera", site=name), away.entities, map_actions=True, feudal=True,
+                                    survey_sites=[site], camera_steps=waypoint)
+            self.assertEqual(camera["site_destination"]["site"], "berries-77")
+        pending = update_pending_item({"pending_item": dict(status="active", purpose="找果丛",
+                                                           next_step="到浆果区核对", site="S1")}, None, [site])
+        self.assertEqual(pending["site_tile"], [89.5, 164.5])
+        self.assertEqual(pending_item_view(pending, [site])["site_observation"]["matched_site"], "berries-77")
+        stale = pending_item_view(dict(pending, site_tile=[150, 150]), [site])
+        self.assertEqual(stale["site_observation"]["state"], "reference_not_in_current_report")
+
+        order = dict(camera, sequence=1, game_s=22, camera_before=away.camera[:2])
+        partway = replace(away, game_s=23, camera=(*waypoint["left"], 0))
+        self.assertIsNone(food_context(partway, [before, away], [order], set())["scout_berry_review"])
+        arrived = replace(partway, game_s=26, camera=(89, 164, 0))
+        for current in (arrived, replace(arrived, game_s=28, entities={**arrived.entities, 77: first, 78: other})):
+            view = observe_turn(current, Image.new("RGB", size), [before, away], (), [order],
+                                feudal_trial=True, map_actions=True)
+            context = describe_feudal_turn(view, [before, away], [order], (), {}, None, post_feudal=False)
+            review = context.food["scout_berry_review"]
+            self.assertEqual(review["site"], "berries-77")
+            site, = context.allocation["resource_report"]["food"]["sites"]
+            self.assertIn("S1", site["aliases"])
+            if current is arrived:
+                self.assertEqual(review["target_ids"], [])
+                action = parse_decision(review["scout_action"], view.targets, map_actions=True, feudal=True)
+                self.assertEqual(map_command(action, current, current, size), SCOUT_MOVE)
+            else:
+                self.assertEqual(review["target_ids"], [77, 78])
+                build = dict(action="build", building="mill", actors=[11], site="S1", point=[92, 165])
+                decision = resolve_build_site(build, view.targets, current, size, {},
+                                              resource_report=context.allocation["resource_report"])
+                self.assertEqual(decision["site_grounding"]["site"], "berries-77")
 
     def test_feedback_waits_for_real_positions_and_counts_only_available_food_targets(self):
         scout = entity(51, "scout", position=(4, 4, 0))

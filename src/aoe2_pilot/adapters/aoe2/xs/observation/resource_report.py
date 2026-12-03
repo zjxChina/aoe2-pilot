@@ -7,7 +7,21 @@ from ..actions.building_space import finished_dropoffs
 from ..bridge.xs_bridge import LABELS, STOCK_BY_SOURCE
 from .food_transition import FOOD_KINDS
 from .game_observation import RESOURCE_QUANTITY, map_point_visible
+from .prompt_context import without_repeated_fields
 from .work_area import CAMERA_REACH_TILES, MIN_FOREST_TREES, WORK_AREAS, WORK_AREA_TILES, connected_trees
+
+
+def referenced_site(sites, reference):
+    """Resolve a current site name or a unique alias for the same resource group."""
+    if not isinstance(reference, str):
+        return None
+    aliases = {}
+    for row in sites:
+        if row["site"] == reference:
+            return row
+        if reference in row.get("aliases", ()):
+            aliases[row["site"]] = row
+    return next(iter(aliases.values())) if len(aliases) == 1 else None
 
 
 def mining_survey_feedback(view, report, commands):
@@ -34,13 +48,13 @@ def mining_survey_feedback(view, report, commands):
                         if other["site"] != name and other.get("camera_action")]
         if alternatives:
             feedback["other_sites"] = alternatives
-        if option := scout_mine_view(view, site["tile"], commands):
+        if option := scout_site_view(view, site["tile"], commands):
             feedback.update(option)
         return feedback
     return None
 
 
-def scout_mine_view(view, tile, commands):
+def scout_site_view(view, tile, commands):
     snapshot = view.snapshot
     scout = next(iter(snapshot.records("scout").values()), None)
     if scout is None:
@@ -61,7 +75,7 @@ def scout_mine_view(view, tile, commands):
                   and order["target"] == scout["id"]), None)
     if prior and dist(prior["point"], point) < 2 and snapshot.game_s - prior["game_s"] < 20:
         return dict(scout_state="recently_dispatched", scout_destination=prior["point"])
-    return dict(scout_action=dict(action="scout", target=scout["id"], point=point),
+    return dict(scout_action=dict(action="scout", target=scout["id"], point=list(point)),
                 scout_waypoint=point not in adjacent)
 
 
@@ -93,8 +107,11 @@ def dropoff_comparisons(report, work_areas, focus, *, resources=None, research_c
         area = work_areas.get(stock)
         sites = report[stock]["sites"]
         work = [delivery_comparison(item, sites) for item in (area, (area or {}).get("other_area")) if item]
-        alternatives = [dropoff_site_option(site) for site in sites if stock in focus and site.get("camera_action")
-                        and (not area or dist(site["tile"], area["tile"]) > WORK_AREA_TILES)]
+        alternatives = []
+        if area or stock in focus:
+            alternatives = [dropoff_site_option(site) for site in sites if site.get("camera_action")
+                            and (not area or dist(site["tile"], area["tile"]) > WORK_AREA_TILES)]
+            alternatives.sort(key=lambda site: site["last_seen_sources"] or 0, reverse=True)
         comparison = {}
         if stock in research_costs:
             cost = research_costs[stock]
@@ -151,7 +168,89 @@ def dropoff_site_option(site):
     return dict(site=site["site"], last_seen_sources=site.get("known_resources", site.get("bushes_seen")),
                 last_seen_remaining=site.get("last_seen_remaining"),
                 last_seen_game_s=(site.get("sighting_game_s") or [site.get("last_seen_game_s")])[-1],
-                **{key: site[key] for key in ("camera_action", "build_anchor") if site.get(key)})
+                **{key: site[key] for key in ("camera_action", "build_anchor", "nearest_dropoff", "toward") if site.get(key)})
+
+
+def dropoff_prompt_view(comparisons, report, work_areas):
+    """Link a comparison to sites and work areas already described in the same prompt."""
+    result = {}
+    for stock, comparison in comparisons.items():
+        sites = {site["site"]: site for site in report.get(stock, {}).get("sites", ())}
+        main = work_areas.get(stock) or {}
+        areas = {area["site"]: area for area in (main, main.get("other_area")) if area and area.get("site")}
+        summary = dict(comparison)
+        if "visible_sites" in comparison:
+            summary["visible_sites"] = []
+            for row in comparison["visible_sites"]:
+                site = sites.get(row["site"], {})
+                known = {key: site[key] for key in ("build_anchor", "current_target_count", "nearest_dropoff")
+                         if key in site}
+                if "current_remaining" in site:
+                    known["confirmed_remaining"] = site["current_remaining"]
+                summary["visible_sites"].append(without_repeated_fields(row, known))
+        if "can_recheck" in comparison:
+            keys = ("site", "last_seen_sources", "nearest_dropoff", "camera_action", "toward")
+            summary["can_recheck"] = [{key: row[key] for key in keys if key in row} for row in comparison["can_recheck"]]
+        if "current_delivery" in comparison:
+            summary["current_delivery"] = []
+            for row in comparison["current_delivery"]:
+                area = areas.get(row["work_site"])
+                known = delivery_comparison(area, ()) if area else {}
+                for key in ("work_site", "delivery_history", "nearest_other_dropoffs"):
+                    known.pop(key, None)
+                if comparison.get("can_recheck"):
+                    known.pop("dropoff", None)
+                    known.pop("distance_basis", None)
+                details = without_repeated_fields(row, known)
+                if candidate := details.get("nearby_resource_site"):
+                    details["nearby_resource_site"] = site_option_for_prompt(candidate, sites)
+                summary["current_delivery"].append(details)
+        result[stock] = summary
+    return result
+
+
+def site_option_for_prompt(option, sites):
+    site = sites.get(option["site"])
+    if site is None:
+        return option
+    repeated = dropoff_site_option(site)
+    repeated.pop("site")
+    return without_repeated_fields(option, repeated)
+
+
+def nearest_site_dropoff(point, dropoffs):
+    nearest = min(dropoffs, key=lambda row: dist(point, row["position"][:2]), default=None)
+    if nearest is not None:
+        return dict(id=nearest["id"], kind=nearest["kind"], straight_tiles=round(dist(point, nearest["position"][:2]), 1))
+    return None
+
+
+def merge_scouted_berries(sites, scout_sites, dropoffs):
+    """Keep one choice per berry group, using shared game object IDs as evidence."""
+    for scout in scout_sites:
+        aliases = {f"berries-{ident}" for ident in scout.get("source_ids", ())}
+        match = next((site for site in sites if aliases.intersection((site["site"], *site.get("aliases", ())))), None)
+        fresh = (scout["state"] == "unreviewed" or (scout.get("new_sighting_after_check")
+                                                    and not scout.get("currently_centered")))
+        if match is not None:
+            match["aliases"] = sorted(({scout["site"], *match.get("aliases", ())} | aliases) - {match["site"]})
+            match.setdefault("scout_alias_tiles", {})[scout["site"]] = list(scout["tile"])
+            if (fresh and match["state"] == "reviewed_no_current_target"
+                    and scout["last_seen_game_s"] > match["last_checked_game_s"]
+                    and (match["camera_reachable"] or match.get("toward"))):
+                match.update(state="recheck", camera_action=dict(action="camera", site=match["site"]))
+            continue
+        if scout["state"] == "visible":
+            continue
+        option = {key: value for key, value in scout.items() if key != "source_ids"}
+        option.update(resource_kind="berries", current_target_count=0, current_remaining=None)
+        if aliases:
+            option["aliases"] = sorted(aliases)
+        if nearest := nearest_site_dropoff(scout["tile"], dropoffs):
+            option["nearest_dropoff"] = nearest
+        if fresh and (scout["camera_reachable"] or scout.get("toward")):
+            option["camera_action"] = dict(action="camera", site=scout["site"])
+        sites.append(option)
 
 
 def resource_report(snapshot, samples, current_targets, descriptions, food, farm_targets, work_areas, camera_steps):
@@ -169,16 +268,11 @@ def resource_report(snapshot, samples, current_targets, descriptions, food, farm
     food_sites = [site for kind in FOOD_KINDS
                   for site in observed_sites(snapshot, kind, known[kind], current_targets, camera_steps, full_views)
                   if kind == "berries" or site.get("camera_action")]
-    for site in food["scout_berry_sites"]:
-        option = dict(site, resource_kind="berries")
-        if (site["state"] == "unreviewed" or (site.get("new_sighting_after_check")
-                                              and not site.get("currently_centered"))):
-            option["camera_action"] = dict(action="camera", site=site["site"])
-        food_sites.append(option)
+    if scout_sites := food["scout_berry_sites"]:
+        merge_scouted_berries(food_sites, scout_sites, finished_dropoffs(snapshot, "food"))
     report = {"food": dict(**food["food_choices"], farms_open_in_view=len(farm_targets),
                            farms_in_construction=states["under_construction"], farms_occupied=states["occupied"],
-                           sites=food_sites,
-                           last_seen_berry_sites=food["berry_sites"])}
+                           sites=food_sites)}
     for kind in other_stocks:
         report[kind] = dict(sites=observed_sites(snapshot, kind, known[kind], current_targets, camera_steps, full_views))
     for kind, area in work_areas.items():
@@ -226,7 +320,6 @@ def observed_sites(snapshot, kind, last_seen, current_targets, camera_steps, ful
         tag = f"{prefix}-{anchor}"
         reachable = all(abs(a - b) <= CAMERA_REACH_TILES for a, b in zip(point, snapshot.camera))
         can_recheck = reachable or bool(camera_steps)
-        nearest = min(dropoffs, key=lambda row: dist(point, row["position"][:2]), default=None)
         times = [last_seen[ident][0] for ident in group]
         site = dict(site=tag, tile=list(point), resource_kind=kind, camera_reachable=reachable, known_resources=len(group),
                     last_seen_remaining=sum(objects[ident][quantity] for ident in group),
@@ -234,9 +327,10 @@ def observed_sites(snapshot, kind, last_seen, current_targets, camera_steps, ful
                     current_remaining=sum(snapshot.entities[ident][quantity] for ident in visible) if visible else None)
         if kind in ("gold", "stone"):
             site["historical_mine_ids"] = sorted(group)
-        if nearest is not None:
-            site["nearest_dropoff"] = dict(id=nearest["id"], kind=nearest["kind"],
-                                            straight_tiles=round(dist(point, nearest["position"][:2]), 1))
+        elif kind == "berries" and len(group) > 1:
+            site["aliases"] = [f"berries-{ident}" for ident in sorted(group - {anchor})]
+        if nearest := nearest_site_dropoff(point, dropoffs):
+            site["nearest_dropoff"] = nearest
         if not reachable and camera_steps:
             site["toward"] = min(camera_steps, key=lambda direction: dist(point, camera_steps[direction]))
         if visible:

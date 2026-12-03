@@ -1,8 +1,9 @@
 import json
 import time
-from dataclasses import replace
+from contextlib import redirect_stdout
+from dataclasses import asdict, replace
 from functools import partial
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -11,14 +12,18 @@ from unittest.mock import Mock, patch
 
 from PIL import Image
 
+from aoe2_pilot.adapters.aoe2.knowledge import read_card
 from aoe2_pilot.adapters.aoe2.xs.actions.action_feedback import ActionCheckError
-from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import WORK_ACTIONS_GUIDE
+from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import WORK_ACTIONS_GUIDE, parse_decision
 from aoe2_pilot.adapters.aoe2.xs.observation.production import town_center_production
+from aoe2_pilot.adapters.aoe2.xs.observation.prompt_context import DROPOFF_COMPARISON_GUIDE, GAME_ACTIONS_GUIDE
+from aoe2_pilot.adapters.aoe2.xs.observation.task_result import read_task_result
 from aoe2_pilot.adapters.aoe2.xs.runtime.runner import play
 from aoe2_pilot.adapters.aoe2.xs.trials.early_economy import EARLY_ECONOMY, evaluate_early_economy, lesson_progress
+from aoe2_pilot.adapters.aoe2.xs.trials.records import append, audit
 from aoe2_pilot.adapters.aoe2.xs.trials.task_mode import (
-    Objective, TaskProfile, action_options, actions_for_tasks, building_progress, matched_tasks, task_progress,
-    task_training_progress,
+    Objective, TaskProfile, action_options, actions_for_tasks, building_progress, evaluate_tasks, matched_tasks,
+    task_progress, task_training_progress,
 )
 from xs_fixtures import entity, sample
 
@@ -60,6 +65,74 @@ class EarlyEconomyTests(TestCase):
         self.assertIsNone(evidence["medal_awarded"])
         self.assertEqual(evidence["lesson_progress"]["bronze_time_left_game_s"], 0)
         self.assertIsNone(evidence["lesson_progress"]["highest_tier_by_time"])
+        task = evaluate_tasks(EARLY_ECONOMY, [queued, completed], [])
+        self.assertEqual(task["scenario_result"], {"status": "unknown"})
+        self.assertTrue(task["player_age"]["feudal_observed"])
+        self.assertEqual(task["player_age"]["first_feudal_game_s"], 781)
+
+    def test_task_runner_records_official_victory_when_xs_stops_during_research(self):
+        center = entity(10, "town_center")
+        workers = [entity(ident) for ident in range(100, 121)]
+        complete_building = dict(build_points=35, required_points=35, hit_points=660, max_hit_points=660)
+        mill = dict(entity(20, "mill"), **complete_building)
+        camp = dict(entity(30, "lumber_camp"), **complete_building)
+        stocked = replace(sample(1046, center, mill, camp, *workers, food=515), age=0)
+        last = replace(stocked, game_s=1070, food=70, feudal_state=2)
+        collector = Mock(token=42)
+        collector.samples.return_value = [stocked, last]
+        collector.request_view.side_effect = [last, TimeoutError("No full observation from the XS listener")]
+        collector.wait.side_effect = TimeoutError
+        model = Mock()
+        model.ask.return_value = dict(action="observe", wait_for=[dict(event="research_state_changed", target="feudal")])
+        window = SimpleNamespace(handle=1, process_id=2, process="aoe2", title="fixture",
+                                 client_origin=(0, 0), client_size=(800, 600), foreground=True)
+
+        def capture(*_, **__):
+            return (SimpleNamespace(frame_id="fixture"), Image.new("RGB", (800, 600)),
+                    None, None, None, SimpleNamespace(window=window))
+
+        with (TemporaryDirectory() as tmp,
+              patch("aoe2_pilot.adapters.aoe2.live_capture.capture_window", side_effect=capture),
+              patch("aoe2_pilot.adapters.windows.capture.WindowCapture") as resolver,
+              patch("aoe2_pilot.adapters.aoe2.xs.observation.task_result.read_text_lines",
+                    return_value=("您 获 胜 了！",)) as read_banner):
+            resolver.return_value.resolve.return_value = window
+            output = Path(tmp)
+            args = SimpleNamespace(build_dropoffs=False, feudal=False, task_mode=True, output=output, profile=output,
+                                   turns=2, model_seconds=4, map="early-economy")
+            result = play(args, collector, model, stocked, time.monotonic() + 30,
+                          initial=set(stocked.records("worker")))
+            self.assertTrue((output / "task-result.jpg").is_file())
+            self.assertEqual(read_banner.call_count, 1)
+            self.assertEqual(read_banner.call_args.args[0].size, (600, 160))
+            for item in (stocked, last):
+                append(output / "telemetry.jsonl", asdict(item))
+            (output / "result.json").write_text(json.dumps(result), encoding="utf-8")
+            with redirect_stdout(StringIO()) as stdout:
+                self.assertEqual(audit(output, task_mode=True), 0)
+            self.assertEqual(json.loads(stdout.getvalue()), result["evidence"])
+
+        model.ask.assert_called_once()
+        self.assertEqual(result["status"], "task_victory")
+        self.assertIn("No full observation", result["runner_stop_reason"])
+        evidence = result["evidence"]
+        self.assertTrue(evidence["verified"])
+        self.assertFalse(evidence["xs_objectives_observed"])
+        self.assertEqual(evidence["scenario_result"]["status"], "victory")
+        self.assertEqual(evidence["player_age"], dict(last_observed_age=0, observed_game_s=1070,
+                                                       feudal_observed=False, first_feudal_game_s=None,
+                                                       feudal_research_state="researching"))
+
+    def test_result_banner_requires_an_unambiguous_heading(self):
+        image = Image.new("RGB", (800, 600))
+        with (TemporaryDirectory() as tmp,
+              patch("aoe2_pilot.adapters.aoe2.xs.observation.task_result.read_text_lines") as read_lines):
+            read_lines.return_value = ("完成这些任务，您获胜了！",)
+            self.assertIsNone(read_task_result(image, Path(tmp)))
+            read_lines.return_value = ("您 获 胜 了！", "You have been defeated!")
+            self.assertIsNone(read_task_result(image, Path(tmp)))
+            read_lines.return_value = ("您 已 经 输 了！",)
+            self.assertEqual(read_task_result(image, Path(tmp))["status"], "defeat")
 
     def test_accepted_queue_covers_villager_objective_before_any_new_birth(self):
         center = entity(10, "town_center")
@@ -86,31 +159,44 @@ class EarlyEconomyTests(TestCase):
         progress = task_progress(EARLY_ECONOMY, frame, [])
         self.assertEqual(progress["remaining_tasks"], ["stockpile_food", "feudal"])
         actions = actions_for_tasks(EARLY_ECONOMY, progress["remaining_tasks"])
-        self.assertEqual(matched_tasks(actions, {"action": "build", "building": "farm"}, {}),
-                         ["stockpile_food", "feudal"])
+        for kind in ("farm", "mill", "lumber_camp"):
+            self.assertEqual(matched_tasks(actions, dict(action="build", building=kind)),
+                             ["stockpile_food", "feudal"])
+        wood_only = actions_for_tasks(EARLY_ECONOMY, ["lumber_camp"])
+        with self.assertRaisesRegex(ActionCheckError, "未匹配"):
+            matched_tasks(wood_only, dict(action="build", building="mill"))
         for request in ({"action": "build", "building": "barracks"}, {"action": "train"}):
             with self.assertRaisesRegex(ActionCheckError, "未匹配"):
-                matched_tasks(actions, request, {})
+                matched_tasks(actions, request)
 
         farm = dict(entity(90, "farm"), build_points=10, required_points=15)
-        self.assertEqual(matched_tasks(actions, dict(action="continue_build", target="P90"), {90: farm}),
-                         ["stockpile_food", "feudal"])
+        continuation = parse_decision(dict(action="continue_build", target="P90", actors=[100]),
+                                      {**frame.entities, 90: farm}, feudal=True, map_actions=True)
+        self.assertEqual(matched_tasks(actions, continuation), ["stockpile_food", "feudal"])
+        farm_targets = {**frame.entities, 90: dict(farm, build_points=15)}
+        gather = parse_decision(dict(action="gather", target="P90", actors=[100]), farm_targets,
+                                feudal=True, map_actions=True, farm_targets=("P90",))
+        assignment = parse_decision(dict(action="assign_farm", target=90, actor=100), farm_targets,
+                                    feudal=True, map_actions=True, farm_targets=("P90",))
+        self.assertEqual(assignment, gather)
+        self.assertEqual(matched_tasks(actions, assignment), ["stockpile_food", "feudal"])
         offered = action_options(actions, [dict(kind="farm", tag="P90"), dict(kind="barracks", tag="A91")])
         construction = [item for item in offered if item["action"] in ("continue_build", "build")]
-        self.assertEqual([(item["action"], item.get("target")) for item in construction],
-                         [("continue_build", "P90"), ("build", None)])
+        self.assertEqual({(item["action"], item["subject"], item.get("target")) for item in construction},
+                         {("continue_build", "farm", "P90"), ("build", "farm", None),
+                          ("build", "mill", None), ("build", "lumber_camp", None)})
 
         profile = TaskProfile("训练营地", objectives=(
             Objective("barracks", "建造兵营", partial(building_progress, kind="barracks"), (("build", "barracks"),)),
-        ), resources=("wood",))
+        ))
         progress = task_progress(profile, frame, [])
         allowed = actions_for_tasks(profile, progress["remaining_tasks"])
-        self.assertEqual(matched_tasks(allowed, {"action": "build", "building": "barracks"}, {}), ["barracks"])
+        self.assertEqual(matched_tasks(allowed, {"action": "build", "building": "barracks"}), ["barracks"])
 
     def test_task_runner_sends_fresh_progress_and_blocks_an_unmatched_action(self):
         workers = [entity(ident) for ident in range(11, 14)]
         center = entity(10, "town_center", position=(20, 20, 0))
-        first = replace(sample(8, center, *workers, food=200), camera=(20, 20, 0),
+        first = replace(sample(8, center, *workers, food=200, wood=220), camera=(20, 20, 0),
                         age=0, feudal_state=0, created=3, farm_available=True)
         second = replace(first, game_s=37, food=210)
         collector = Mock(token=42)
@@ -125,9 +211,14 @@ class EarlyEconomyTests(TestCase):
 
         collector.samples.side_effect = lambda: list(history)
         collector.request_view.side_effect = request_view
+        collector.wait.side_effect = TimeoutError
         model = Mock()
-        model.ask.side_effect = [dict(action="build", building="barracks", actors=[11], site="view"),
-                                 dict(action="observe")]
+        lookup = dict(action="consult_knowledge", question="浆果离基地远，怎么选交付点？", cards=["resource-dropoff"])
+        batch = dict(action="batch", actions=[
+            dict(action="gather", target="G99", actors=[11], resource="gold"),
+            dict(action="build", building="barracks", actors=[11], site="view"),
+        ])
+        model.ask.side_effect = [lookup, batch, dict(action="observe", wait_for=[dict(event="resource_income", resource="food")])]
         window = SimpleNamespace(handle=1, process_id=2, process="aoe2", title="fixture",
                                  client_origin=(0, 0), client_size=(800, 600), foreground=True)
 
@@ -137,6 +228,7 @@ class EarlyEconomyTests(TestCase):
 
         with (TemporaryDirectory() as tmp,
               patch("aoe2_pilot.adapters.aoe2.live_capture.capture_window", side_effect=capture),
+              patch("aoe2_pilot.adapters.aoe2.xs.observation.task_result.read_text_lines", return_value=()),
               patch("aoe2_pilot.adapters.windows.capture.WindowCapture") as resolver):
             resolver.return_value.resolve.return_value = window
             output = Path(tmp)
@@ -148,24 +240,46 @@ class EarlyEconomyTests(TestCase):
         self.assertEqual(result["status"], "turn_budget")
         self.assertEqual(result["trial"], "task")
         self.assertEqual(result["commands"], [])
-        self.assertEqual(model.ask.call_count, 2)
-        feedback = next(row for row in events if row.get("event") == "action_feedback")
-        self.assertEqual((feedback["reason_code"], feedback["delivery"]),
-                         ("action_not_matched_to_task", "not_sent"))
-        self.assertIn("action_not_matched_to_task", model.ask.call_args_list[1].kwargs["prompt"])
+        self.assertEqual(result["model_requests"]["attempted"], 3)
+        calls = model.ask.call_args_list
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(len({call.kwargs["system_prompt"] for call in calls}), 1)
+        check = next(row for row in events if row.get("event") == "knowledge_lookup")
+        self.assertEqual((check["turn"], check["status"]), (1, "loaded"))
+        self.assertEqual(check["plan"], dict(question=lookup["question"], cards=lookup["cards"]))
+        card = read_card("resource-dropoff.md")
+        self.assertNotIn(card, calls[0].kwargs["prompt"])
+        self.assertEqual(calls[0].kwargs["images"], calls[1].kwargs["images"])
+        self.assertTrue(all(call.kwargs["prompt"].count(card) == 1 for call in calls[1:]))
+        local_wait = next(row for row in events if row.get("event") == "observe_wait")
+        self.assertEqual((local_wait["turn"], local_wait["status"]), (2, "timeout"))
+        self.assertEqual(local_wait["wait_for"], [dict(event="resource_income", resource="food")])
+        stale, unmatched = (row for row in events if row.get("event") == "action_feedback")
+        self.assertEqual((stale["stage"], stale["reason_code"], stale["delivery"]), ("parse", "invalid_target", "not_sent"))
+        self.assertEqual((unmatched["stage"], unmatched["reason_code"], unmatched["delivery"]),
+                         ("task_match", "action_not_matched_to_task", "not_sent"))
+        self.assertEqual(unmatched["applied_parameters"]["building"], "barracks")
+        self.assertIn("invalid_target", calls[2].kwargs["prompt"])
+        self.assertIn("action_not_matched_to_task", calls[2].kwargs["prompt"])
         observations = [row for row in events if row.get("event") == "task_observation"]
-        for call, observation, food, clock in zip(model.ask.call_args_list, observations, (200, 210), (8, 37), strict=True):
+        for call, observation, food, clock in zip(calls[1:], observations, (200, 210), (8, 37), strict=True):
             request = call.kwargs
             progress = observation["task_progress"]
             self.assertEqual(observation["staffing_review_state"]["previous"]["game_s"], clock)
-            comparison = observation["resource_comparison"]["resources"]["food"]
+            comparison = observation["resource_allocation"]["comparison"]["resources"]["food"]
             self.assertEqual((comparison["stockpile_target"], comparison["stockpile_shortfall"]), (500, 500 - food))
             self.assertIn("唯一目标是完成游戏右侧任务栏列出的任务", request["system_prompt"])
             self.assertIn("原版教学建议", request["system_prompt"])
             self.assertIn(WORK_ACTIONS_GUIDE, request["system_prompt"])
+            self.assertIn(GAME_ACTIONS_GUIDE, request["system_prompt"])
+            self.assertIn(DROPOFF_COMPARISON_GUIDE, request["system_prompt"])
+            self.assertIn('"action":"consult_knowledge"', request["system_prompt"])
             self.assertIn("# 按当前任务分配村民", request["system_prompt"])
+            self.assertIn(json.dumps(observation["task_labels"], ensure_ascii=False), request["system_prompt"])
             self.assertNotIn("唯一目标：升到封建时代", request["system_prompt"])
-            self.assertNotIn('"building_progress"', request["prompt"])
+            self.assertNotIn('"task_labels"', request["prompt"])
+            self.assertIn('"building_progress"', request["prompt"])
+            self.assertIn("building_progress 是常规前置参考", request["system_prompt"])
             self.assertIn('"task_training_progress"', request["prompt"])
             self.assertIn('"food_continuity"', request["prompt"])
             self.assertIn('"dropoff_sites": ["T10"]', request["prompt"])

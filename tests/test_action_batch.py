@@ -163,10 +163,11 @@ class ActionBatchTests(TestCase):
             resolver.return_value.resolve.return_value = window
             output = Path(tmp)
             args = SimpleNamespace(build_dropoffs=False, castle=False, feudal=True, output=output, profile=output,
-                                   turns=2, model_seconds=4, map="arena")
+                                   turns=3, max_model_requests=2, model_seconds=4, map="arena")
             result = play(args, collector, model, first, time.monotonic() + 30, initial={30, 31})
             events = [json.loads(line) for line in (output / "actions.jsonl").read_text(encoding="utf-8").splitlines()]
-        self.assertEqual(result["status"], "turn_budget")
+        self.assertEqual(result["status"], "model_request_budget")
+        self.assertEqual(result["model_requests"], dict(attempted=2, limit=2))
         publish.assert_called_once()
         self.assertEqual([command["action"] for command in result["commands"]], ["train"])
         failure, skip, train = [row for row in events if row.get("event") == "action_feedback"]

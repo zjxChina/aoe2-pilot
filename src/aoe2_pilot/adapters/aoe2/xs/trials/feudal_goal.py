@@ -15,7 +15,11 @@ from ..observation.economy_knowledge import KNOWLEDGE_DIRECTORY
 from ..observation.food_transition import FOOD_CONTINUITY_GUIDE, INDEPENDENT_FOOD_GUIDE
 from ..observation.game_observation import owned_building_status, scout_feedback
 from ..observation.production import TRAINING_QUEUE_GUIDE, pending_villager_births, town_center_production
+from ..observation.prompt_context import (
+    DROPOFF_COMPARISON_GUIDE, GAME_ACTIONS_GUIDE, OBSERVATION_GUIDE, action_summary_for_prompt, objects_for_prompt,
+)
 from ..observation.resource_ledger import planned_building_budget
+from ..observation.resource_report import dropoff_prompt_view
 from ..observation.site_review import SITE_REVIEW_PROTOCOL, site_review_feedback
 
 
@@ -28,35 +32,9 @@ GOAL = """你是游戏 Agent，操作《帝国时代 II：决定版》蓝方。�
 城镇中心研发封建时代的费用见 costs。研发能否下令以游戏报告的状态和实际库存为准。completed 和 under_construction 记录建筑进度。"""
 ECONOMY_GOAL = "你是游戏 Agent，操作《帝国时代 II：决定版》蓝方。继续发展基地，让村民持续工作、资源持续入库，为下一阶段发展做准备。"
 RESEARCH_TOOL = ('\n{"action":"research_feudal","target":城镇中心编号,"reason":"依据"}。target 从本轮 town_center_production.centers 取 tag 或 id。'
-                 'research_available 为 true 时才可尝试，游戏正常扣费和计时。')
-TOOLS = """\n每轮只返回一个JSON对象。action 是本轮请求执行的操作，reason 用一句话解释同一个决定，批次内逐项适用。决定等待时用 observe；以后再做的事可写进待办，由你在后续轮次决定是否下令。工具：
-需要连续操作时，可提交 {"action":"batch","actions":[一到三条完整动作]}，按你给的顺序逐条发令。每轮只处理前三条，超出的动作会逐条反馈为未发送。同一个村民或斥候本批只分配一次。如果某项以本批前面的指令被接受为前提，在这项写 "depends_on":[1]（引用本批前序动作，从 1 开始，可写多个）。前项被拒、未发送或部分执行时，跳过依赖它的动作，独立动作仍可执行。若决定依赖已有人接手、施工完工、出生或研发结果，先用新观察核实，接受回执只表示指令获接受。camera 只能是本轮执行的最后一条；需要去新视野继续的事项写入待办。observe、auto_scout 和取消村民单独提交。
-{"action":"build","building":"mill","actors":[一名村民ID],"point":[地图X,地图Y],"reason":"依据"}。建筑可选 mill、lumber_camp、mining_camp、house、barracks、farm。资源建筑的服务区见下一条。木材费用见 costs.building_wood。用原图选空地，用标注图白色十字确认中心坐标，允许半格。build 改变施工者的工作。房屋与资源营地占2×2格，兵营和农田3×3格。
-伐木场、采矿营地、磨坊须用本轮 resource_id 或 site 绑定要服务的资源区，即使用作升级前置也需要绑定。伐木场要确认连片树林，单株或不相连的散树可继续采集，但不能当作林区绑定。采矿营地可绑定当前矿点及其所在矿区。site 可用 resource_report 的区域编号或本轮工作区 F1、F2、W1、gold、stone。工作区编号会随分工变化，继续建设前要核对实际区域。可同时给 point 自选落点，也可省略 point 让工具找空地。只知道历史位置时先回查或补视野。磨坊若用于在周围发展农田，可给 point、site:null 和 unbound_purpose:"farm_area"，在 reason 写明准备在哪里造田，先复核周围空间和已有交粮点。
-委托选址可用 search_radius 指定 6 到 17 格的搜索范围，或用 allow_farther_resource_site:true 取消近资源边缘的优先排序。仍可直接给 point 手选。搜索反馈包含范围、占地筛掉的候选数及近期未见地基的记录。
-住房和兵营可以省略 point，用 site:"view" 在当前视野找空地，或用 site:[地图X,地图Y] 指定大致区域。工具先比较对已观察到的采食活动的影响，再比较施工距离与周边空间。要优先保留潜在田区，可设置 preserve_farm_space:true。也可自行指定 point。
-{"action":"train","target":城镇中心编号,"reason":"依据"}。target 从本轮 town_center_production.centers 取 tag 或 id。preflight_blockers 列出当前人口或食物限制，空列表表示这两项已满足。accepted_pending_birth_at_least 是已接受但尚未核对到出生的订单下界，0 表示目前没有这类证据，null 表示采样不足。player_births_since_last_training_receipt 是收到该城镇中心最近一条训练回执后，己方全局观察到的出生数量。
-{"action":"research","technology":科技键,"target":建筑编号,"reason":"依据"}。可选经济科技，从本轮 economic_research 中状态为 ready 且 affordable 的项目选择科技和 targets。城镇中心的科技、出村、升时代共用队列，各资源建筑使用自己的队列。用途可查 economic-research。
-{"action":"camera","target":本轮实体ID,"reason":"依据"}。己方城镇中心 T 可从远处直接回看。也可用 point 选地图白十字，或从 camera_steps 选 direction。回查可用 {"action":"camera","site":"S1","reason":"回看浆果"}，site 也接受本轮实体 ID。W1 是当前伐木区，F1 是当前采食区。远处工作区会先接近一段，last_camera 记录原目的地。换过去后用新画面判断能做什么。
-{"action":"auto_scout","target":己方开局斥候ID,"reason":"依据"}。开局有斥候时优先开启一次游戏自带的自动侦察，之后经营基地。已开启时让它独立探路，无需重复发送。
-{"action":"bring_livestock","actors":[家畜编号],"point":[地图X,地图Y],"reason":"依据"}。从 owned_livestock 选 1 到 4 只已归己方且仍活着的家畜。可把斥候找到的羊送到城镇中心或磨坊旁的空地，point 用当前画面内的地面坐标。
-{"action":"scout","target":己方斥候ID,"point":[地图X,地图Y],"reason":"想探的方向"}。E 是斥候。在当前白色网格选一处可行走地面，可以朝相邻未探明区域前进。切镜头时按基地、固定资源区或地图方向查看，斥候单独行动。
-派工和建造按村民实际位置选目标。直线超过34格时，先评估是否值得转场，确认后可附 allow_long_travel:true 并写明用途。
-{"action":"observe","reason":"等待什么或重新核对什么"}
-任一动作可附 "food_plan":{"purpose":"待解决的食物问题","next_step":"你打算接下来做什么","review_when":"什么变化后回来核对"}。可附 planned_buildings 列出自己计划中尚未下令的建筑，下一轮按本局费用合计。只在需要跨轮续做时填写或更新；省略保留原计划，null 表示你决定结束。临时动作可与计划并存。
-本轮有明确的跨轮后续安排时，把它写在顶层 "pending_items":[{"status":"active","purpose":"要解决的问题","next_step":"下一步或回查条件","site":"可选的资源区编号"}]，尤其是切镜头后才能做的事。最多保留三条。新事项省略 id，同一目的用已有 id 更新。顶层 reason 可作为多条更新的共同理由，个别事项可以写自己的 reason。暂缓用 deferred，确认完成用 completed，放弃用 closed。省略某事项会保留它。可以一边执行其他动作一边更新待办。
-若要跨轮补某类采集人手，可在待办附 "staffing_intent":{"expected_resource":"food","actors":[]}。资源可选 food、wood、gold、stone。尚未选人时 actors 留空，选定后填你决定的村民编号。staffing_intent_review 对照期望岗位与已观察的实际岗位。可修改期望、人选或暂缓，更新时附 reason。临时岗位可沿用 temporary_work，期待的后续岗位仍保留。待办完成由你明确提交。staffing_intent 可设为 null 清除。
-如果你决定先临时安排一批村民，等目标资源可派工后再考虑改派，可在对应待办附 "temporary_work":{"actors":[你选的村民编号],"resource":"wood","review_resource":"gold"}。资源可选 food、wood、gold、stone。把回查条件写在 next_step，限定区域时用 site 指定要回看的区域。待办已满时可更新已有事项，或先明确关闭旧事项。temporary_work_review 同时给出这些人的实际岗位与本轮可选目标。targets_visible 只表示看到可派工目标，是否调人、调哪些人仍由你决定。要删除这项临时安排，可更新该待办并把 temporary_work 设为 null。
-如果你决定等指定村民交完这趟再考虑改派，可在待办附 "after_delivery":{"actors":[村民编号],"resource":"food"}。after_delivery_review 按人报告已核对到的交付，是否改派由你决定。设为 null 可清除这个回查条件。
-W树、B浆果、F家畜、D猎物、G金矿、S石矿、V村民、T城镇中心、L伐木场、M磨坊、C采矿场、H住房、A兵营、P农田、E斥候。可对 D 使用 gather。hunt_with_retaliation_risk 中的活猎物会反击，普通采集命令会直接接近目标。资源只能使用当前列表里的编号。根据新画面和状态区分已发送、已施工、已完成。
-workforce 的 stalled_ids 是连续约20游戏秒无目标、无携带、位置未明显改变的村民，即使游戏 idle 为 false 也值得核对，改派时用 reassign。村民的 current_job 记录当前资源目标、携带量和已能辨认的返回状态。农田的 uncertain 表示可能有人在交粮或返回。回执的 work_reassignment 并列记录改派前的工作和已复核的新目标，last_seen_source 是旧来源的上次观察。农田变化以随后 current_farm_states 的观察为准。研发期间仍可继续经营。
-按用途选址。建交付点先选接下来要持续采的林区、食物区或矿区，再比较是否需要新建筑。城镇中心收四种资源，采矿营地收金和石。可以先回查成片资源。农田靠交粮点。其他建筑选址时，先看完整占地和周围间隙，给村民往返城镇中心、交付点和工作区留出通路。距离为直线格数。"""
+                 'research_available 为 true 时才可尝试，游戏正常扣费和计时。'
+                 'research_conditions 中的 building_progress 是常规前置参考，关卡的完成条件见本关任务。')
 
-CANCEL_TOOL = (
-    '\n{"action":"cancel_villager","target":城镇中心编号,"reason":"依据"}。'
-    '只可用本轮 town_center_production.cancel_villager_target，尝试取消一个已识别的村民训练项。'
-    '结果不明时先重新观察。'
-)
 
 ECONOMY_GUIDE = (
     "\n经济观察。把费用、队列和自己的计划与四种资源的库存、已观察到的近期收支一起看。"
@@ -82,6 +60,30 @@ ECONOMY_GUIDE = (
 )
 
 
+OPENING_OBSERVATION_GUIDE = (
+    "\nvisible_resource_stats 统计本轮可见对象与余量，边缘可能只看见一部分。visible_resource_choices 计本轮列出的可选编号。"
+    "view_activity 给出镜头到最近城镇中心的格数和附近工作人数。若要回基地可按 town_center 的编号切镜头。"
+    "\n工作区按村民的目标汇总。assigned_count 含已分派且目标可定位的人，on_site_worker_ids 已在资源附近，"
+    "off_site_worker_ids 可含赶路和交付。outside_main_worker_ids 是主区以外的人，moved_workers 记录位置明显变化。"
+    "other_area 是主区以外最大的一组。current_resource_ids 和 current_resource_remaining 是本轮确认的对象及余量。"
+    "confirmed_delivery 是已观察到的交付，nearest_dropoff 是就近估算，两者距离均为直线格数。"
+    "mining_areas 分列金矿与石矿，carried_units 是未交的量，returning_worker_ids 已观察到交付目标。"
+    "\nobserved_span_game_s 是首末两次获证之间的游戏秒数，nearest_other_dropoffs 是其他最近的完工交付点。"
+    "visible_sites、nearby_resource_site 和 can_recheck 中用 site 指向 resource_report 对应资源的 sites。"
+    "nearby_resource_site 和 can_recheck 提供可回查的资源区。"
+    "简略引用可在那里查余量、历史观察、交付点、build_anchor 及 camera_action。"
+    "可用当前 site 委托为该资源区选址，位置以工具结果为准。"
+    "浆果的亲眼所见和斥候记录汇总在 food.sites，同一片地点可有旧编号。"
+)
+
+
+def opening_tool_instructions(*, research=RESEARCH_TOOL, army=""):
+    return (GAME_ACTIONS_GUIDE + WORK_ACTIONS_GUIDE + "\n" + FOUNDATION_TOOL + "\n" + TRAINING_QUEUE_GUIDE + "\n"
+            + FOOD_CONTINUITY_GUIDE + INDEPENDENT_FOOD_GUIDE + SITE_REVIEW_PROTOCOL
+            + research + army + ECONOMY_GUIDE + KNOWLEDGE_DIRECTORY
+            + OBSERVATION_GUIDE + DROPOFF_COMPARISON_GUIDE + OPENING_OBSERVATION_GUIDE)
+
+
 def opening_instructions(*, post_feudal=False, castle_trial=False, army_trial=False, army_after_castle=True):
     army = ARMY_TOOLS if army_trial else ""
     if castle_trial:
@@ -93,9 +95,7 @@ def opening_instructions(*, post_feudal=False, castle_trial=False, army_trial=Fa
         goal, research = ECONOMY_GOAL, ""
     else:
         goal, research = GOAL, RESEARCH_TOOL
-    return (goal + TOOLS + WORK_ACTIONS_GUIDE + "\n" + FOUNDATION_TOOL + "\n" + TRAINING_QUEUE_GUIDE + "\n"
-            + FOOD_CONTINUITY_GUIDE + INDEPENDENT_FOOD_GUIDE + SITE_REVIEW_PROTOCOL
-            + research + army + CANCEL_TOOL + ECONOMY_GUIDE + KNOWLEDGE_DIRECTORY)
+    return goal + opening_tool_instructions(research=research, army=army)
 
 
 def upcoming_research_costs(snapshot, *, post_feudal, castle_trial):
@@ -335,9 +335,10 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
         economy["foundations"] = foundations
     if farm_targets:
         context["farm_targets"] = farm_targets
+    recent_farms = economy.get("staffing", {}).get("farm_jobs", {}).get("recent_builds", ())
     if food_plan is not None:
         economy["food_plan"] = food_plan
-        if recent_farms := economy.get("staffing", {}).get("farm_jobs", {}).get("recent_builds"):
+        if recent_farms:
             economy["recent_farm_progress"] = recent_farms
             economy["staffing"] = dict(economy["staffing"], farm_jobs={
                 key: value for key, value in economy["staffing"]["farm_jobs"].items() if key != "recent_builds"
@@ -365,58 +366,14 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
                 feedback += "已见磨坊在建。"
             elif last_site and last_site["state"] == "no_foundation_seen":
                 feedback += f"上次记录的磨坊落点 {last_site['point']} 尚未出现地基。"
-    if placements:
-        feedback += ("\n放置反馈：sent_pending 表示已发出待核对，no_foundation_seen 表示等过一段时间仍未见地基。"
-                     "foundation_seen 表示看到地基，completed 表示完工；资源建筑有 delivery 才确认有村民实际交付。"
-                     "action_id、sequence 对应这处落点最近一笔调用；builder_other_structure_id 表示建造者的当前目标是另一座建筑。"
-                     "红叉标出画面内这类旧落点。nearby_visible_resources 是下令时锚点周围的可采目标数。")
-    if resource_search is not None:
-        feedback += ("\nresource_search 记录最近各镜头实际列出的资源；某类缺省只表示该次视野没有可操作候选。"
-                     "largest_wood_group 是可见树锚点周围最大的可采树组。"
-                     "last_view_intent 是你上次换镜头或派斥候时写的原话。请结合当前结果决定继续、改目标或结束。"
-                     "也可用 search_for 指明资源类型。省略会沿用已有类型，设为 null 可清除。"
-                     "intent.current_candidates 为零且目标仍值得找时，可选近期没看到的邻区，或安排斥候去探。"
-                     "旧结果用于找位置，派工仍用当前画面的编号。")
-    if resource_stats is not None:
-        feedback += ("\nvisible_resource_stats 是当前画面可见的对象数和剩余量；"
-                     "画面边缘可能只看到一部分。visible_resource_choices 则是本轮列出的可选编号数。")
-    if view_activity is not None:
-        feedback += ("\nview_activity 是当前镜头离最近城镇中心的格数及附近工作村民数。"
-                     "换镜头只改变视野。需要在基地活动区施工时，可以按 town_center 的编号切回。")
-    if wood_area is not None or food_area is not None or mining_areas:
-        feedback += ("\n工作区根据村民的目标汇总。assigned_count 包含已分派、目标可定位的人数，"
-                     "on_site_worker_ids 是已到目标资源附近的人；off_site_worker_ids 包含仍在路上或外出交付的人。"
-                     "派工回执及岗位目标可先于到达和采集，实际交付见 confirmed_delivery。"
-                     "outside_main_worker_ids 是主区以外的人手，moved_workers 记录本轮确认位置明显变化的人。"
-                     "other_area 是主区外人数最多的一组，可用其本轮 site 切镜头或委托选址。"
-                     "current_resource_ids 和 current_resource_remaining 给出区内本轮确认的对象和剩余量。"
-                     "confirmed_delivery 是实际观察到的交木，nearest_dropoff 是几何估计，均使用直线格数。"
-                     "confirmed_delivery 对食物表示观察到的交粮。回查用区域的 site。"
-                     "有多名工人持续远途交付时，可以核对他们还会在该处工作多久，再决定就地补交付建筑、调整分工或暂缓。")
     if wood_area and wood_area.get("estimated_tile"):
         feedback += ("\nW1 的位置来自伐木工实际装木的位置，当前还没有确认树木和空地。"
                      "若这批村民会在远处继续伐木，可以回看 W1，再决定补伐木场、换伐木区或维持当前安排。")
-    if mining_areas:
-        feedback += ("\nmining_areas 分开记录金矿和石矿。worker_ids 是该矿区的人手，carried_units 是已经采到仍在身上的量，"
-                     "returning_worker_ids 已观察到交付目标，confirmed_delivery 是实际入库。可用区域的 site 回看。"
-                     "派工的人数和是否就近建营地，结合下一笔明确支出、现有库存和交付距离决定。")
-    if food_transition and food_transition.get("scout_berry_sites") and not available["berries"]:
-        feedback += ("\nscout_berry_sites 给出斥候曾发现地点和上次核对时间。"
-                     "历史地点只用于回想位置。有 camera_action 的地点可回查，派工需当前资源编号。")
-    if action_failures:
-        feedback += ("\n近期失败是当时的回执。not_sent 表示命令未发送，game_rejected 表示游戏已收到但拒绝执行。"
-                     "重新尝试前，请根据当前观察核对失败条件是否已经改变。")
     instructions = opening_instructions(post_feudal=post_feudal, castle_trial=castle_trial) if include_instructions else ""
     allocation_text = "\n当前调配表：" + json.dumps(economy, ensure_ascii=False)
     decision_focus = ""
     if comparison := (allocation or {}).get("comparison"):
-        decision_focus += ("\n分工前先把各资源库存和自己接下来的开销对照，再决定增派、改派或维持。"
-                           "库存倍数只与这段时间已确认的支出相比。缺少确认支出时没有倍数，计划费用只计已明确的部分。"
-                           "existing_work 是已有岗位和证据，source_unconfirmed 表示当前来源未确认。"
-                           "available_target_count 只计本轮可下新命令的目标。切走镜头后目标可为零，已有采集仍可继续。"
-                           "余量只统计本次观察到的对象，null 表示未确认。携带量和最近交付记录各是独立证据。"
-                           "还要增派时，可评估开放新岗位、补视野或另找来源。"
-                           "\n资源与岗位对照：" + json.dumps(comparison, ensure_ascii=False))
+        decision_focus += "\n资源与岗位对照：" + json.dumps(comparison, ensure_ascii=False)
     if staffing_review:
         training_note = ("训练理由是近期记录，无法逐单对应新生村民。"
                          if "training_wait" in staffing_review else "")
@@ -483,7 +440,11 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
     review = (food_transition or {}).get("scout_berry_review")
     if review and review["state"] == "no_current_target":
         decision_focus += (f"\n镜头已到达浆果回查点 {review['site']}，这一帧该处没有可派工的浆果 ID。"
-                           "再次选择同一位置不会扩大视野。可以等斥候带来新信息、换地点或回基地。")
+                           "再次选择同一位置不会扩大视野。可继续查看其他资源区或用 farm_jobs 的回看动作核对田区。")
+        if scout_action := review.get("scout_action"):
+            decision_focus += "可派斥候向这里补视野。" + json.dumps(scout_action, ensure_ascii=False)
+        elif review.get("scout_state") == "recently_dispatched":
+            decision_focus += "斥候刚收到向这里探路的命令，视野还待更新。"
     if mining_survey:
         when = "镜头已到达矿区，这一帧" if mining_survey["currently_centered"] else "最近一次到达矿区时"
         resource = "金矿" if mining_survey["resource"] == "gold" else "石矿"
@@ -493,27 +454,12 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
                                "scout_waypoint 为 true 表示先朝矿区走一段。")
         decision_focus += "也可以另找一处。\n" + json.dumps(mining_survey, ensure_ascii=False)
     if dropoff_comparisons:
-        decision_focus += ("\n分别判断升级库存和已有工人的交付安排。research_budget 只核对当前未支付的升级费用。"
-                           "库存够用时，仍可单独评估现有工人会在该区工作多久、现在往哪里交、"
-                           "以及建新交付点的花费和其他木材用途，再决定维持、建造或另行安排。"
-                           "visible_sites 也列出还没有人开采的当前资源区、已确认余量和最近的兼容交付点。"
-                           "如决定新建，可用该项的 building 和 site 委托选址，具体落点以选址结果为准。"
-                           "current_delivery 区分本区已到场人数和已分配人数。交付距离是直线估计，"
-                           "observed_delivery 有交付记录，nearest_estimate 只表示最近的交付点。"
-                           "delivery_history 按建筑统计本区现有人手在最近采样窗口内获证的交付。"
-                           "observed_span_game_s 是首末两次获证之间的游戏秒数。"
-                           "nearest_other_dropoffs 是其余最近的已完工兼容交付点。"
-                           "余量为 null 表示未确认。nearby_resource_site 和 can_recheck 提供可回查的资源区；"
-                           "历史余量只能作线索，有 camera_action 时可以切镜头复看。\n"
-                           + json.dumps(dropoff_comparisons, ensure_ascii=False))
+        delivery = dropoff_prompt_view(dropoff_comparisons, economy.get("resource_report", {}),
+                                       {"wood": wood_area, "food": food_area, **(mining_areas or {})})
+        decision_focus += "\n交付点比较：" + json.dumps(delivery, ensure_ascii=False)
     if action_summary:
-        decision_focus += ("\n近期行动简报。receipt_status 是游戏回执，observed 是后续观察。"
-                           "结果未知时先看现场。采集请求因旧编号未发送、并附 camera_action 时，"
-                           "可选择回查该矿区，再从新画面的 current_targets 选编号。"
-                           "建造反馈的 resource_options 是当时的备选服务区。可用备选区或反馈所附的 camera_action 回查，再依据新画面选址。\n"
-                           "farm_options 是找不到田位后已核对的其他范围、交粮点或回查动作。"
-                           "当前状态和回执较旧记录更新时，请按新证据改变安排。\n"
-                           + json.dumps(action_summary, ensure_ascii=False))
+        actions = action_summary_for_prompt(action_summary, placements, recent_farms)
+        decision_focus += "\n近期行动简报\n" + json.dumps(actions, ensure_ascii=False)
     return (instructions + decision_focus + allocation_text + knowledge + feedback
             + "\n当前状态：" + json.dumps(context, ensure_ascii=False)
-            + "\n当前对象：" + json.dumps(targets, ensure_ascii=False))
+            + "\n当前对象：" + json.dumps(objects_for_prompt(targets), ensure_ascii=False))

@@ -16,7 +16,7 @@ class ActionCheckError(ValueError):
         self.details = details
 
 
-def record_action_feedback(recent, log, turn, frame_id, observed, request, facts_from_snapshot, *, current, stage,
+def record_action_feedback(recent, log, turn, frame_id, observed, request, facts_for_action, *, current, stage,
                            reason_code, message, decision=None, delivery="not_sent", receipt_status="not_applicable",
                            receipt_code=None, receipt_game_s=None, sequence=None, effect=None, details=None,
                            action_id=None):
@@ -26,7 +26,7 @@ def record_action_feedback(recent, log, turn, frame_id, observed, request, facts
     result = dict(turn=turn, frame=frame_id, observation_game_s=observed.game_s, view_request=observed.view_request,
                   game_s=current.game_s, action=resolved.get("action", request["action"]), requested_target=request.get("target"),
                   target=resolved.get("target"), stage=stage, reason_code=reason_code, message=message,
-                  delivery=delivery, receipt_status=receipt_status, facts=facts_from_snapshot(current))
+                  delivery=delivery, receipt_status=receipt_status, facts=facts_for_action(resolved or request, current))
     if result["action"] != request["action"]:
         result["requested_action"] = request["action"]
     for name, source in (("requested_parameters", request), ("applied_parameters", resolved)):

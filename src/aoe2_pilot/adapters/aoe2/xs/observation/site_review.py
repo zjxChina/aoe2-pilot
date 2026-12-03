@@ -3,6 +3,10 @@
 from ..bridge.xs_bridge import RESOURCES
 
 
+RESOURCE_NAMES = {"food": "食物", "livestock": "家畜", "hunt": "猎物", "berries": "浆果", "farm": "农田",
+                  "wood": "木材", "gold": "黄金", "stone": "石料"}
+
+
 SITE_REVIEW_PROTOCOL = ("\naccept_site_tradeoff:true 和 reason 是对经复核的同一建造提案明确接受取舍的参数，"
                         "仅在该提案允许确认时生效。")
 
@@ -31,17 +35,17 @@ CHECKS = {
 }
 
 
-def resource_area_text(group):
+def resource_area_text(group, site=None):
     remaining = group.get("remaining")
     amount = "余量未确认" if remaining is None else f"剩余 {remaining:g}"
     workers = group.get("workers_on_sources")
     work = f"，有 {workers} 名村民已到目标资源附近" if workers is not None else ""
     scope = " 区域完整性尚未确认。" if group.get("region") else ""
-    names = {"livestock": "家畜", "hunt": "猎物", "berries": "浆果", "farm": "农田"}
-    sources = "、".join(f"{names[kind]} {count}" for kind, count in group.get("source_kinds", {}).items()
-                       if kind in names)
+    sources = "、".join(f"{RESOURCE_NAMES.get(kind, kind)} {count}"
+                       for kind, count in group.get("source_kinds", {}).items())
     types = f"实际绑定 {sources}。" if sources else ""
-    return f"拟服务区本次确认 {group['count']} 个资源对象，{amount}{work}。{types}{scope}"
+    label = f"拟服务区 {site} " if site else "拟服务区"
+    return f"{label}本次确认 {group['count']} 个资源对象，{amount}{work}。{types}{scope}"
 
 
 def dropoff_distance_text(group):
@@ -53,7 +57,11 @@ def dropoff_distance_text(group):
         references = "、".join(f"{row['kind']} {row['id']}" for row in group.get("existing_dropoffs", ()))
         distance = f"现有交付点 {references} 对同片资源为 {existing} 格，{new}"
         reduction = existing - group["median_tiles"]
-        distance += f"，直线距离中位数减少 {reduction:.1f} 格" if reduction > 0 else "，直线距离中位数没有改善"
+        if reduction:
+            change = "减少" if reduction > 0 else "增加"
+            distance += f"，直线距离中位数{change} {abs(reduction):.1f} 格"
+        else:
+            distance += "，直线距离中位数相同"
     return f"{distance}。"
 
 
@@ -71,14 +79,24 @@ def site_options_text(options):
         current = option.get("build_anchor")
         if current and option.get("current_target_count") is not None:
             quantity = option.get("current_remaining")
-            observed = f"本轮确认 {option['current_target_count']} 个"
+            observed = f"记录时确认 {option['current_target_count']} 个"
             if quantity is not None:
-                observed += f"、当前可见余量 {quantity:g}"
+                observed += f"、可见余量 {quantity:g}"
             prior += "，" + observed
-        control = f"当轮可用 resource_id {current}" if current else ""
+        if (dropoff := option.get("nearest_dropoff")) and (tiles := dropoff.get("straight_tiles")) is not None:
+            prior += f"，资源区到已知交付点 {dropoff['kind']} {dropoff['id']} 约 {tiles:g} 格直线距离"
+        control = f"记录时可用 resource_id {current}" if current else ""
         if option.get("camera_action"):
+            if not current and not option.get("current_target_count"):
+                prior += "，当前可采编号和余量待确认"
             control += ("，也" if control else "") + f'可用 {{"action":"camera","site":"{option["site"]}"}} 回查'
-        lines.append(f"{option['site']}（{option['stock']}）{prior}，{control}")
+            if direction := option.get("toward"):
+                directions = {"up": "上", "down": "下", "left": "左", "right": "右"}
+                control += f"，先向{directions[direction]}接近"
+        kind = option.get("resource_kind")
+        resource_name = RESOURCE_NAMES.get(kind, kind) if kind else option["stock"]
+        action = f"，{control}" if control else ""
+        lines.append(f"{option['site']}（{resource_name}）{prior}{action}。")
     return "\n".join(lines)
 
 
@@ -89,7 +107,8 @@ def site_review_feedback(review):
     lines = [f"待复核的落点是 {building} {review['point']}。尚未发送建造指令。"]
     group = review.get("site_resource")
     if group:
-        lines.append(resource_area_text(group))
+        site = (review.get("site_grounding") or {}).get("site")
+        lines.append(resource_area_text(group, site))
         if history := group.get("area_history"):
             lines.append("该服务区的历史观察。\n" + site_options_text([dict(history, stock=group["stock"])]))
     elif review.get("unbound_purpose"):

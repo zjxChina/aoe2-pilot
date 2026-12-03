@@ -1,6 +1,7 @@
 """Exercise work continuity without a game, a model, or XS input."""
 
 from dataclasses import replace
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -9,11 +10,14 @@ from unittest.mock import Mock, patch
 
 from PIL import Image
 
+from aoe2_pilot.adapters.aoe2.xs.actions.action_feedback import ActionCheckError
+from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
 from aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch import command_from, dispatch_command
+from aoe2_pilot.adapters.aoe2.xs.actions.map_action_checks import map_command
 from aoe2_pilot.adapters.aoe2.xs.observation.action_evidence import observed_action_feedback, recent_action_summary
 from aoe2_pilot.adapters.aoe2.xs.observation.farm_work import farm_assignments
 from aoe2_pilot.adapters.aoe2.xs.observation.pending_item import pending_item_view, update_pending_items
-from aoe2_pilot.adapters.aoe2.xs.observation.turn_observation import observe_turn
+from aoe2_pilot.adapters.aoe2.xs.observation.turn_observation import describe_feudal_turn, observe_turn, prepare_opening_prompt
 from aoe2_pilot.adapters.aoe2.xs.observation.work_continuity import accepted_reassignment, reassignment_review
 
 from xs_fixtures import entity, sample
@@ -35,7 +39,8 @@ class WorkContinuityTests(unittest.TestCase):
         view = observe_turn(current, Image.new("RGB", (800, 600)), [prior], {1, 2}, (),
                             feudal_trial=True, map_actions=True)
         jobs = {row["id"]: row["current_job"] for row in view.descriptions if row["kind"] == "worker"}
-        self.assertEqual(jobs[1], dict(kind="farm", target="P30", phase="assigned", carrying={"food": 6}))
+        self.assertEqual(jobs[1], dict(kind="farm", target="P30", phase="assigned", carrying={"food": 6},
+                                       farm_would_open_if_reassigned=True))
         self.assertEqual(jobs[2], dict(kind="livestock", target="F60", phase="returning_to_dropoff",
                                        carrying={"food": 9}))
 
@@ -79,6 +84,96 @@ class WorkContinuityTests(unittest.TestCase):
         first_receipt = dict(turn=9, work_reassignment=vacancy)
         self.assertEqual(accepted_reassignment(move, [first_receipt], 9)["batch_accepted_expected_vacancy_delta"], 1)
         self.assertEqual(accepted_reassignment(move, [first_receipt], 10)["batch_accepted_expected_vacancy_delta"], 0)
+
+    def test_farm_build_keeps_original_job_through_construction_and_refill(self):
+        old = farm(50)
+        other = dict(farm(51), position=(9.5, 4.5, 0))
+        builder = entity(11, target=50, action=609)
+        peer = entity(12, target=51, action=609)
+        before = sample(100, old, other, builder, peer)
+        order = dict(action="build", building="farm", target=50, actors=[11], reassign=True,
+                     point=[5.5, 9.5], turn=8, sequence=1, action_id="8.1", game_s=101)
+        review = reassignment_review(order, before, before, (before,))
+        self.assertEqual(review["previous_jobs"][0]["target"], "P50")
+        self.assertEqual(review["farms_vacated_if_applied"], [50])
+        self.assertEqual(review["food_workers_before"], 2)
+        accepted = dict(order, work_reassignment=accepted_reassignment(review, [], 8))
+        new = dict(farm(52), position=(5.5, 9.5, 0))
+        working = dict(builder, target=52, action=609)
+        construction = sample(103, old, other, peer, dict(builder, target=52, action=602, order=702),
+                              dict(new, build_points=3, hit_points=96))
+        completed = sample(118, old, other, peer, working, new)
+        refilled = sample(121, old, other, peer, working, new, entity(13, target=50, action=609))
+        image = Image.new("RGB", (1616, 909))
+        with TemporaryDirectory() as tmp:
+            log = Path(tmp) / "actions.jsonl"
+            for current, samples, state, old_state, net, command in (
+                (construction, (before,), "foundation_seen", "open", -1, accepted),
+                (completed, (before, construction), "completed", "open", 0, order),
+                (refilled, (before, construction, completed), "completed", "occupied", 1, accepted),
+            ):
+                with self.subTest(game_s=current.game_s):
+                    commands = (command,)
+                    view = observe_turn(current, image, samples, (), commands, feudal_trial=True, map_actions=True)
+                    context = describe_feudal_turn(view, samples, commands, (), {}, None, post_feudal=False)
+                    prompt = prepare_opening_prompt(
+                        view, context, {}, commands, None, action_failures=(), auto_scout_result=None,
+                        resource_views=(), search_intent=None, pending_site_review=None, food_plan=None,
+                        last_model_choice=None, post_feudal=False, log=log, turn=9, samples=samples)[0]
+                    economy = json.loads(next(line.split("：", 1)[1] for line in prompt.splitlines()
+                                              if line.startswith("当前调配表：")))
+                    build, = economy["staffing"]["farm_jobs"]["recent_builds"]
+                    feedback = build["work_reassignment"]
+                    self.assertEqual((build["state"], build["builder_id"], build["structure_id"]), (state, 11, 52))
+                    self.assertEqual(feedback["current_farm_states"], {"50": old_state})
+                    self.assertEqual(feedback["food_workers_net_change"], net)
+                    self.assertEqual(prompt.count('"work_reassignment":'), 1)
+
+    def test_house_reassignment_reports_vacated_farm_and_camera_to_return(self):
+        center = entity(40, "town_center", position=(35, 35, 0))
+        old = dict(farm(50), position=(39.5, 35.5, 0))
+        worker = entity(11, target=50, action=609, food=8, position=(39.5, 35.5, 0))
+        builder = dict(worker, target=51, action=602, order=702)
+        house = dict(entity(51, "house", position=(35, 42, 0)), build_points=6,
+                     required_points=15, hit_points=200, max_hit_points=550)
+        before = replace(sample(100, center, old, worker), camera=(35, 35, 0), farm_available=True)
+        after = replace(sample(103, center, old, builder, house), camera=(56, 36, 0), farm_available=True)
+        request = dict(action="build", building="house", point=[35, 42], actors=[11], reassign=True)
+        order = dict(parse_decision(request, before.entities, map_actions=True, feudal=True),
+                     turn=8, sequence=1, game_s=101)
+        observed = reassignment_review(order, before, before, [before])
+        self.assertEqual((observed["farms_vacated_if_applied"], observed["food_workers_before"]), ([50], 1))
+        receipt = dict(turn=8, sequence=1, game_s=101, action="build", receipt_status="accepted",
+                       delivery="sent", effect="awaiting_build_observation")
+        idle = entity(12)
+        after = replace(after, entities={**after.entities, 12: idle})
+        image = Image.new("RGB", (1616, 909))
+        for current in (after, replace(after, game_s=110, camera=(35, 35, 0))):
+            view = observe_turn(current, image, [before], (), [order], feudal_trial=True, map_actions=True)
+            context = describe_feudal_turn(view, [before], [order], (), {}, None, post_feudal=False)
+            feedback, = observed_action_feedback(view, context, [order], [receipt], samples=[before])
+            result = feedback["details"]["work_reassignment"]
+            self.assertEqual(result["current_farm_states"], {50: "open"})
+            self.assertEqual((result["food_workers_before"], result["food_workers_now"]), (1, 0))
+            jobs = context.allocation["staffing"]["farm_jobs"]
+            build = jobs["new_farm"]
+            if current is after:
+                self.assertEqual(context.farm_targets, ())
+                self.assertEqual(build["dropoff_sites"], [])
+                self.assertEqual(build["sites_to_recheck"][0]["site"], "T40")
+                self.assertEqual(jobs["open_farms_to_recheck"][0]["site"], "P50")
+                for site in (build["sites_to_recheck"][0], jobs["open_farms_to_recheck"][0]):
+                    camera = parse_decision(site["camera_action"], view.targets, map_actions=True, feudal=True)
+                    self.assertEqual(map_command(camera, current, current, image.size), 4)
+                with self.assertRaises(ActionCheckError) as rejected:
+                    parse_decision(dict(action="gather", target="P50", actors=[12]), view.targets, feudal=True,
+                                   farm_targets=context.farm_targets, farm_states=view.farm_states)
+                self.assertEqual(rejected.exception.reason_code, "farm_outside_view")
+            else:
+                self.assertEqual(context.farm_targets, ("P50",))
+                self.assertEqual(build["dropoff_sites"], ["T40"])
+                self.assertNotIn("open_farms_to_recheck", jobs)
+                self.assertNotIn("sites_to_recheck", build)
 
     def test_reassignment_compares_last_seen_carcass_and_fresh_live_target(self):
         previous = dict(entity(50, "hunt", food=73), predator=True, life_state="dead")

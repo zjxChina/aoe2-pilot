@@ -19,9 +19,12 @@ from ..observation.economy_knowledge import knowledge_choice
 from ..observation.action_evidence import action_facts
 from ..observation.work_continuity import reassignment_review
 from ..trials.smoke_trial import evaluate, smoke_prompt
+from ..trials.task_mode import evaluate_tasks
 from ..trials.task_profiles import selected_task_profile
 from .knowledge_decision import KnowledgeDecision
 from .action_batch import StepResult, action_id, decision_actions, run_batch
+from .model_requests import ModelRequestBudget
+from .observe_wait import OBSERVE_WAIT_SECONDS, read_wait_conditions, wait_for_observation
 
 
 def window_matches(first, current):
@@ -56,7 +59,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
     from ..actions.auto_scout import enable_auto_scout
     from ..trials.build_goal import build_prompt, pending_dropoffs
     from ..trials.army_goal import evaluate_army
-    from ..trials.task_mode import actions_for_tasks, evaluate_tasks, matched_tasks, task_progress
+    from ..trials.task_mode import actions_for_tasks, matched_tasks, task_progress
     from ..actions.map_action_checks import (
         build_site_review, needs_site_review, refresh_dropoff_review, same_service_area, site_context,
     )
@@ -71,11 +74,13 @@ def play(args, collector, model, initial_snapshot, deadline, *,
     from ..observation.game_observation import update_resource_search_intent
     from ..observation.pending_item import pending_sites, update_pending_items
     from ..observation.staffing_review import StaffingReview
-    from ..observation.task_observation import prepare_task_turn, task_instructions, tutorial_panel
+    from ..observation.task_observation import task_instructions, tutorial_panel
+    from ..observation.task_result import observe_task_result
     from ..trials.placement_feedback import pending_duplicate, placement_constraints
-    from ..observation.turn_observation import describe_feudal_turn, observe_turn, prepare_feudal_prompt, prepare_model_images
+    from ..observation.turn_observation import describe_feudal_turn, observe_turn, prepare_model_images, prepare_opening_prompt
 
     clock = SystemClock()
+    requests = ModelRequestBudget(model, getattr(args, "max_model_requests", None))
     building_trial = args.build_dropoffs
     army_trial = getattr(args, "first_army", False)
     castle_trial = army_trial or getattr(args, "castle", False)
@@ -111,6 +116,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                   else evaluate_castle if castle_trial else evaluate_feudal)
         instructions = opening_instructions(post_feudal=post_feudal, castle_trial=castle_trial,
                                             army_trial=army_trial, army_after_castle=army_after_castle)
+    if feudal_trial:
         knowledge_decision = KnowledgeDecision(load_economy_knowledge(), knowledge_plan,
                                                instructions=instructions, pinned_cards=(BASE_ECONOMY_CARD,))
     assessments = None
@@ -128,7 +134,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
 
     def recorder(request, ident):
         return partial(record_action_feedback, action_feedback, log, turn, frame.frame_id,
-                       observed, request, partial(action_facts, request), action_id=ident)
+                       observed, request, action_facts, action_id=ident)
 
     def skip_step(request, ident, reason, *, dependencies=()):
         message = ("前序依赖未获完整接受，未尝试该动作。" if dependencies
@@ -165,10 +171,6 @@ def play(args, collector, model, initial_snapshot, deadline, *,
             require_current_view(observed, current)
             if time.monotonic() >= deadline or (post_feudal and current.game_s >= economy_end):
                 raise ActionCheckError("time_budget", "本局执行预算已用完。")
-            if task_profile is not None:
-                remaining_tasks = task_progress(task_profile, current, action_samples)["remaining_tasks"]
-                allowed = actions_for_tasks(task_profile, remaining_tasks)
-                metadata["matched_tasks"] = matched_tasks(allowed, request, view.targets)
             placements = economy_observation.placements if feudal_trial else ()
             construction = ()
             if feudal_trial and name == "build":
@@ -176,7 +178,6 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                 placements = placement_constraints(placements, (site for site in sites if site["state"] == "sent_pending"),
                                                    sent)
                 construction = placement_constraints((), sites, sent)
-            if feudal_trial:
                 decision = resolve_build_site(request, view.targets, observed, view.capture_size,
                                               economy_observation.work_areas, placements, samples=samples,
                                               farm_failures=farm_failures,
@@ -192,6 +193,10 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                                           farm_targets=economy_observation.farm_targets if feudal_trial else (),
                                           farm_states=view.farm_states,
                                           camera_steps=view.look_options)
+            if task_profile is not None:
+                remaining_tasks = task_progress(task_profile, current, action_samples)["remaining_tasks"]
+                allowed = actions_for_tasks(task_profile, remaining_tasks)
+                metadata["matched_tasks"] = matched_tasks(allowed, decision)
             acknowledge_staffing_review()
             decision["action_id"] = ident
             if decision.get("remaining_actors"):
@@ -204,8 +209,18 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                     search_intent = declared
                     append(log, dict(event="resource_search_intent", turn=turn, game_s=observed.game_s, intent=search_intent))
             if name == "observe":
+                conditions = read_wait_conditions(request.get("wait_for"), observed)
+                if conditions:
+                    decision["wait_for"] = conditions
                 append(log, dict(metadata, decision=decision))
-                time.sleep(1)
+                remaining = max(0, deadline - time.monotonic())
+                if conditions:
+                    started = time.monotonic()
+                    result = wait_for_observation(collector, observed, conditions, min(OBSERVE_WAIT_SECONDS, remaining))
+                    append(log, dict(event="observe_wait", turn=turn, game_s=observed.game_s, wait_for=conditions,
+                                     elapsed_s=round(time.monotonic() - started, 3), **result))
+                else:
+                    time.sleep(min(1, remaining))
                 return StepResult("not_applicable")
             if name == "auto_scout":
                 if not (auto_scout_result and auto_scout_result["status"] == "sent_unconfirmed"
@@ -308,8 +323,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                     decision["site_review_accepted"] = review["checks"]
                 elif review:
                     decision["site_advice"] = review["checks"]
-            work_reassignment = (reassignment_review(decision, current, observed, samples)
-                                 if feudal_trial and decision["action"] == "gather" else None)
+            work_reassignment = reassignment_review(decision, current, observed, samples) if feudal_trial else None
             require_current_view(observed, collector.samples()[-1])
             check_window()
             if time.monotonic() >= deadline or (post_feudal and collector.samples()[-1].game_s >= economy_end):
@@ -376,6 +390,9 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                                       for kind in ("lumber_camp", "mill", "mining_camp")):
                 stop = "all_dropoffs_verified"
                 break
+            if requests.exhausted:
+                stop = "model_request_budget"
+                break
             observed = collector.request_view(timeout=min(VIEW_RESPONSE_TIMEOUT, remaining - 2))
             frame, image, _, _, _, captured = capture_window(args, clock, handle=game_window.handle if game_window else None)
             if game_window is None:
@@ -425,18 +442,8 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                                      game_s=observed.game_s, result=auto_scout_result))
                     # The click may change the UI and unit positions. Always use a new frame for the model.
                     continue
-            if task_profile is not None:
-                prompt, resource_views, task_state = prepare_task_turn(
-                    task_profile, view, economy_observation, samples, commands, action_feedback=action_feedback,
-                    decision_reasons=decision_reasons, resource_views=resource_views, search_intent=search_intent,
-                    pending_items=pending_items, pending_feedback=pending_feedback, food_plan=food_plan,
-                    site_review=pending_site_review, site_review_updates=site_review_updates, previous_error=previous_error,
-                    staffing_review=staffing_review, turn=turn)
-                append(log, dict(event="task_observation", turn=turn, game_s=observed.game_s,
-                                 **task_state, staffing_review_state=staffing_review.state(),
-                                 **{f"{resource}_area": area for resource, area in economy_observation.work_areas.items()}))
-            elif feudal_trial:
-                prompt, resource_views, cards = prepare_feudal_prompt(
+            if feudal_trial:
+                prompt, resource_views, cards = prepare_opening_prompt(
                     view, economy_observation, evidence, commands, previous_error,
                     action_failures=action_failures, auto_scout_result=auto_scout_result, resource_views=resource_views,
                     search_intent=search_intent, pending_site_review=pending_site_review, food_plan=food_plan,
@@ -445,7 +452,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                     knowledge_plan=knowledge_decision.plan, action_feedback=list(action_feedback),
                     decision_reasons=list(decision_reasons), pending_items=pending_items,
                     pending_feedback=pending_feedback, site_review_updates=site_review_updates, samples=samples,
-                    staffing_review=staffing_review)
+                    staffing_review=staffing_review, task_profile=task_profile)
                 last_model_choice = None
             elif building_trial:
                 prompt = build_prompt(observed, commands, evidence, view.descriptions, previous_error,
@@ -470,20 +477,20 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                 def record(event):
                     append(log, dict(turn=turn, game_s=observed.game_s, **event))
 
-                if task_profile is not None:
-                    answer = model.ask(images=images, prompt=prompt, timeout_seconds=model_budget,
-                                       system_prompt=instructions, record_usage=record)
-                elif feudal_trial:
+                if feudal_trial:
                     answer = knowledge_decision.ask(
-                        model, images=images, prompt=prompt, cards=cards, deadline=requested + model_budget,
+                        requests, images=images, prompt=prompt, cards=cards, deadline=requested + model_budget,
                         record=record)
                 else:
-                    answer = model.ask(images=images, prompt=prompt, timeout_seconds=model_budget, record_usage=record)
+                    answer = requests.ask(images=images, prompt=prompt, timeout_seconds=model_budget, record_usage=record)
                 model_timeouts = 0
             except (ValueError, RuntimeError, TimeoutError) as error:
                 previous_error = f"{type(error).__name__}: {error}"
                 append(log, dict(turn=turn, frame=frame.frame_id, game_s=observed.game_s, answer=answer,
                                  elapsed_s=round(time.monotonic() - requested, 3), error=previous_error))
+                if getattr(error, "code", None) == "model_request_budget":
+                    stop = "model_request_budget"
+                    break
                 if getattr(error, "code", None) == "api_rejected":
                     stop = previous_error
                     break
@@ -550,7 +557,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
             if end_run:
                 break
         else:
-            stop = "turn_budget"
+            stop = "model_request_budget" if requests.exhausted else "turn_budget"
     except Exception as error:
         stop = f"{type(error).__name__}: {error}"
 
@@ -559,13 +566,26 @@ def play(args, collector, model, initial_snapshot, deadline, *,
     evidence = (evaluate_economy(samples, commands, economy_start, args.post_feudal_game_seconds)
                 if post_feudal else assess(samples, commands))
     completed = evidence["run_status"] == "completed" if post_feudal else evidence["verified"]
-    if completed and game_window is not None:
+    task_stop = {}
+    final_image = None
+    if task_profile is not None and game_window is not None:
+        final_image, outcome = observe_task_result(
+            output, partial(capture_window, args, clock, handle=game_window.handle),
+            partial(window_matches, game_window))
+        evidence = evaluate_tasks(task_profile, samples, commands, scenario_result=outcome)
+        if outcome["status"] != "unknown":
+            append(log, dict(event="task_result_observed", result=outcome, last_xs_game_s=current.game_s,
+                             runner_stop_reason=stop))
+            task_stop["runner_stop_reason"] = stop
+            stop = f"task_{outcome['status']}"
+    if completed and game_window is not None and not task_stop:
         try:
-            _, final_image, *_ = capture_window(args, clock, handle=game_window.handle)
-            filename = "post-feudal-final.jpg" if post_feudal else "verified.jpg"
-            if task_profile is not None:
-                filename = "task-objectives.jpg"
-            final_image.save(output / filename, quality=85)
+            if task_profile is None:
+                _, final_image, *_ = capture_window(args, clock, handle=game_window.handle)
+            if final_image is not None:
+                filename = ("task-objectives.jpg" if task_profile is not None
+                            else "post-feudal-final.jpg" if post_feudal else "verified.jpg")
+                final_image.save(output / filename, quality=85)
         except Exception as error:
             append(log, {"final_screenshot_error": str(error)})
         if post_feudal:
@@ -576,14 +596,15 @@ def play(args, collector, model, initial_snapshot, deadline, *,
              else "first_army" if army_trial else "castle" if castle_trial
              else "feudal" if feudal_trial else "build_dropoffs" if building_trial else "opening")
     return dict(status=stop, evidence=evidence, commands=commands, trial=trial, scene=OPENING_SCENES[args.map],
-                assessments=assessments,
-                initial=asdict(initial_snapshot), final=asdict(current), sample_count=len(samples))
+                assessments=assessments, model_requests=dict(attempted=requests.attempted, limit=requests.limit),
+                initial=asdict(initial_snapshot), final=asdict(current), sample_count=len(samples), **task_stop)
 
 
 def run(args, *, model_factory=None):
     if not getattr(args, "confirm_offline_single_player", False):
         raise ValueError("XS live execution requires offline single-player confirmation")
     scene = OPENING_SCENES[getattr(args, "map", "arena")]
+    task_profile = selected_task_profile(args)
     continue_economy = getattr(args, "post_feudal_game_seconds", None) is not None
     if continue_economy and (not args.resume or not args.feudal or args.post_feudal_game_seconds <= 0):
         raise ValueError("Post-Feudal economy requires a resumed Feudal trial and a positive duration")
@@ -631,7 +652,7 @@ def run(args, *, model_factory=None):
                                                           last_sequence=confirmed["sequence"]))
             else:
                 first = collector.wait(lambda sample: sample.civ > 0, timeout=args.listen_wait)
-            initial = starting_workers(first, feudal=args.feudal and selected_task_profile(args) is None,
+            initial = starting_workers(first, feudal=args.feudal and task_profile is None,
                                        expected_civ=args.civ_id)
             army_trial = getattr(args, "first_army", False)
             if (army_trial or getattr(args, "castle", False)) and (first.age not in (0, 1) or first.castle_state is None):
@@ -656,8 +677,12 @@ def run(args, *, model_factory=None):
                           pending_feedback=pending_feedback, staffing_review_history=staffing_review_history,
                           army_after_castle=army_after_castle)
     except Exception as error:
-        evidence = (dict(run_status="incomplete", goal_status="unverified") if continue_economy
-                    else {"verified": False})
+        if continue_economy:
+            evidence = dict(run_status="incomplete", goal_status="unverified")
+        elif task_profile is not None:
+            evidence = evaluate_tasks(task_profile, (), ())
+        else:
+            evidence = {"verified": False}
         result = {"status": f"{type(error).__name__}: {error}", "evidence": evidence}
     finally:
         model.close()
@@ -670,8 +695,9 @@ def run(args, *, model_factory=None):
     else:
         output_name = "resume-error.json" if args.resume and "trial" not in result else "result.json"
     (args.output / output_name).write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(json.dumps({"output": str(args.output), "status": result["status"],
-                      "evidence": result["evidence"]}, ensure_ascii=True))
+    printed = {key: result[key] for key in ("status", "runner_stop_reason", "evidence", "model_requests", "model_usage")
+               if key in result}
+    print(json.dumps(dict(output=str(args.output), **printed), ensure_ascii=True))
     evidence = result["evidence"]
     completed = evidence["run_status"] == "completed" if continue_economy else evidence["verified"]
     return 0 if completed else 1

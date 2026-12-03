@@ -4,6 +4,7 @@ from unittest.mock import Mock
 
 from aoe2_pilot.adapters.aoe2.xs.observation.economy_knowledge import load_economy_knowledge
 from aoe2_pilot.adapters.aoe2.xs.runtime.knowledge_decision import KnowledgeDecision
+from aoe2_pilot.adapters.aoe2.xs.runtime.model_requests import ModelRequestBudget
 from aoe2_pilot.adapters.aoe2.xs.trials.feudal_goal import feudal_prompt, opening_instructions
 from aoe2_pilot.core.model import ModelError
 from xs_fixtures import sample
@@ -63,6 +64,19 @@ class KnowledgeDecisionTests(unittest.TestCase):
         self.assertEqual(self.events[0]["status"], "no_match")
         self.assertIn("未找到所选资料", model.ask.call_args.kwargs["prompt"])
         self.assertIsNone(self.consultation.plan)
+
+    def test_lookup_and_timeout_count_against_the_request_limit(self):
+        model = Mock()
+        model.ask.side_effect = [ModelError("model_timeout"), self.lookup]
+        budget = ModelRequestBudget(model, 2)
+        with self.assertRaisesRegex(ModelError, "model_timeout"):
+            self.ask(budget)
+        with self.assertRaisesRegex(ModelError, "model_request_budget"):
+            self.ask(budget)
+        self.assertEqual(model.ask.call_count, 2)
+        self.assertEqual(budget.attempted, 2)
+        self.assertTrue(budget.exhausted)
+        self.assertEqual(self.events[-1]["event"], "knowledge_lookup")
 
     def test_lookup_and_action_share_one_deadline(self):
         ticks = iter((10, 10, 21, 21))

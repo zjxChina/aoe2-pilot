@@ -121,14 +121,19 @@ class BuildTests(unittest.TestCase):
     def test_unbound_mill_can_be_confirmed_after_a_layout_review(self):
         town_center = entity(99, "town_center", position=(4, 5, 0))
         snapshot = sample(20, entity(11), town_center)
-        request = dict(action="build", building="mill", actors=[11], point=[8, 5], site=None)
+        request = dict(action="build", building="mill", actors=[11], point=[8, 5])
         sizes = (1616, 909)
         for purpose in ("prerequisite", "prebuild"):
             with self.subTest(purpose=purpose), self.assertRaises(ActionCheckError) as rejected:
                 resolve_build_site(dict(request, unbound_purpose=purpose), snapshot.entities, snapshot, sizes, {})
             self.assertEqual(rejected.exception.reason_code, "service_area_required")
-        decision = resolve_build_site(dict(request, unbound_purpose="farm_area"),
-                                      snapshot.entities, snapshot, sizes, {}, resource_report={})
+        request["unbound_purpose"] = "farm_area"
+        decision = resolve_build_site(request, snapshot.entities, snapshot, sizes, {})
+        legacy = resolve_build_site(dict(request, site=None), snapshot.entities, snapshot, sizes, {})
+        self.assertEqual(decision, legacy)
+        with self.assertRaises(ActionCheckError) as conflict:
+            resolve_build_site(dict(request, site="F1"), snapshot.entities, snapshot, sizes, {})
+        self.assertEqual(conflict.exception.reason_code, "service_area_required")
         review = build_site_review(dict(decision, **site_context(decision, snapshot, sizes)))
         self.assertIn("unbound_mill_layout", review["checks"])
         self.assertTrue(review["requires_confirmation"])
