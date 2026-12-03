@@ -71,7 +71,7 @@ def recent_action_summary(commands, feedback, reasons=(), *, limit=6):
         for key in ("farm_options", "resource_options", "castle_buildings", "farm", "worker", "conflicting_build",
                     "existing_markets", "market_trade_supported", "passage_gaps", "reduced_access",
                     "footprint_blockers", "same_area_candidate", "site_alternative", "max_actions", "unsent_actions",
-                    "unaffordable", "work_reassignment", "dependency_outcomes"):
+                    "unaffordable", "work_reassignment", "dependency_outcomes", "wait_result"):
             if key in details:
                 row[key] = details[key]
         if entry.get("dispatch", {}).get("remaining_actors"):

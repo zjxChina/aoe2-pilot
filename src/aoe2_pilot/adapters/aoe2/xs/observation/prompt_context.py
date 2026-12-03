@@ -2,7 +2,7 @@
 
 
 GAME_ACTIONS_GUIDE = """\n每轮只返回一个JSON对象。action 是本轮请求执行的操作，reason 用一句话解释同一个决定，批次内逐项适用。决定等待时用 observe；以后再做的事可写进待办，由你在后续轮次决定是否下令。工具：
-需要连续操作时，可提交 {"action":"batch","actions":[一到三条完整动作]}，按你给的顺序逐条发令。每轮只处理前三条，超出的动作会逐条反馈为未发送。同一个村民或斥候本批只分配一次。如果某项以本批前面的指令被接受为前提，在这项写 "depends_on":[1]（引用本批前序动作，从 1 开始，可写多个）。前项被拒、未发送或部分执行时，跳过依赖它的动作，独立动作仍可执行。若决定依赖已有人接手、施工完工、出生或研发结果，先用新观察核实，接受回执只表示指令获接受。camera 只能是本轮执行的最后一条；需要去新视野继续的事项写入待办。observe、auto_scout 和取消村民单独提交。
+需要连续操作时，可提交 {"action":"batch","actions":[一到三条完整动作]}，按你给的顺序逐条发令。每轮只处理前三条，超出的动作会逐条反馈为未发送。同一个村民或斥候本批只分配一次。如果某项以本批前面的指令被接受为前提，在这项写 "depends_on":[1]（引用本批前序动作，从 1 开始，可写多个）。单项格式错误按原序号反馈。前项被拒、未发送或部分执行时，跳过依赖它的动作，独立动作仍可执行。若决定依赖已有人接手、施工完工、出生或研发结果，先用新观察核实，接受回执只表示指令获接受。camera 要放在本轮排定动作的最后；需要去新视野继续的事项写入待办。observe、auto_scout 和取消村民单独提交。
 {"action":"build","building":"mill","actors":[一名村民ID],"point":[地图X,地图Y],"reason":"依据"}。建筑可选 mill、lumber_camp、mining_camp、house、barracks、farm。资源建筑的服务区见下一条。木材费用见 costs.building_wood。用原图选空地，用标注图白色十字确认中心坐标，允许半格。build 改变施工者的工作。房屋与资源营地占2×2格，兵营和农田3×3格。
 伐木场、采矿营地、磨坊须用本轮 resource_id 或 site 绑定要服务的资源区，即使用作升级前置也需要绑定。伐木场要确认连片树林，单株或不相连的散树可继续采集，但不能当作林区绑定。采矿营地可绑定当前矿点及其所在矿区。site 可用本轮资源区、工作区编号或资源标签。resource_id 用本轮资源 ID 或标签。两项选一。工作区编号会随分工变化，继续建设前要核对实际区域。可同时给 point 自选落点，也可省略 point 让工具找空地。只知道历史位置时先回查或补视野。磨坊若用于在周围发展农田，可给 point 和 unbound_purpose:"farm_area"，省略 site 和 resource_id。在 reason 写明准备在哪里造田，先复核周围空间和已有交粮点。
 委托选址可用 search_radius 指定 6 到 17 格的搜索范围，或用 allow_farther_resource_site:true 取消近资源边缘的优先排序。仍可直接给 point 手选。搜索反馈包含范围、占地筛掉的候选数及近期未见地基的记录。
@@ -11,7 +11,7 @@ GAME_ACTIONS_GUIDE = """\n每轮只返回一个JSON对象。action 是本轮请�
 {"action":"research","technology":科技键,"target":建筑编号,"reason":"依据"}。可选经济科技，从本轮科技选项中状态为 ready 且 affordable 的项目选择科技和 targets。城镇中心的科技、出村、升时代共用队列，各资源建筑使用自己的队列。用途可查 economic-research。
 {"action":"camera","target":本轮实体ID,"reason":"依据"}。己方城镇中心 T 可从远处直接回看。也可用 point 选地图白十字，或从 camera_steps 选 direction。回查可用 {"action":"camera","site":"S1","reason":"回看浆果"}，site 也接受本轮实体 ID。W1 是当前伐木区，F1 是当前采食区。远处工作区会先接近一段，last_camera 记录原目的地。换过去后用新画面判断能做什么。
 {"action":"auto_scout","target":己方开局斥候编号,"reason":"依据"}。target 可用数字 ID 或 E 标签。开局有斥候时优先开启一次游戏自带的自动侦察，之后经营基地。已开启时让它独立探路，无需重复发送。
-{"action":"bring_livestock","actors":[家畜编号],"point":[地图X,地图Y],"reason":"依据"}。从 owned_livestock 选 1 到 4 只已归己方且仍活着的家畜。可把斥候找到的羊送到城镇中心或磨坊旁的空地，point 用当前画面内的地面坐标。
+{"action":"bring_livestock","actors":[家畜编号],"point":[地图X,地图Y],"reason":"依据"}。从 food_continuity.owned_livestock 选 1 到 4 只已归己方且仍活着的家畜。家畜可以来自画面外，point 用当前画面内的空地坐标，可参考 livestock_dropoffs 选择交粮点旁的地面。
 {"action":"scout","target":己方斥候编号,"point":[地图X,地图Y],"reason":"想探的方向"}。target 可用数字 ID 或 E 标签。在当前白色网格选一处可行走地面，可以朝相邻未探明区域前进。切镜头时按基地、固定资源区或地图方向查看，斥候单独行动。
 派工和建造按村民实际位置选目标。直线超过34格时，先评估是否值得转场，确认后可附 allow_long_travel:true 并写明用途。
 {"action":"cancel_villager","target":城镇中心编号,"reason":"依据"}。只可用本轮 town_center_production.cancel_villager_target，尝试取消一个已识别的村民训练项。结果不明时先重新观察。
@@ -60,6 +60,7 @@ OBSERVATION_GUIDE = (
     '{"event":"building_finished","target":已有地基编号}]。'
     '入库资源可选 food、wood、gold、stone。也可等 {"event":"research_state_changed","target":"feudal"}，'
     'target 可选 feudal 或 castle。任一条件有新证据或短等待到期即回到新观察。'
+    '近期行动简报的 wait_result 给出命中的条件及证据，或到期时仍待确认的条件。'
 )
 
 OBJECT_COLUMNS = ("tag", "id", "kind", "tile")

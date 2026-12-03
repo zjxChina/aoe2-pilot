@@ -59,10 +59,29 @@ class ActionBatchTests(TestCase):
         self.assertEqual([call.args for call in execute.call_args_list],
                          list(zip(answers, ["171.1", "171.2", "171.3"])))
         skipped.assert_not_called()
-        for bad in ([answers[2], answers[0]], [], [dict(action="cancel_villager")]):
+        for bad in ([], {}, None):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 decision_actions(dict(action="batch", actions=bad), allow_batch=True)
         self.assertEqual(decision_actions(answers[0], allow_batch=True), ((answers[0],), ()))
+
+    def test_bad_batch_items_keep_their_ids_and_only_skip_dependent_steps(self):
+        dependent = dict(action="build", depends_on=[1])
+        train = dict(action="train")
+        for invalid in (None, dict(action=[]), dict(action="observe"), dict(action="cancel_villager"),
+                        dict(action="camera")):
+            with self.subTest(invalid=invalid):
+                actions, _ = decision_actions(dict(action="batch", actions=[invalid, dependent, train]),
+                                              allow_batch=True)
+                execute = Mock(return_value=StepResult("accepted"))
+                skipped = Mock()
+                run_batch(actions, 21, execute, skipped)
+                execute.assert_called_once_with(train, "21.3")
+                invalid_step, dependent_step = skipped.call_args_list
+                self.assertEqual(invalid_step.args, (invalid, "21.1", "invalid_batch_action"))
+                self.assertTrue(invalid_step.kwargs["validation_error"])
+                self.assertEqual(dependent_step.args, (dependent, "21.2", "batch_dependency_unmet"))
+                self.assertEqual(dependent_step.kwargs["dependencies"],
+                                 [dict(action_id="21.1", status="not_sent", reason_code="invalid_batch_action")])
 
     def test_batch_budget_preserves_order_and_defers_the_rest(self):
         first = [dict(action="build", building="farm"), dict(action="build", building="farm"),
@@ -97,9 +116,15 @@ class ActionBatchTests(TestCase):
     def test_batch_dependencies_require_unique_earlier_step_numbers(self):
         first = dict(action="gather")
         for invalid in (1, None, [False], [0], [2], [3], [1, 1], ["1"]):
-            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "depends_on"):
-                decision_actions(dict(action="batch", actions=[first, dict(first, depends_on=invalid)]),
-                                 allow_batch=True)
+            with self.subTest(invalid=invalid):
+                second = dict(first, depends_on=invalid)
+                actions, _ = decision_actions(dict(action="batch", actions=[first, second]), allow_batch=True)
+                execute = Mock(return_value=StepResult("accepted"))
+                skipped = Mock()
+                run_batch(actions, 16, execute, skipped)
+                execute.assert_called_once_with(first, "16.1")
+                self.assertEqual(skipped.call_args.args, (second, "16.2", "invalid_batch_action"))
+                self.assertIn("depends_on", skipped.call_args.kwargs["validation_error"])
         with self.assertRaisesRegex(ValueError, "depends_on"):
             decision_actions(dict(first, depends_on=[1]), allow_batch=True)
 

@@ -114,6 +114,15 @@ def camera_target(answer, targets, survey_sites, camera_steps):
     return decision
 
 
+def build_intent(answer, *, feudal):
+    """Identify the building before resolving its site or checking the budget."""
+    kinds = FEUDAL_BUILDINGS if feudal else BUILDINGS
+    building = answer.get("building")
+    if not isinstance(building, str) or building not in kinds:
+        raise ValueError("Unknown building")
+    return dict(action="build", building=building, target=kinds[building])
+
+
 def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_sites=(), camera_steps=None,
                    farm_targets=(), farm_states=None, castle=False):
     action = require_decision_action(answer)
@@ -154,13 +163,11 @@ def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_s
             if targets.get(target, {}).get("kind") != "scout":
                 raise ValueError("请指定当前列出的己方斥候 ID")
             return dict(action=action, point=point, target=target, actors=[])
-        building = answer.get("building")
+        intent = build_intent(answer, feudal=feudal)
+        building = intent["building"]
         actors = answer.get("actors")
         raw_anchor = answer.get("resource_id")
         anchor = entity_reference(raw_anchor, targets) if feudal else raw_anchor
-        kinds = FEUDAL_BUILDINGS if feudal else BUILDINGS
-        if not isinstance(building, str) or building not in kinds:
-            raise ValueError("Unknown building")
         if not isinstance(actors, list) or len(actors) != 1 or type(actors[0]) is not int:
             raise ValueError("Construction requires exactly one worker ID")
         resource = targets.get(anchor, {}).get("kind") if type(anchor) is int else None
@@ -175,8 +182,7 @@ def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_s
         actor = targets.get(actors[0])
         if not actor or actor["kind"] != "worker":
             raise ValueError("请指定当前列出的己方村民 ID")
-        order = dict(action=action, target=kinds[building], building=building,
-                     point=point, actors=actors, resource_id=anchor if resource else None, resource=resource,
+        order = dict(intent, point=point, actors=actors, resource_id=anchor if resource else None, resource=resource,
                      reassign=answer.get("reassign", not idle(actor)) is True,
                      **({"allow_long_travel": True} if answer.get("allow_long_travel") is True else {}))
         if building == "market" and "additional_market_purpose" in answer:

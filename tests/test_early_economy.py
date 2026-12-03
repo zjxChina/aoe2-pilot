@@ -17,6 +17,7 @@ from aoe2_pilot.adapters.aoe2.xs.actions.action_feedback import ActionCheckError
 from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import WORK_ACTIONS_GUIDE, parse_decision
 from aoe2_pilot.adapters.aoe2.xs.observation.production import town_center_production
 from aoe2_pilot.adapters.aoe2.xs.observation.prompt_context import DROPOFF_COMPARISON_GUIDE, GAME_ACTIONS_GUIDE
+from aoe2_pilot.adapters.aoe2.xs.observation.task_observation import task_instructions
 from aoe2_pilot.adapters.aoe2.xs.observation.task_result import read_task_result
 from aoe2_pilot.adapters.aoe2.xs.runtime.runner import play
 from aoe2_pilot.adapters.aoe2.xs.trials.early_economy import EARLY_ECONOMY, evaluate_early_economy, lesson_progress
@@ -25,10 +26,22 @@ from aoe2_pilot.adapters.aoe2.xs.trials.task_mode import (
     Objective, TaskProfile, action_options, actions_for_tasks, building_progress, evaluate_tasks, matched_tasks,
     task_progress, task_training_progress,
 )
+from aoe2_pilot.adapters.aoe2.xs.trials.task_profiles import selected_task_profile
 from xs_fixtures import entity, sample
 
 
 class EarlyEconomyTests(TestCase):
+    def test_bronze_goal_uses_the_same_cutoff_across_game_time(self):
+        profile = selected_task_profile(SimpleNamespace(map="early-economy", task_mode=True, task_medal="bronze"))
+        self.assertIn("13:00 前完成右侧任务", task_instructions(profile))
+        for game_s, remaining in ((410, 370), (530, 250), (781, 0)):
+            progress = task_progress(profile, sample(game_s), ())
+            self.assertEqual(progress["medal_target"],
+                             dict(tier="bronze", deadline_game_s=780, remaining_game_s=remaining))
+            self.assertNotIn("remaining_to_current_cutoff_game_s", progress)
+        with self.assertRaisesRegex(ValueError, "--task-medal"):
+            selected_task_profile(SimpleNamespace(map="arena", feudal=True, task_medal="bronze"))
+
     def test_progress_keeps_stockpile_credit_and_counts_only_completed_buildings(self):
         workers = [entity(ident) for ident in range(100, 120)]
         mill = dict(entity(20, "mill"), build_points=35, required_points=35)
@@ -196,29 +209,44 @@ class EarlyEconomyTests(TestCase):
     def test_task_runner_sends_fresh_progress_and_blocks_an_unmatched_action(self):
         workers = [entity(ident) for ident in range(11, 14)]
         center = entity(10, "town_center", position=(20, 20, 0))
-        first = replace(sample(8, center, *workers, food=200, wood=220), camera=(20, 20, 0),
+        first = replace(sample(8, center, *workers, food=200, wood=150), camera=(20, 20, 0),
                         age=0, feudal_state=0, created=3, farm_available=True)
         second = replace(first, game_s=37, food=210)
+        third = replace(second, game_s=39)
+        research_changed = replace(third, game_s=40, feudal_state=1)
+        fourth = replace(research_changed, game_s=42)
         collector = Mock(token=42)
 
         history = [first]
-        views = iter([first, second])
+        views = iter([first, second, third, fourth])
 
         def request_view(**_):
             observed = next(views)
-            history[:] = [first] if observed == first else [first, observed]
+            if observed != history[-1]:
+                history.append(observed)
             return observed
+
+        def wait(predicate, **_):
+            if history[-1] != third:
+                raise TimeoutError
+            history.append(research_changed)
+            self.assertTrue(predicate(research_changed))
+            return research_changed
 
         collector.samples.side_effect = lambda: list(history)
         collector.request_view.side_effect = request_view
-        collector.wait.side_effect = TimeoutError
+        collector.wait.side_effect = wait
         model = Mock()
         lookup = dict(action="consult_knowledge", question="浆果离基地远，怎么选交付点？", cards=["resource-dropoff"])
         batch = dict(action="batch", actions=[
             dict(action="gather", target="G99", actors=[11], resource="gold"),
             dict(action="build", building="barracks", actors=[11], site="view"),
+            None,
         ])
-        model.ask.side_effect = [lookup, batch, dict(action="observe", wait_for=[dict(event="resource_income", resource="food")])]
+        income = dict(event="resource_income", resource="food")
+        research = dict(event="research_state_changed", target="feudal")
+        model.ask.side_effect = [lookup, batch, dict(action="observe", wait_for=[income]),
+                                 dict(action="observe", wait_for=[research]), dict(action="observe")]
         window = SimpleNamespace(handle=1, process_id=2, process="aoe2", title="fixture",
                                  client_origin=(0, 0), client_size=(800, 600), foreground=True)
 
@@ -229,20 +257,21 @@ class EarlyEconomyTests(TestCase):
         with (TemporaryDirectory() as tmp,
               patch("aoe2_pilot.adapters.aoe2.live_capture.capture_window", side_effect=capture),
               patch("aoe2_pilot.adapters.aoe2.xs.observation.task_result.read_text_lines", return_value=()),
-              patch("aoe2_pilot.adapters.windows.capture.WindowCapture") as resolver):
+              patch("aoe2_pilot.adapters.windows.capture.WindowCapture") as resolver,
+              patch("aoe2_pilot.adapters.aoe2.xs.runtime.runner.time.sleep")):
             resolver.return_value.resolve.return_value = window
             output = Path(tmp)
             args = SimpleNamespace(build_dropoffs=False, feudal=False, task_mode=True, output=output,
-                                   profile=output, turns=2, model_seconds=4, map="early-economy")
+                                   profile=output, turns=4, model_seconds=4, map="early-economy")
             result = play(args, collector, model, first, time.monotonic() + 30, initial={11, 12, 13})
             events = [json.loads(line) for line in (output / "actions.jsonl").read_text(encoding="utf-8").splitlines()]
 
         self.assertEqual(result["status"], "turn_budget")
         self.assertEqual(result["trial"], "task")
         self.assertEqual(result["commands"], [])
-        self.assertEqual(result["model_requests"]["attempted"], 3)
+        self.assertEqual(result["model_requests"]["attempted"], 5)
         calls = model.ask.call_args_list
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(calls), 5)
         self.assertEqual(len({call.kwargs["system_prompt"] for call in calls}), 1)
         check = next(row for row in events if row.get("event") == "knowledge_lookup")
         self.assertEqual((check["turn"], check["status"]), (1, "loaded"))
@@ -251,19 +280,31 @@ class EarlyEconomyTests(TestCase):
         self.assertNotIn(card, calls[0].kwargs["prompt"])
         self.assertEqual(calls[0].kwargs["images"], calls[1].kwargs["images"])
         self.assertTrue(all(call.kwargs["prompt"].count(card) == 1 for call in calls[1:]))
-        local_wait = next(row for row in events if row.get("event") == "observe_wait")
-        self.assertEqual((local_wait["turn"], local_wait["status"]), (2, "timeout"))
-        self.assertEqual(local_wait["wait_for"], [dict(event="resource_income", resource="food")])
-        stale, unmatched = (row for row in events if row.get("event") == "action_feedback")
+        waits = [row for row in events if row.get("event") == "observe_wait"]
+        self.assertEqual([(row["turn"], row["status"], row["wait_for"]) for row in waits],
+                         [(2, "timeout", [income]), (3, "observed", [research])])
+        stale, unmatched, malformed, timed_out, matched = (row for row in events if row.get("event") == "action_feedback")
         self.assertEqual((stale["stage"], stale["reason_code"], stale["delivery"]), ("parse", "invalid_target", "not_sent"))
         self.assertEqual((unmatched["stage"], unmatched["reason_code"], unmatched["delivery"]),
                          ("task_match", "action_not_matched_to_task", "not_sent"))
         self.assertEqual(unmatched["applied_parameters"]["building"], "barracks")
+        self.assertEqual((malformed["action_id"], malformed["reason_code"], malformed["delivery"]),
+                         ("1.3", "invalid_batch_action", "not_sent"))
+        self.assertEqual(timed_out["reason_code"], "wait_timeout")
+        self.assertEqual(matched["reason_code"], "wait_condition_observed")
+        self.assertEqual(timed_out["details"]["wait_result"], dict(status="timeout", conditions=[income]))
+        self.assertEqual(matched["details"]["wait_result"], dict(
+            status="observed", matched=dict(research, game_s=40, previous=0, current=1), conditions=[research]))
+        for feedback, call in zip((timed_out, matched), calls[3:], strict=True):
+            self.assertEqual((feedback["delivery"], feedback["receipt_status"]), ("not_applicable", "not_applicable"))
+            self.assertIn(json.dumps(feedback["details"]["wait_result"], ensure_ascii=False), call.kwargs["prompt"])
         self.assertIn("invalid_target", calls[2].kwargs["prompt"])
         self.assertIn("action_not_matched_to_task", calls[2].kwargs["prompt"])
+        self.assertIn("invalid_batch_action", calls[2].kwargs["prompt"])
         observations = [row for row in events if row.get("event") == "task_observation"]
-        for call, observation, food, clock in zip(calls[1:], observations, (200, 210), (8, 37), strict=True):
+        for call, observation, snapshot in zip(calls[1:], observations, (first, second, third, fourth), strict=True):
             request = call.kwargs
+            food, clock = snapshot.food, snapshot.game_s
             progress = observation["task_progress"]
             self.assertEqual(observation["staffing_review_state"]["previous"]["game_s"], clock)
             comparison = observation["resource_allocation"]["comparison"]["resources"]["food"]

@@ -48,6 +48,8 @@ def main(argv=None):
     play_trial.add_argument("--castle", action="store_true", help="Reach Castle Age from Dark or Feudal Age")
     play_trial.add_argument("--first-army", action="store_true",
                             help="Rush Castle Age, then train and rally three new military units")
+    play_parser.add_argument("--task-medal", choices=("bronze", "silver", "gold"),
+                             help="Aim for this medal or higher in a supported medal task")
     play_parser.add_argument("--resume", action="store_true", help="Continue this live match and log")
     play_parser.add_argument("--post-feudal-game-seconds", type=int,
                              help="Continue a resumed Feudal match for this many in-game seconds")

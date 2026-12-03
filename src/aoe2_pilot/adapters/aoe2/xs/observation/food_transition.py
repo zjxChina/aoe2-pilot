@@ -20,6 +20,8 @@ FOOD_CONTINUITY_GUIDE = (
     "food_continuity 将现有采食来源、仍在携粮的村民和能马上派工的目标分开。"
     "余量为 null 时，当前没有读到可靠余量。羊、浆果、狩猎和农田可以同时供粮。"
     "现有来源仍有产出时，也可以给其他村民安排另一处来源或开田。"
+    "owned_livestock 是可移动的己方活家畜。straight_tiles 是到最近已完工交粮点的直线格数。"
+    "按 livestock_dropoffs 选目的区域，镜头在外时可回看。可结合现有食物余量，提前比较接羊、继续采集和新开田。"
     "food_recovery_options 汇总采食中断后的造田、回查和当前可用人手。"
     "farm_builds 是可委托选址的建造参数，仍须自行选择一名村民；reassign_worker_ids 按当前岗位列出，"
     "改派时填 reassign:true。回查后用新观察的资源编号。"

@@ -184,6 +184,35 @@ class ResourceReportTests(unittest.TestCase):
                               survey_sites=context.survey_sites, camera_steps=view.look_options)
         self.assertEqual(look["point"], list(view.look_options["up"]))
 
+    def test_next_food_options_include_offscreen_owned_sheep_while_berries_are_active(self):
+        size = (1616, 909)
+        center = entity(10, "town_center", position=(25, 24, 0))
+        berries = entity(21, "berries", food=75, position=(27, 25, 0))
+        worker = entity(11, action=609, target=21, position=(27, 25, 0))
+        sheep = entity(42, "livestock", food=100, position=(75, 24, 0))
+        snapshot = replace(sample(40, center, worker, berries), camera=(25, 24, 0),
+                           farm_available=True, owned_livestock={42: sheep})
+        view = observe_turn(snapshot, Image.new("RGB", size), (snapshot,), {11}, (),
+                            feudal_trial=True, map_actions=True)
+        context = describe_feudal_turn(view, (snapshot,), (), (), {}, None, post_feudal=False)
+        continuity = context.food["continuity"]
+        self.assertEqual(continuity["current_work"]["B21"]["remaining"], 75)
+        self.assertEqual(continuity["owned_livestock"], [dict(
+            id=42, tile=(75, 24), food=100, nearest_dropoff="T10", straight_tiles=50)])
+        self.assertEqual(continuity["livestock_dropoffs"], [dict(tag="T10", tile=(25, 24), on_screen=True)])
+        self.assertEqual(continuity["new_farm_sites"], ["T10"])
+        self.assertNotIn(42, view.targets)
+
+        with TemporaryDirectory() as tmp:
+            log = Path(tmp) / "actions.jsonl"
+            for profile in (None, EARLY_ECONOMY):
+                prompt, _, _ = prepare_opening_prompt(
+                    view, context, {}, (), None, action_failures=(), auto_scout_result=None, resource_views=(),
+                    search_intent=None, pending_site_review=None, food_plan=None, last_model_choice=None,
+                    post_feudal=False, log=log, turn=1, task_profile=profile)
+                self.assertIn(json.dumps(continuity, ensure_ascii=False), prompt)
+                self.assertEqual(prompt.count('"owned_livestock":'), 1)
+
     def test_work_persists_with_unknown_amount_until_a_quantity_is_observed(self):
         size = (1616, 909)
         center = entity(10, "town_center")

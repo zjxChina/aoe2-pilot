@@ -13,7 +13,7 @@ from ..actions.command_dispatch import dispatch_command, partial_gather_dispatch
 from ..actions.action_preflight import check_batch_conflicts, require_current_view, validate_action
 from ..trials.records import append, model_usage_summary, resume_history
 from ..bridge.xs_bridge import Collector, VIEW_RESPONSE_TIMEOUT, prepared_token
-from ..actions.action_protocol import parse_decision
+from ..actions.action_protocol import build_intent, parse_decision
 from ..actions.unit_orders import UNIT_ACTIONS, parse_unit_order
 from ..observation.economy_knowledge import knowledge_choice
 from ..observation.action_evidence import action_facts
@@ -136,11 +136,14 @@ def play(args, collector, model, initial_snapshot, deadline, *,
         return partial(record_action_feedback, action_feedback, log, turn, frame.frame_id,
                        observed, request, action_facts, action_id=ident)
 
-    def skip_step(request, ident, reason, *, dependencies=()):
-        message = ("前序依赖未获完整接受，未尝试该动作。" if dependencies
-                   else "本批已停止，未尝试该动作。")
+    def skip_step(request, ident, reason, *, dependencies=(), validation_error=None):
+        name = request.get("action") if isinstance(request, dict) else None
+        if not isinstance(name, str) or not name.strip():
+            request = dict(action="batch")
+        message = validation_error or ("前序依赖未获完整接受，未尝试该动作。" if dependencies
+                                       else "本批已停止，未尝试该动作。")
         recorder(request, ident)(current=collector.samples()[-1], stage="batch", reason_code=reason,
-                                 message=message, delivery="not_attempted",
+                                 message=message, delivery="not_sent" if validation_error else "not_attempted",
                                  details={"dependency_outcomes": dependencies} if dependencies else None)
 
     def check_window():
@@ -154,10 +157,15 @@ def play(args, collector, model, initial_snapshot, deadline, *,
             append(log, dict(event="staffing_review_delivered", turn=turn, game_s=observed.game_s,
                              notice_ids=delivered))
 
+    def match_remaining_tasks(decision, action_samples):
+        remaining = task_progress(task_profile, action_samples[-1], action_samples)["remaining_tasks"]
+        return matched_tasks(actions_for_tasks(task_profile, remaining), decision)
+
     def execute_step(request, ident):
         nonlocal sequence, previous_error, auto_scout_result, uncertain_cancel, search_intent, assessments, stop, end_run
         name = request["action"]
-        tracked = name in TRACKED_ACTIONS or (feudal_trial and name == "scout")
+        explicit_wait = name == "observe" and request.get("wait_for") is not None
+        tracked = name in TRACKED_ACTIONS or (feudal_trial and (name == "scout" or explicit_wait))
         feedback = recorder(request, ident) if tracked else None
         decision = None
         action_samples = collector.samples()
@@ -174,6 +182,10 @@ def play(args, collector, model, initial_snapshot, deadline, *,
             placements = economy_observation.placements if feudal_trial else ()
             construction = ()
             if feudal_trial and name == "build":
+                if task_profile is not None:
+                    decision = build_intent(request, feudal=True)
+                    metadata["matched_tasks"] = match_remaining_tasks(decision, action_samples)
+                    decision = None  # Full resolution begins only after the objective check.
                 sites = economy_observation.construction
                 placements = placement_constraints(placements, (site for site in sites if site["state"] == "sent_pending"),
                                                    sent)
@@ -193,10 +205,8 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                                           farm_targets=economy_observation.farm_targets if feudal_trial else (),
                                           farm_states=view.farm_states,
                                           camera_steps=view.look_options)
-            if task_profile is not None:
-                remaining_tasks = task_progress(task_profile, current, action_samples)["remaining_tasks"]
-                allowed = actions_for_tasks(task_profile, remaining_tasks)
-                metadata["matched_tasks"] = matched_tasks(allowed, decision)
+            if task_profile is not None and name != "build":
+                metadata["matched_tasks"] = match_remaining_tasks(decision, action_samples)
             acknowledge_staffing_review()
             decision["action_id"] = ident
             if decision.get("remaining_actors"):
@@ -219,6 +229,13 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                     result = wait_for_observation(collector, observed, conditions, min(OBSERVE_WAIT_SECONDS, remaining))
                     append(log, dict(event="observe_wait", turn=turn, game_s=observed.game_s, wait_for=conditions,
                                      elapsed_s=round(time.monotonic() - started, 3), **result))
+                    if feedback is not None:
+                        matched = result["status"] == "observed"
+                        feedback(current=collector.samples()[-1], stage="observe", decision=decision,
+                                 delivery="not_applicable",
+                                 reason_code="wait_condition_observed" if matched else "wait_timeout",
+                                 message="已观察到等待条件满足。" if matched else "短等待到期，条件仍待确认。",
+                                 details={"wait_result": dict(result, conditions=conditions)})
                 else:
                     time.sleep(min(1, remaining))
                 return StepResult("not_applicable")
@@ -544,7 +561,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                                      intent=search_intent))
                 append(log, dict(event="batch_decision", turn=turn, frame=frame.frame_id, game_s=observed.game_s,
                                  batch=answer, elapsed_s=round(time.monotonic() - requested, 3)))
-            run_batch(actions, turn, execute_step, skip_step)
+            run_batch(actions, turn, execute_step, skip_step, is_batch=answer["action"] == "batch")
             if deferred:
                 unsent = [dict(action_id=action_id(turn, index), delivery="not_sent", proposal=request)
                           for index, request in enumerate(deferred, len(actions) + 1)]

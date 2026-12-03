@@ -432,7 +432,8 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
                            "median_tiles_saved 是相对当前交付点的单程直线收益。"
                            + json.dumps(site_review_updates, ensure_ascii=False))
     decision_focus += site_review_feedback(site_review)
-    latest_action = next((row for row in reversed(action_summary) if "delivery" in row), {})
+    latest_action = next((row for row in reversed(action_summary)
+                          if row.get("delivery") not in (None, "not_applicable")), {})
     camera_action = latest_action.get("camera_action")
     if latest_action.get("reason_code") == "farm_site_outside_view" and camera_action:
         decision_focus += ("\n上轮拟造的田在当前视野外，建造请求未发送。若想继续，先回看拟建区域附近，再按新画面选址。"

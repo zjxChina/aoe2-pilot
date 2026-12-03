@@ -13,9 +13,16 @@ task_training_progress 若显示已受理订单覆盖剩余出生，可利用这
 
 
 def task_instructions(profile):
-    return (f"你正在玩《帝国时代 II：决定版》的 {profile.name}。唯一目标是完成游戏右侧任务栏列出的任务。"
+    objective = "唯一目标是完成游戏右侧任务栏列出的任务。"
+    if profile.target_medal is not None:
+        medal = {"gold": "金牌", "silver": "银牌", "bronze": "铜牌"}[profile.target_medal]
+        minutes, seconds = divmod(dict(profile.medal_deadlines)[profile.target_medal], 60)
+        objective = (f"唯一目标是在游戏时钟 {minutes:02}:{seconds:02} 前完成右侧任务，"
+                     f"争取官方结算授予{medal}或更高奖牌。")
+    scoring = "获奖以游戏结算为准。" if profile.target_medal else "奖牌倒计时供安排节奏参考，获奖以游戏结算为准。"
+    return (f"你正在玩《帝国时代 II：决定版》的 {profile.name}。{objective}"
             "按原版任务栏的项目和勾选推进，使用 XS 数据核对进度。若发现无法对应的任务，在 observe 的 reason 记录它。"
-            "奖牌倒计时供安排节奏参考，获奖以游戏结算为准。\n"
+            f"{scoring}\n"
             + profile.guidance + TASK_GUIDE + "\n任务编号对应任务栏项目。\n"
             + json.dumps({task.key: task.label for task in profile.objectives}, ensure_ascii=False)
             + opening_tool_instructions())

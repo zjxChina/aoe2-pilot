@@ -35,27 +35,29 @@ def decision_actions(answer, *, allow_batch=False):
     actions = answer.get("actions")
     if not isinstance(actions, list) or not actions:
         raise ValueError("actions 必须是包含至少一条动作的列表。")
-    scheduled = actions[:MAX_BATCH_ACTIONS]
-    for index, request in enumerate(scheduled, 1):
-        name = require_decision_action(request)
-        if name not in BATCH_ACTIONS:
-            raise ValueError(f"第 {index} 条动作 {name} 不能放在批次中，请单独提交。")
-        if name == "camera" and index != len(scheduled):
-            raise ValueError("camera 必须是本轮执行的最后一条。请把需要新视野的动作留在待办。")
-        dependencies = request.get("depends_on", [])
-        if (not isinstance(dependencies, list)
-                or any(type(step) is not int or not 1 <= step < index for step in dependencies)
-                or len(set(dependencies)) != len(dependencies)):
-            raise ValueError(f"第 {index} 条动作的 depends_on 必须是本批前序动作的不重复序号列表，从 1 开始。")
-    return tuple(scheduled), tuple(actions[MAX_BATCH_ACTIONS:])
+    return tuple(actions[:MAX_BATCH_ACTIONS]), tuple(actions[MAX_BATCH_ACTIONS:])
+
+
+def batch_dependencies(request, index, count):
+    name = require_decision_action(request)
+    if name not in BATCH_ACTIONS:
+        raise ValueError(f"动作 {name} 不能放在批次中，请单独提交可用动作。")
+    if name == "camera" and index != count:
+        raise ValueError("camera 必须放在本轮排定动作的最后。请把需要新视野的动作留在待办。")
+    dependencies = request.get("depends_on", [])
+    if (not isinstance(dependencies, list)
+            or any(type(step) is not int or not 1 <= step < index for step in dependencies)
+            or len(set(dependencies)) != len(dependencies)):
+        raise ValueError("depends_on 必须是本批前序动作的不重复序号列表，从 1 开始。")
+    return dependencies
 
 
 def action_id(turn, index):
     return f"{turn}.{index}"
 
 
-def run_batch(actions, turn, execute, skipped):
-    """Run dependencies only after full acceptance and keep global stop boundaries."""
+def run_batch(actions, turn, execute, skipped, *, is_batch=True):
+    """Validate and run each step in order, preserving its original position."""
     boundary = None
     results = {}
     for index, request in enumerate(actions, 1):
@@ -63,9 +65,16 @@ def run_batch(actions, turn, execute, skipped):
         if boundary is not None:
             skipped(request, ident, boundary)
             continue
+        try:
+            dependencies = batch_dependencies(request, index, len(actions)) if is_batch else ()
+        except ValueError as error:
+            reason = "invalid_batch_action"
+            skipped(request, ident, reason, validation_error=str(error))
+            results[index] = StepResult("not_sent", reason)
+            continue
         unmet = [dict(action_id=action_id(turn, step), status=results[step].status,
                       reason_code=results[step].reason_code)
-                 for step in request.get("depends_on", ()) if results[step].status != "accepted"]
+                 for step in dependencies if results[step].status != "accepted"]
         if unmet:
             reason = "batch_dependency_unmet"
             skipped(request, ident, reason, dependencies=unmet)

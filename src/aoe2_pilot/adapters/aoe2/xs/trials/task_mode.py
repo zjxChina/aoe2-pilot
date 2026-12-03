@@ -27,6 +27,7 @@ class TaskProfile:
     objectives: tuple[Objective, ...]
     guidance: str = ""
     medal_deadlines: tuple[tuple[str, int], ...] = ()
+    target_medal: str | None = None
 
 
 def stockpile_progress(snapshot, samples, *, resource, target):
@@ -64,7 +65,11 @@ def task_progress(profile, snapshot, samples):
     tasks = {task.key: task.progress(snapshot, samples) for task in profile.objectives}
     progress = dict(source="xs_observation", game_s=snapshot.game_s, tasks=tasks,
                     remaining_tasks=[key for key, facts in tasks.items() if not facts["complete"]])
-    if profile.medal_deadlines:
+    if profile.target_medal is not None:
+        deadline = dict(profile.medal_deadlines)[profile.target_medal]
+        progress["medal_target"] = dict(tier=profile.target_medal, deadline_game_s=deadline,
+                                        remaining_game_s=max(0, deadline - snapshot.game_s))
+    elif profile.medal_deadlines:
         tier, deadline = next(((tier, cutoff) for tier, cutoff in profile.medal_deadlines if snapshot.game_s < cutoff),
                               (None, snapshot.game_s))
         progress.update(highest_tier_by_time=tier,

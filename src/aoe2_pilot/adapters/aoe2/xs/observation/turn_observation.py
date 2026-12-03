@@ -161,6 +161,29 @@ def farm_view_options(view, rows):
     return options[:3]
 
 
+def livestock_food_options(view):
+    """Relate each movable food source to a confirmed food drop-off."""
+    snapshot = view.snapshot
+    herd = [dict(id=ident, tile=row["position"][:2], food=row["food"])
+            for ident, row in snapshot.owned_livestock.items()]
+    if not herd:
+        return {}
+    dropoffs = finished_dropoffs(snapshot, "food")
+    destinations = []
+    for row in dropoffs:
+        tile = row["position"][:2]
+        option = dict(tag=f"{LABELS[row['kind']]}{row['id']}", tile=tile,
+                      on_screen=map_point_visible(tile, snapshot, view.capture_size))
+        if not option["on_screen"] and (camera := farm_camera_action(snapshot, tile, row)):
+            option["camera_action"] = camera
+        destinations.append(option)
+    for sheep in herd:
+        nearest = min(destinations, default=None, key=lambda row: dist(row["tile"], sheep["tile"]))
+        if nearest is not None:
+            sheep.update(nearest_dropoff=nearest["tag"], straight_tiles=round(dist(nearest["tile"], sheep["tile"]), 1))
+    return dict(owned_livestock=herd, livestock_dropoffs=destinations)
+
+
 def describe_feudal_turn(view, samples, commands, action_failures, previous_work_areas,
                          pending_site_review, *, post_feudal, action_feedback=(), castle_trial=False):
     observed = view.snapshot
@@ -225,6 +248,9 @@ def describe_feudal_turn(view, samples, commands, action_failures, previous_work
     allocation["staffing"]["farm_jobs"] = farm_job_context(view, allocation["staffing"], construction, commands, samples)
     food["continuity"] = food_continuity(observed, descriptions, open_farms=farm_targets,
                                          rejected_targets=allocation["resources"]["food"].get("recently_rejected_targets", ()))
+    if livestock := livestock_food_options(view):
+        farms = allocation["staffing"]["farm_jobs"].get("new_farm") or {}
+        food["continuity"].update(livestock, new_farm_sites=farms.get("dropoff_sites", []))
     if depleted := food["food_choices"]["confirmed_depleted"]:
         food["continuity"]["confirmed_recently_depleted"] = depleted
     survey_sites.extend(site for report in reports.values() for site in report["sites"])
@@ -334,8 +360,7 @@ def prepare_opening_prompt(view, context, evidence, commands, previous_error, *,
                                      intent=search_intent, commands=commands)
     resource_views = [*search["other_recent_views"], search["current"]]
     research_options = economic_research_options(observed, commands)
-    units = {"owned_livestock": [dict(id=ident, tile=row["position"][:2], food=row["food"])
-                                for ident, row in observed.owned_livestock.items()]}
+    units = {}
     if army_trial:
         units["military"] = military_observation(observed)
         units["army_progress"] = army_progress(evidence, observed)
@@ -377,6 +402,7 @@ def prepare_opening_prompt(view, context, evidence, commands, previous_error, *,
                      auto_scout_result=auto_scout_result, camera_steps=look_options, last_camera=last_camera,
                      resource_search=search, research_queue=context.research_queue,
                      **({"economic_research": research_options} if research_options else {}),
+                     owned_livestock=context.food["continuity"].get("owned_livestock", []),
                      **units,
                      town_center_production=context.production, farm_targets=context.farm_targets, foundations=view.foundations,
                      view_activity=context.view_activity,
