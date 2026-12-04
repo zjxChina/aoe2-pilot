@@ -13,12 +13,15 @@ from .map_action_checks import REJECTIONS, check_villager_travel, require_availa
 from ..trials.records import append
 from ..bridge.transport import publish
 from ..bridge.xs_bridge import ACCEPTED_CODES, MAP_RESOURCES, command_verb, encode_command, receipt_matches
-from ..trials.build_evidence import unfinished_building
+from ..trials.build_evidence import construction_workers, unfinished_building
+from ..trials.placement_feedback import tile
 
 
 ACCEPTED_FEEDBACK = {
     "train": ("training_accepted", "awaiting_birth_observation", "游戏接受训练请求，等待后续出生证据。"),
     "gather": ("gather_accepted", "awaiting_gather_observation", "XS 接受派工，等待核对村民当前目标。"),
+    "queued_gather": ("queued_gather_attempted", "awaiting_queued_work",
+                      "XS 已请求追加采集，等待完工后观察村民是否接手。"),
     "build": ("build_attempted", "awaiting_foundation_observation", "XS 已尝试下达建造，游戏是否落下地基仍待观察。"),
     "continue_build": ("foundation_work_attempted", "awaiting_construction_observation", "XS 已向已有地基下达工作命令，等待施工证据。"),
     "research_feudal": ("research_accepted", "awaiting_research_observation", "游戏接受研发请求，等待队列和研发进度。"),
@@ -59,7 +62,7 @@ def record_action_failure(failures, log, turn, game_s, decision, status, reason,
     append(log, dict(turn=turn, event="action_failure", **failure))
 
 
-def command_from(decision, observed, current):
+def command_from(decision, observed, current, *, queued_build=None):
     if decision["action"] == "observe":
         return None
     target = current.entities.get(decision["target"])
@@ -104,6 +107,16 @@ def command_from(decision, observed, current):
         raise ActionCheckError("resource_depleted", "当前目标已无可采资源")
     if target["kind"] == "farm":
         validate_farm_gather(target["id"], decision["actors"], current, observed)
+    if decision.get("queue"):
+        ident = construction_workers(current).get(decision["actors"][0])
+        foundation = current.entities.get(ident, {})
+        if (queued_build is None or current.game_s < queued_build["game_s"]
+                or foundation.get("kind") != queued_build["building"] or not unfinished_building(foundation)
+                or tile(foundation["position"]) != tile(queued_build["point"])):
+            raise ActionCheckError("queue_construction_unconfirmed", "尚未确认这名村民正在执行所关联的建造，采集追加未发送。")
+        decision.update(queue_after=queued_build["action_id"], queue_foundation_id=ident)
+        check_villager_travel(decision, current, target["position"], start=foundation["position"])
+        return command_verb("gather", queue=True)
     reassign = decision.get("reassign", False)
     for actor in decision["actors"]:
         require_available_worker(actor, observed, current, reassign)
@@ -156,7 +169,8 @@ def acknowledged_command(decision, receipt_frame, turn, commands, *, work_reassi
         rejected_reason = "XS 未能下达移动，请核对单位列表和当前视野。"
     if receipt["code"] == 3 and action == "gather":
         rejected_reason = "XS 未接受这批派工。资源目标或至少一名村民未通过检查，具体原因未知。"
-    reason_code, awaiting, message = (ACCEPTED_FEEDBACK[action] if accepted else
+    receipt_action = "queued_gather" if decision.get("queue") else action
+    reason_code, awaiting, message = (ACCEPTED_FEEDBACK[receipt_action] if accepted else
                                       ("training_rejected" if action == "train" else "xs_rejected", None, rejected_reason))
     command["reason_code"] = reason_code
     if awaiting is not None:

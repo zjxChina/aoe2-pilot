@@ -38,7 +38,7 @@ def action_records(commands, feedback, reasons=(), *, limit=6, linked=(), constr
         key = ("action", action_id) if action_id else ("sequence", sequence) if sequence is not None else ("turn", turn)
         row = {key: order[key] for key in ("turn", "sequence", "action_id", "game_s", "action", "target", "actors",
                                           "resource", "resource_id", "building", "point", "site", "site_advice",
-                                          "technology", "work_reassignment", "unit")
+                                          "technology", "work_reassignment", "unit", "queue", "queue_after", "queue_foundation_id")
                if key in order and order[key] not in (None, [])}
         row.update(action_outcome(order))
         if awaiting := order.get("awaiting_evidence"):
@@ -73,7 +73,8 @@ def action_records(commands, feedback, reasons=(), *, limit=6, linked=(), constr
             row["target"] = target
         params = entry.get("applied_parameters") or entry.get("requested_parameters", {})
         row.update({field: params[field] for field in ("actors", "actor", "resource", "resource_id", "building", "point", "site",
-                                                        "direction", "technology", "unit") if field in params and params[field] not in (None, [])})
+                                                       "direction", "technology", "unit", "queue", "queue_after", "queue_foundation_id")
+                    if field in params and params[field] not in (None, [])})
         if entry["receipt_status"] != "accepted" and "message" in entry:
             row["feedback"] = entry["message"]
         else:
@@ -248,6 +249,8 @@ def observed_effect(view, context, order, *, birth=None):
     if action == "gather":
         matching = [ident for ident in order["actors"]
                     if observed.entities.get(ident, {}).get("target") == order["target"]]
+        if order.get("queue") and not matching:
+            return None
         return dict(state="target_observed" if matching else "target_unconfirmed", workers_matching_target=matching)
     if action == "build":
         return next((site for site in context.placements if site["building"] == order["building"]

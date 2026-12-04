@@ -1,6 +1,7 @@
 """Describe current jobs and the work affected by an accepted reassignment."""
 
 from ..bridge.xs_bridge import LABELS, STOCK_BY_SOURCE
+from ..trials.build_evidence import construction_workers
 from .farm_work import farm_assignments
 from .observed_event import event_history, worker_deliveries
 from .workforce import gathering_workers, source_status, vacates_farm, worker_jobs
@@ -11,7 +12,7 @@ def reassignment_review(decision, current, observed, samples):
     action = decision["action"]
     construction = action in ("build", "continue_build")
     builds_farm = action == "build" and decision.get("building") == "farm"
-    if action != "gather" and not construction:
+    if decision.get("queue") or (action != "gather" and not construction):
         return None
     target = None if construction else decision["target"]
     destination = None if construction else decision.get("resource")
@@ -41,6 +42,21 @@ def reassignment_review(decision, current, observed, samples):
         review.update(farms_vacated_if_applied=vacated, farms_filled_if_applied=filled,
                       expected_vacancy_delta=len(vacated) - len(filled))
     return review
+
+
+def queued_gather_requests(snapshot, commands):
+    """Show the latest reported queue request for workers still on its construction job."""
+    working = construction_workers(snapshot)
+    result = []
+    for order in reversed(commands):
+        for actor in order.get("actors", ()):
+            foundation = working.pop(actor, None)
+            if order.get("queue") and foundation is not None and foundation == order["queue_foundation_id"]:
+                result.append(dict(actor=actor, target=order["target"], resource=order["resource"], action_id=order["action_id"],
+                                   queue_after=order["queue_after"], foundation_id=foundation))
+        if not working:
+            break
+    return result
 
 
 def build_work_reassignment(order, samples):

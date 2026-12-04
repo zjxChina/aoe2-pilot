@@ -48,7 +48,9 @@ MILITARY_TRAIN = 13
 ARMY_MOVE = 14
 CONTINUE_BUILD = 15
 CONTINUE_BUILD_REASSIGN = 16
+QUEUE_GATHER = 17
 FOUNDATION_ORDER_ATTEMPTED = 16
+QUEUE_GATHER_ATTEMPTED = 20
 MILITARY_UNITS = {"militia": (74, "barracks"), "spearman": (93, "barracks"),
                   "archer": (4, "archery_range"), "knight": (38, "stable")}
 MILITARY_NAMES = {ident: name for name, (ident, _) in MILITARY_UNITS.items()}
@@ -78,7 +80,7 @@ KINDS = {2: "worker", 3: "wood", 4: "berries", 5: "livestock", 6: "town_center",
          17: "house", 18: "barracks", 19: "farm", 20: "scout", 22: "hunt", 27: "market", 28: "blacksmith",
          29: "archery_range", 30: "stable"}
 PREDATOR_CLASS = 910
-ACCEPTED_CODES = {1, 2, 4, 7, 9, 13, FOUNDATION_ORDER_ATTEMPTED}
+ACCEPTED_CODES = {1, 2, 4, 7, 9, 13, FOUNDATION_ORDER_ATTEMPTED, QUEUE_GATHER_ATTEMPTED}
 MAX_GATHER_ACTORS = 6
 MAX_MOVE_ACTORS = 4
 COMMAND_VERBS = {
@@ -89,11 +91,16 @@ COMMAND_VERBS = {
 REASSIGN_VERBS = {"gather": 5, "build": 6, "continue_build": CONTINUE_BUILD_REASSIGN}
 
 
-def command_verb(action, *, reassign=False):
+def command_verb(action, *, reassign=False, queue=False):
+    if queue:
+        if action != "gather" or reassign:
+            raise ValueError("Only gather can be queued after construction, without immediate reassignment")
+        return QUEUE_GATHER
     return REASSIGN_VERBS[action] if reassign and action in REASSIGN_VERBS else COMMAND_VERBS[action]
 
 
-def encode(token, sequence=0, verb=0, target=-1, actors=(), point=None, *, tech_id=None, unit_id=None):
+def encode(token, sequence=0, verb=0, target=-1, actors=(), point=None, *, tech_id=None, unit_id=None,
+           foundation_id=None):
     ids = tuple(actors)
     if len(ids) > MAX_GATHER_ACTORS:
         raise ValueError("Up to six actor IDs are accepted in one command")
@@ -110,6 +117,12 @@ def encode(token, sequence=0, verb=0, target=-1, actors=(), point=None, *, tech_
         payload[0] = unit_id
     elif unit_id is not None:
         raise ValueError("Unit type IDs are reserved for military training")
+    if verb == QUEUE_GATHER:
+        if len(ids) != 1 or type(foundation_id) is not int or foundation_id <= 0 or target <= 0:
+            raise ValueError("Queued gather requires one worker, a resource ID and the current foundation ID")
+        payload[1] = foundation_id
+    elif foundation_id is not None:
+        raise ValueError("The active foundation ID is reserved for queued gather")
     if verb in (HERD_MOVE, ARMY_MOVE):
         if not 1 <= len(ids) <= MAX_MOVE_ACTORS or point is None or target != -1:
             raise ValueError("Group move requires one to four actor IDs and a point")
@@ -127,12 +140,12 @@ def encode(token, sequence=0, verb=0, target=-1, actors=(), point=None, *, tech_
 def encode_command(token, sequence, verb, decision):
     """Use the resolved decision to produce or verify an exact mailbox payload."""
     action = decision["action"]
-    if verb != command_verb(action, reassign=decision.get("reassign", False)):
+    if verb != command_verb(action, reassign=decision.get("reassign", False), queue=decision.get("queue", False)):
         raise ValueError("The XS verb does not match the resolved action")
     tech_id = ECONOMIC_TECHS[decision["technology"]][0] if action == "research" else None
     unit_id = MILITARY_UNITS[decision["unit"]][0] if action == "train_military" else None
     return encode(token, sequence, verb, decision["target"], decision["actors"], decision.get("point"),
-                  tech_id=tech_id, unit_id=unit_id)
+                  tech_id=tech_id, unit_id=unit_id, foundation_id=decision.get("queue_foundation_id"))
 
 
 def receipt_matches(receipt, sequence, verb, target):

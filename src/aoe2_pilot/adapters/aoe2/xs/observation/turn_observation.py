@@ -34,7 +34,7 @@ from .pending_item import pending_item_view, pending_sites
 from .staffing_balance import staffing_balance_context
 from .task_observation import task_turn_context
 from .work_area import WORK_AREAS, resource_work_area, summarize_work_areas
-from .work_continuity import build_work_reassignment, observed_reassignment
+from .work_continuity import build_work_reassignment, observed_reassignment, queued_gather_requests
 from .workforce import dispatch_descriptions, recent_dispatch, resource_allocation, staffing_context
 from .workforce import work_source_status, worker_jobs, workforce_context
 from ..bridge.xs_bridge import BUILDINGS, LABELS, Snapshot, available_worker
@@ -196,6 +196,7 @@ def describe_feudal_turn(view, samples, commands, action_failures, previous_work
     rejected_targets = {failure["target"] for failure in (*action_failures, *action_feedback)
                         if failure["action"] == "gather"
                         and (failure.get("status") == "game_rejected" or failure.get("receipt_status") == "rejected")
+                        and not (failure.get("applied_parameters") or {}).get("queue")
                         and 0 <= observed.game_s - failure["game_s"] <= 30
                         and not any(order["action"] == "gather" and order["target"] == failure["target"]
                                     and order["game_s"] >= failure["game_s"] for order in commands)}
@@ -215,6 +216,8 @@ def describe_feudal_turn(view, samples, commands, action_failures, previous_work
     dispatch = recent_dispatch(observed, samples, commands, window_game_s=ECONOMY_WINDOW_GAME_S)
     if dispatch is not None:
         allocation["recent_gather_order"] = dispatch
+    if queued := queued_gather_requests(observed, commands):
+        allocation["queued_gather_requests"] = queued
     castle_phase = castle_trial and observed.age >= 1
     budget = None if post_feudal or castle_phase else food_budget(observed, economy, observed.upgrade_food)
     research_queue = None if post_feudal else feudal_queue_feedback(observed, samples, commands, castle=castle_phase)

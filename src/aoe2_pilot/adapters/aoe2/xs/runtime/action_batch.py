@@ -23,6 +23,8 @@ class StepResult:
 def decision_actions(answer, *, allow_batch=False):
     """Split a decision into this turn's actions and proposals beyond its budget."""
     action = require_decision_action(answer)
+    if "queue" in answer:
+        raise ValueError("queue:true 应写在批次中追加的采集动作上。")
     if action != "batch":
         if "depends_on" in answer:
             raise ValueError("depends_on 只能用于批次内的动作。")
@@ -50,6 +52,10 @@ def batch_dependencies(request, index, count):
             or any(type(step) is not int or not 1 <= step < index for step in dependencies)
             or len(set(dependencies)) != len(dependencies)):
         raise ValueError("depends_on 必须是本批前序动作的不重复序号列表，从 1 开始。")
+    if "queue" in request and (name != "gather" or type(request["queue"]) is not bool):
+        raise ValueError("只有 gather 可用布尔值 queue 来追加游戏内指令。")
+    if request.get("queue") and len(dependencies) != 1:
+        raise ValueError("追加采集须用 depends_on 指定本批前面的一项建造。")
     return dependencies
 
 

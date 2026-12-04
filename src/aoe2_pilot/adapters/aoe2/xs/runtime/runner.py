@@ -293,14 +293,16 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                                          "sent_unconfirmed": "unknown"}[status])
                 return StepResult({"confirmed": "accepted", "not_sent": "not_sent", "sent_unconfirmed": "unknown"}[status],
                                   outcome["reason"])
-            check_batch_conflicts(decision, sent)
+            dependencies = tuple(action_id(turn, step) for step in request.get("depends_on", ()))
+            queued_build = check_batch_conflicts(decision, sent, depends_on=dependencies)
             if feudal_trial and name == "build":
                 pending = pending_duplicate(current, collector.samples(), commands, decision)
                 if pending is not None:
                     append(log, dict(metadata, event="build_pending", decision=decision, placement=pending))
                     raise ActionCheckError("placement_pending", f"该村民的同点建造仍等地基（上次发送于游戏 {pending['last_sent_game_s']} 秒）")
             check_window()
-            verb, current = validate_action(decision, view, collector, deadline, placements=placements)
+            verb, current = validate_action(decision, view, collector, deadline, placements=placements,
+                                            queued_build=queued_build)
             if name == "build":
                 site_key = site_review_key(decision)
                 previous_key = site_key

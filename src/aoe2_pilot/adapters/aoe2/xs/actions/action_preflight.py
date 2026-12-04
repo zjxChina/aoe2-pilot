@@ -14,10 +14,16 @@ from ..bridge.xs_bridge import VIEW_RESPONSE_TIMEOUT
 from ..observation.game_observation import owned_building_status
 
 
-def check_batch_conflicts(decision, sent):
+def check_batch_conflicts(decision, sent, *, depends_on=()):
     actors = set(decision["actors"])
+    queued_build = None
+    if decision.get("queue"):
+        queued_build = next((order for order in sent if order.get("action_id") in depends_on
+                             and order["action"] == "build" and order["actors"] == decision["actors"]), None)
+        if queued_build is None:
+            raise ActionCheckError("queue_build_required", "追加采集须关联本批已受理、由同一名村民执行的一项建造。")
     for prior in sent:
-        if actors.intersection(prior["actors"]):
+        if prior is not queued_build and actors.intersection(prior["actors"]):
             raise ActionCheckError("batch_actor_conflict", "该村民已在本批收到另一条命令。请用新观察决定是否改派。")
         if (decision["action"] == prior["action"] == "scout" and decision["target"] == prior["target"]):
             raise ActionCheckError("batch_actor_conflict", "该斥候已在本批收到移动命令。")
@@ -35,6 +41,7 @@ def check_batch_conflicts(decision, sent):
                                        f"拟建坐标 {decision['point']} 与本批已接受的建筑坐标 {prior['point']} 占地重叠。",
                                        details={"conflicting_build": {"building": prior["building"],
                                                                       "point": prior["point"]}})
+    return queued_build
 
 
 def require_current_view(observed, current):
@@ -59,7 +66,7 @@ def require_market_review(decision, snapshot, placements):
                                stage="review", details=dict(existing_markets=markets, market_trade_supported=False))
 
 
-def validate_action(decision, view, collector, deadline, *, placements=()):
+def validate_action(decision, view, collector, deadline, *, placements=(), queued_build=None):
     observed = view.snapshot
     current = collector.samples()[-1]
     require_current_view(observed, current)
@@ -94,7 +101,7 @@ def validate_action(decision, view, collector, deadline, *, placements=()):
         validate = partial(map_command, decision, observed, size=view.capture_size, samples=collector.samples(),
                            placements=placements)
     else:
-        validate = partial(command_from, decision, observed)
+        validate = partial(command_from, decision, observed, queued_build=queued_build)
     try:
         if bound:
             recheck_build_binding(decision, current, view.capture_size)

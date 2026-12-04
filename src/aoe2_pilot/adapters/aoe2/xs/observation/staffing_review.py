@@ -449,6 +449,8 @@ def accepted_dispatches(action_summary, old_turn, turn):
         if (row.get("action") not in ("gather", "assign_farm") or row.get("receipt_status") != "accepted"
                 or not old_turn <= row.get("turn", -1) < turn):
             continue
+        if row.get("queue") and (row.get("observed") or {}).get("state") != "target_observed":
+            continue
         source = "farm" if row["action"] == "assign_farm" else row.get("resource")
         stock = STOCK_BY_SOURCE.get(source, source)
         actors = row.get("actors") or ([row["actor"]] if row.get("actor") is not None else [])

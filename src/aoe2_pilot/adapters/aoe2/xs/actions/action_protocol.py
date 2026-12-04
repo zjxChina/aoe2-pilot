@@ -130,6 +130,12 @@ def build_intent(answer, *, feudal):
 def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_sites=(), camera_steps=None,
                    farm_targets=(), farm_states=None, castle=False):
     action = require_decision_action(answer)
+    queued = answer.get("queue") is True
+    if queued:
+        actors = answer.get("actors")
+        if (not feudal or action != "gather" or not isinstance(actors, list) or len(actors) != 1
+                or answer.get("reassign") is True):
+            raise ActionCheckError("invalid_queue_gather", "追加采集须使用 gather，只给一名施工村民，并省略 reassign。")
     if action == "observe":
         return dict(action=action)
     if map_actions and action == "camera" and "direction" in answer:
@@ -255,6 +261,7 @@ def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_s
                 raise ValueError("农田的 resource 可用 food 或 farm，也可省略")
             return dict(action="gather", target=target, resource="farm", actors=actors,
                         reassign=answer.get("reassign") is True,
+                        **({"queue": True} if queued else {}),
                         **({"allow_long_travel": True} if answer.get("allow_long_travel") is True else {}))
     if type(target) is not int or target not in targets:
         if feudal and action == "gather":
@@ -278,6 +285,8 @@ def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_s
         if len(set(actors)) != len(actors):
             raise ValueError("Do not repeat an actor ID")
         decision = dict(action=action, target=target, actors=actors, resource=kind)
+        if queued:
+            decision["queue"] = True
         if answer.get("allow_long_travel") is True:
             decision["allow_long_travel"] = True
         if map_actions and answer.get("reassign") is True:

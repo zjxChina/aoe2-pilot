@@ -149,7 +149,7 @@ def work_source_status(jobs, worker_ids):
 
 def recent_dispatch(snapshot, samples, commands, *, window_game_s):
     order = next((command for command in reversed(commands) if command["action"] == "gather"
-                  and 0 <= snapshot.game_s - command["game_s"] <= window_game_s), None)
+                  and not command.get("queue") and 0 <= snapshot.game_s - command["game_s"] <= window_game_s), None)
     if order is None:
         return None
     actors = order["actors"]

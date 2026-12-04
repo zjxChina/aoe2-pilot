@@ -36,6 +36,7 @@ const int openingArcher = 4;
 const int openingKnight = 38;
 const int openingContinueBuild = 15;
 const int openingContinueBuildReassign = 16;
+const int openingQueueGather = 17;
 int openingToken = 0;
 int openingSecond = 0;
 int frameRows = 0;
@@ -83,18 +84,20 @@ string openingCommandFile = "gva_xs_opening_command";
 string openingViewFile = "gva_xs_opening_view";
 int openingWritePlayer = -1;
 
+bool openingOwnedVillager(int unit = -1) {
+    return (xsDoesUnitExist(unit) && xsGetUnitOwner(unit) == 1 && xsGetUnitClass(unit) == cVillagerClass);
+}
+
+bool openingConstructing(int unit = -1) {
+    return (xsGetUnitProperty(unit, cUnitActionId, 0) == cUnitActionBuild ||
+            xsGetUnitProperty(unit, cUnitOrderId, 0) == cUnitOrderBuild);
+}
+
 bool openingActor(int unit = -1, bool reassign = false) {
-    if (xsDoesUnitExist(unit) == false) {
+    if (openingOwnedVillager(unit) == false || openingConstructing(unit)) {
         return (false);
     }
-    if (xsGetUnitOwner(unit) != 1 || xsGetUnitClass(unit) != cVillagerClass) {
-        return (false);
-    }
-    int action = xsGetUnitProperty(unit, cUnitActionId, 0);
-    if (action == cUnitActionBuild || xsGetUnitProperty(unit, cUnitOrderId, 0) == cUnitOrderBuild) {
-        return (false);
-    }
-    return (reassign || (action == -1 && xsGetUnitTargetUnitId(unit) == -1));
+    return (reassign || (xsGetUnitProperty(unit, cUnitActionId, 0) == -1 && xsGetUnitTargetUnitId(unit) == -1));
 }
 
 bool openingHuntable(int unit = -1, int unitClass = -1) {
@@ -390,8 +393,12 @@ void openingRead() {
     lastStone = xsPlayerAttribute(1, cAttributeStone);
     lastCommandSecond = openingSecond;
     lastCode = 3;
-    if (verb == 1 || verb == 5) {
+    if (verb == 1 || verb == 5 || verb == openingQueueGather) {
+        bool queued = (verb == openingQueueGather);
         bool farm = (xsDoesUnitExist(target) && xsGetUnitObjectId(target) == openingFarm);
+        if (queued && count != 1) {
+            return;
+        }
         if (farm && (count != 1 || openingFarmTarget(target) == false)) {
             lastCode = 14;
             return;
@@ -402,7 +409,15 @@ void openingRead() {
         xsArrayResizeInt(selected, count);
         for (j = 0; < count) {
             int actor = xsArrayGetInt(requested, j);
-            if (openingActor(actor, verb == 5) == false) {
+            if (queued) {
+                int foundation = xsArrayGetInt(requested, 1);
+                if (openingOwnedVillager(actor) == false || openingOwnedUnit(foundation) == false ||
+                    openingBuildingKind(xsGetUnitObjectId(foundation)) == 0 || openingCompletedBuilding(foundation) ||
+                    openingConstructing(actor) == false || xsGetUnitTargetUnitId(actor) != foundation) {
+                    lastCode = 19;
+                    return;
+                }
+            } else if (openingActor(actor, verb == 5) == false) {
                 if (farm) {
                     lastCode = 15;
                 }
@@ -415,8 +430,9 @@ void openingRead() {
             }
             xsArraySetInt(selected, j, actor);
         }
-        xsTaskUnits(selected, cActionTypeWork, xsGetUnitPosition(target), target, false, false, false, 0);
-        lastCode = 1;
+        xsTaskUnits(selected, cActionTypeWork, xsGetUnitPosition(target), target, queued, false, false, 0);
+        if (queued) { lastCode = 20; }
+        else { lastCode = 1; }
     } else if (verb == 2 && count == 0) {
         if (xsDoesUnitExist(target) == false || xsGetUnitOwner(target) != 1) {
             return;
@@ -643,8 +659,7 @@ void openingBuildings(int ids = -1, int kind = 0) {
 }
 
 void openingFoundation(int worker = -1) {
-    if (xsGetUnitProperty(worker, cUnitActionId, 0) != cUnitActionBuild &&
-        xsGetUnitProperty(worker, cUnitOrderId, 0) != cUnitOrderBuild) {
+    if (openingConstructing(worker) == false) {
         return;
     }
     int unit = xsGetUnitTargetUnitId(worker);

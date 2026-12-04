@@ -23,6 +23,7 @@ REJECTIONS = {
     8: "游戏当前木材不足，补足再决定是否建造。",
     14: "XS 未确认目标是镜头范围内已完工的己方农田，或农田派工人数超过一名。",
     15: "XS 未确认农田派工的村民属于己方且当前可调动。",
+    19: "追加前，村民已不再执行这项施工。请按新观察决定采集安排。",
 }
 
 LOCAL_VILLAGER_TRAVEL_TILES = 34
@@ -46,10 +47,10 @@ def require_available_worker(actor, observed, current, reassign):
                                details={"worker": {"id": actor, "state": state, "game_s": snapshot.game_s}})
 
 
-def check_villager_travel(decision, snapshot, point):
+def check_villager_travel(decision, snapshot, point, *, start=None):
     if decision.get("allow_long_travel") is True:
         return
-    travel = {worker: round(dist(snapshot.entities[worker]["position"][:2], point[:2]), 1)
+    travel = {worker: round(dist((start if start is not None else snapshot.entities[worker]["position"])[:2], point[:2]), 1)
               for worker in decision["actors"]}
     distant = {worker: tiles for worker, tiles in travel.items() if tiles > LOCAL_VILLAGER_TRAVEL_TILES}
     if distant:
