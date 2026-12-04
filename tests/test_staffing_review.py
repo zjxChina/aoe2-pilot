@@ -275,6 +275,31 @@ class StaffingReviewTests(unittest.TestCase):
             self.assertEqual(upcoming_research_costs(phase, castle_trial=True, post_feudal=False), {})
         self.assertEqual(upcoming_research_costs(castle, castle_trial=False, post_feudal=True), {})
 
+    def test_unseen_berries_offer_a_recheck_and_farm_options_before_a_staffing_interruption(self):
+        tracker = StaffingReview()
+        state = allocation(food_workers=[11], targets=["F22"])
+        state["staffing"].update(open_farm_ids=[], farm_jobs={
+            "new_farm": {"wood_cost": 60, "dropoff_sites": ["T99"]},
+        })
+        camera = dict(action="camera", site="berries-21")
+        site = dict(site="berries-21", resource_kind="berries", state="recheck", known_resources=3,
+                    current_target_count=0, current_remaining=None, last_seen_remaining=240,
+                    sighting_game_s=[10, 12], camera_action=camera)
+        state["resource_report"]["food"]["sites"] = [site]
+
+        options = tracker.food_recovery_options(state, {})
+        self.assertEqual(options["current_food_targets"], ["F22"])
+        self.assertEqual(options["farm_builds"], [dict(action="build", building="farm", site="T99")])
+        self.assertEqual(options["berry_rechecks"], [dict(site="berries-21", last_seen_sources=3,
+                                                         last_seen_game_s=12, last_seen_remaining=240,
+                                                         state="recheck", current_remaining=None,
+                                                         camera_action=camera)])
+        self.assertIsNone(tracker.food_recovery)
+
+        site.update(state="visible", current_target_count=1, current_remaining=115)
+        state["resources"]["food"]["current_targets"].append("B21")
+        self.assertIsNone(tracker.food_recovery_options(state, {}))
+
     def test_food_recovery_tracks_only_affected_workers_and_rechecks_visible_food_once(self):
         tracker = StaffingReview()
         center = entity(99, "town_center")

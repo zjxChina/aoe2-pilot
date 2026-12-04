@@ -463,7 +463,10 @@ class ScoutTests(unittest.TestCase):
         pending = update_pending_item({"pending_item": dict(status="active", purpose="找果丛",
                                                            next_step="到浆果区核对", site="S1")}, None, [site])
         self.assertEqual(pending["site_tile"], [89.5, 164.5])
-        self.assertEqual(pending_item_view(pending, [site])["site_observation"]["matched_site"], "berries-77")
+        observed_site = pending_item_view(pending, [site])["site_observation"]
+        self.assertEqual(observed_site["matched_site"], "berries-77")
+        self.assertEqual(observed_site["last_seen_remaining"], 250)
+        self.assertIsNone(observed_site["current_remaining"])
         stale = pending_item_view(dict(pending, site_tile=[150, 150]), [site])
         self.assertEqual(stale["site_observation"]["state"], "reference_not_in_current_report")
 

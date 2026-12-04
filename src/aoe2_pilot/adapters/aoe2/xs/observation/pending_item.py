@@ -393,7 +393,8 @@ def pending_item_view(item, sites, *, snapshot=None, allocation=None, samples=()
             result["stage_review"] = dict(status="needs_update", target_age=STAGE_NAMES[target_age],
                                           observed_age=STAGE_NAMES[snapshot.age], game_s=snapshot.game_s)
     keys = ("state", "last_seen_game_s", "sighting_game_s", "last_checked_game_s",
-            "current_target_count", "known_resources", "camera_action", "build_anchor")
+            "current_target_count", "last_seen_remaining", "current_remaining", "known_resources",
+            "camera_action", "build_anchor")
     if site:
         result["site_observation"] = {key: site[key] for key in keys if key in site}
         if site["site"] != item["site"]:

@@ -107,12 +107,22 @@ class StaffingReview:
         return review
 
     def food_recovery_options(self, allocation, targets):
-        """Keep current choices available after the interruption notice has been delivered."""
+        """Show current jobs and ways to revisit known berries without a current target."""
         episode = self.food_recovery
-        if episode is None:
+        berry_rechecks = [dict(dropoff_site_option(site), state=site["state"], current_remaining=None)
+                          for site in allocation["resource_report"]["food"]["sites"]
+                          if site.get("resource_kind") == "berries" and site.get("current_target_count") == 0
+                          and (site.get("last_seen_remaining") or 0) > 0]
+        if episode is None and not berry_rechecks:
             return None
         food = current_options(allocation, "food")
         staffing = allocation["staffing"]
+        options = dict(food_workers=food["workers_now"], open_farms=staffing["open_farm_ids"],
+                       current_food_targets=food["current_target_examples"], **farm_build_options(staffing))
+        if berry_rechecks:
+            options["berry_rechecks"] = berry_rechecks
+        if episode is None:
+            return options
         workers = {ident: row for ident, row in targets.items() if available_worker(row, reassign=True)}
         idle_ids = sorted(ident for ident, row in workers.items() if idle(row))
         former = sorted(workers.keys() & set(episode["former_food_workers"]))
@@ -120,10 +130,10 @@ class StaffingReview:
         for ident in sorted(workers.keys() - set(idle_ids)):
             resource = self.jobs.get(ident, {}).get("resource")
             reassign.setdefault(resource or "unconfirmed", []).append(ident)
-        return dict(since_turn=episode["start_turn"], food_workers=food["workers_now"],
-                    open_farms=staffing["open_farm_ids"], current_food_targets=food["current_target_examples"],
-                    recheck_actions=food["recheck_actions"], idle_worker_ids=idle_ids,
-                    reassign_worker_ids=reassign, former_food_worker_ids=former, **farm_build_options(staffing))
+        berry_actions = [site["camera_action"] for site in berry_rechecks if "camera_action" in site]
+        rechecks = [action for action in food["recheck_actions"] if action not in berry_actions]
+        return dict(options, since_turn=episode["start_turn"], recheck_actions=rechecks, idle_worker_ids=idle_ids,
+                    reassign_worker_ids=reassign, former_food_worker_ids=former)
 
     def review_wood_recheck(self, snapshot, allocation, action_summary, old_turn, turn, former_wood):
         wood = allocation["resources"].get("wood", {})

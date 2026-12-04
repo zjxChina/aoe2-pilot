@@ -19,10 +19,12 @@ CAMERA_REACH_TILES = 17
 FOOD_CONTINUITY_GUIDE = (
     "food_continuity 将现有采食来源、仍在携粮的村民和能马上派工的目标分开。"
     "余量为 null 时，当前没有读到可靠余量。羊、浆果、狩猎和农田可以同时供粮。"
-    "现有来源仍有产出时，也可以给其他村民安排另一处来源或开田。"
+    "趁羊或浆果还在产粮，可在 pending_items 里记下你选的接续来源和下一步。已知地点可填 site，回查条件由你写入 review_if。"
+    "已有同一安排时沿用待办编号更新。你可以维持现有采食，同时决定是否准备另一处食物或开田。"
     "owned_livestock 是可移动的己方活家畜。straight_tiles 是到最近已完工交粮点的直线格数。"
     "按 livestock_dropoffs 选目的区域，镜头在外时可回看。可结合现有食物余量，提前比较接羊、继续采集和新开田。"
-    "food_recovery_options 汇总采食中断后的造田、回查和当前可用人手。"
+    "food_recovery_options 并列显示当前食物、可造田的位置和旧浆果点的回查。"
+    "berry_rechecks 的 last_seen_remaining 是上次观测余量，current_remaining 为 null 表示本轮余量未知。"
     "farm_builds 是可委托选址的建造参数，仍须自行选择一名村民；reassign_worker_ids 按当前岗位列出，"
     "改派时填 reassign:true。回查后用新观察的资源编号。"
 )
