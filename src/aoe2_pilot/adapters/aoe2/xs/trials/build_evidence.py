@@ -2,7 +2,7 @@
 
 from math import dist
 
-from ..bridge.xs_bridge import BUILDINGS, FEUDAL_BUILDINGS
+from ..bridge.xs_bridge import BUILDINGS, FEUDAL_BUILDINGS, constructing
 
 
 STOCKS = {"wood": "wood", "berries": "food", "livestock": "food", "hunt": "food", "gold": "gold", "stone": "stone"}
@@ -28,7 +28,7 @@ def unfinished_building(unit):
 
 def construction_workers(snapshot):
     return {ident: worker["target"] for ident, worker in sorted(snapshot.records("worker").items())
-            if worker["target"] >= 0 and (worker["action"] == 602 or worker["order"] == 702)}
+            if worker["target"] >= 0 and constructing(worker)}
 
 
 def available_dropoff(unit, resource):
@@ -136,7 +136,7 @@ def construction(samples, command):
         if foundation is None or foundation["id"] != unit["id"]:
             continue
         worker = sample.entities.get(proof["actor"])
-        if worker and (worker["action"] == 602 or worker["order"] == 702) and (
+        if worker and constructing(worker) and (
             worker["target"] == unit["id"] or dist(worker["position"][:2], unit["position"][:2]) < 3
         ):
             if proof["construction_s"] is None:

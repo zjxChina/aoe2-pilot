@@ -1,7 +1,7 @@
 """Use the game's Castle Age costs and verify the observed age transition."""
 
 from ..actions.action_feedback import ActionCheckError
-from ..bridge.xs_bridge import CASTLE_BUILDINGS
+from ..bridge.xs_bridge import CASTLE_BUILDINGS, command_verb
 from .build_evidence import complete
 
 
@@ -60,7 +60,7 @@ def validate_castle_research(snapshot):
     blocker = castle_research_blocker(snapshot)
     if blocker is not None:
         raise blocker
-    return 10
+    return command_verb("research_castle")
 
 
 def evaluate_castle(samples, commands):

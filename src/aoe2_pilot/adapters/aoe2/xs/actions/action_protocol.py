@@ -11,7 +11,7 @@ from .economic_research import research_building
 
 
 WORK_ACTIONS_GUIDE = """
-派工用 {"action":"gather","actors":[村民数字ID],"target":本轮资源编号,"reason":"依据"}。从本轮 current_targets 选可派工目标。resource 可省略，也可填与目标匹配的资源大类或具体类型。调动正在工作的村民时填 reassign:true。单条采集命令最多发送六人，整组改派超过六人时，回执会列出还有哪些人尚未发送。
+派工用 {"action":"gather","actors":[村民数字ID],"target":本轮资源编号,"reason":"依据"}。从本轮 current_targets 选可派工目标。resource 可省略，也可填与目标匹配的资源大类或具体类型。调动正在工作的村民时填 reassign:true。单条采集命令最多发送六人。提交超过六人时可拆成多条，或用 reassign:true 显式整组改派，由回执列出尚未发送的人选。
 编号失效时，若 action_summary 有 camera_action，可回查旧地点。last_seen_resource 是上次读数，回查后用新观察提供的编号派工。
 派村民耕田也用 gather，从 farm_targets 选空田，每块田只派一人。造新田用 {"action":"build","building":"farm","actors":[村民数字ID],"site":交粮点编号}，从 farm_jobs 的 new_farm.dropoff_sites 选已完工的城镇中心或磨坊。手选田位时给 point:[地图X,地图Y] 并省略 site。farm_jobs 的 open_farms_to_recheck 和 new_farm.sites_to_recheck 提供回看动作，切回后按新画面核对。
 staffing_review 汇总岗位中断、近期调动、资源缺口和可补的岗位。结合当前在岗人手、来源和近期收支决定怎么分工。"""
@@ -44,6 +44,10 @@ def require_decision_action(answer):
     if not isinstance(action, str) or not action.strip():
         raise ValueError('invalid_action: "action" 必须是本轮可用动作的名称。')
     return action
+
+
+def action_id(turn, index):
+    return f"{turn}.{index}"
 
 
 def map_point(answer):
@@ -280,7 +284,10 @@ def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_s
             decision["reassign"] = True
         if len(actors) > MAX_GATHER_ACTORS:
             if not feudal or not decision.get("reassign"):
-                raise ValueError("Provide one to six numeric worker IDs")
+                message = f"单条派工最多发送 {MAX_GATHER_ACTORS} 人，请拆成多条。"
+                if feudal:
+                    message += "要提交更大的整组改派，请显式指定 reassign:true。"
+                raise ActionCheckError("gather_actor_limit", message)
             if any(actor not in targets or not available_worker(targets[actor], reassign=True) for actor in actors):
                 raise ValueError("整组改派须使用本轮仍可调动的己方村民 ID")
             decision["actors"] = actors[:MAX_GATHER_ACTORS]

@@ -2,14 +2,15 @@
 
 from math import dist
 
-from ..bridge.xs_bridge import ARMY_MOVE, HERD_MOVE, LABELS, MAX_MOVE_ACTORS, MILITARY_BUILDINGS, MILITARY_TRAIN, MILITARY_UNITS
+from ..bridge.xs_bridge import LABELS, MAX_MOVE_ACTORS, MILITARY_BUILDINGS, MILITARY_UNITS, command_verb
 from ..observation.game_observation import map_point_visible
 from ..trials.build_evidence import complete
 from .action_feedback import ActionCheckError
 from .action_protocol import entity_reference, map_point
 
 
-GROUP_MOVES = {"bring_livestock": ("owned_livestock", HERD_MOVE), "rally_army": ("military", ARMY_MOVE)}
+GROUP_MOVES = {"bring_livestock": ("owned_livestock", command_verb("bring_livestock")),
+               "rally_army": ("military", command_verb("rally_army"))}
 UNIT_ACTIONS = {*GROUP_MOVES, "train_military"}
 ARRIVAL_RADIUS = 2.5
 
@@ -72,7 +73,7 @@ def validate_unit_order(decision, observed, current, size):
         raise ActionCheckError("military_training_unaffordable", "当前库存无法覆盖该兵种的实际费用。",
                                details={"cost": cost, "stocks": stocks})
     decision["training_cost"] = cost
-    return MILITARY_TRAIN
+    return command_verb("train_military")
 
 
 def group_movement(decision, snapshot):

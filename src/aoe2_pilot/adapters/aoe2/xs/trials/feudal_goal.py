@@ -9,7 +9,7 @@ from .castle_goal import CASTLE_GOAL, CASTLE_TOOL, castle_research_blocker
 from .army_goal import ARMY_GOAL, ARMY_TOOLS, FAST_CASTLE_ARMY_GOAL
 from ..actions.action_feedback import ActionCheckError
 from ..actions.action_protocol import WORK_ACTIONS_GUIDE
-from ..bridge.xs_bridge import MAP_RESOURCES, STANDARD_FEUDAL_FOOD, STANDARD_FEUDAL_SECONDS, TECH_STATES
+from ..bridge.xs_bridge import MAP_RESOURCES, STANDARD_FEUDAL_FOOD, STANDARD_FEUDAL_SECONDS, TECH_STATES, command_verb
 from ..observation.construction import FOUNDATION_TOOL
 from ..observation.economy_knowledge import KNOWLEDGE_DIRECTORY
 from ..observation.food_transition import FOOD_CONTINUITY_GUIDE, INDEPENDENT_FOOD_GUIDE
@@ -18,7 +18,6 @@ from ..observation.production import TRAINING_QUEUE_GUIDE, pending_villager_birt
 from ..observation.prompt_context import (
     DROPOFF_COMPARISON_GUIDE, GAME_ACTIONS_GUIDE, OBSERVATION_GUIDE, action_summary_for_prompt, objects_for_prompt,
 )
-from ..observation.resource_ledger import planned_building_budget
 from ..observation.resource_report import dropoff_prompt_view
 from ..observation.site_review import SITE_REVIEW_PROTOCOL, site_review_feedback
 
@@ -166,7 +165,7 @@ def validate_research(snapshot):
     blocker = research_blocker(snapshot)
     if blocker is not None:
         raise blocker
-    return 8
+    return command_verb("research_feudal")
 
 
 def evaluate_feudal(samples, commands):
@@ -249,7 +248,7 @@ def work_area_context(area):
 def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food_transition=None,
                   placements=(), references=(), action_failures=(), workforce=None,
                   auto_scout_result=None, look_options=None, last_camera=None, resource_search=None, research_queue=None,
-                  view_activity=None, site_review=None, food_plan=None, wood_area=None, food_area=None,
+                  view_activity=None, site_review=None, building_budget=None, wood_area=None, food_area=None,
                   post_feudal=False, mining_areas=None, allocation=None, resource_stats=None,
                   production=None, farm_targets=(), action_summary=(), dropoff_comparisons=None,
                   pending_items=(), pending_feedback=(), mining_survey=None, castle_trial=False,
@@ -336,15 +335,8 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
     if farm_targets:
         context["farm_targets"] = farm_targets
     recent_farms = economy.get("staffing", {}).get("farm_jobs", {}).get("recent_builds", ())
-    if food_plan is not None:
-        economy["food_plan"] = food_plan
-        if recent_farms:
-            economy["recent_farm_progress"] = recent_farms
-            economy["staffing"] = dict(economy["staffing"], farm_jobs={
-                key: value for key, value in economy["staffing"]["farm_jobs"].items() if key != "recent_builds"
-            })
-        if building_budget := planned_building_budget(snapshot, food_plan):
-            economy["planned_building_budget"] = building_budget
+    if building_budget:
+        economy["planned_building_budget"] = building_budget
     knowledge = "\n本轮参考知识（请结合实际局势选择）:\n" + "\n\n".join(references) if references else ""
     feedback = ""
     age_name = "城堡" if castle_phase else "封建"
@@ -386,9 +378,7 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
                 "仍可能有你尚未提出的用途。请把这个资源的库存和支出、其他资源的缺口"
                 "和自己原来的安排放在一起看。可直接派工的岗位见 current_target_examples，"
                 "回查线索见 recheck_actions；造田选项仍需自行选址。"
-                "结合下方 food_plan 和未完成事项，决定继续、开放新岗位，或暂时改派并写明回查条件。")
-            if next_step := (food_plan or {}).get("next_step"):
-                dispatch_note += "你原来安排的下一步：" + next_step + "。"
+                "结合未完成事项，决定继续、开放新岗位，或暂时改派并写明回查条件。")
         food_recovery_note = ""
         if recovery := staffing_review.get("food_recovery"):
             if recovery["phase"] == "interrupted":
@@ -426,7 +416,10 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
             decision_focus += ("\nstage_review 标为 needs_update 表示这条待办所写的阶段已由游戏确认达成。"
                                "请用同一 id 改写过时的目的和相关步骤，或自行结束；仍有用的经济工作可以继续。")
     if pending_feedback:
-        decision_focus += "\n待办更新结果：" + json.dumps(pending_feedback, ensure_ascii=False)
+        update_results = [dict({key: row[key] for key in ("index", "id", "status", "reason") if key in row},
+                               **({"item_status": row["item"]["status"]} if "item" in row else {}))
+                          for row in pending_feedback]
+        decision_focus += "\n待办更新结果：" + json.dumps(update_results, ensure_ascii=False)
     if site_review_updates:
         decision_focus += ("\n这些选址旧复核已失效。当前可见的同片资源已有新的交付证据或覆盖。"
                            "median_tiles_saved 是相对当前交付点的单程直线收益。"

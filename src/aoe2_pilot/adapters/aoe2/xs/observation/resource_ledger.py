@@ -3,7 +3,7 @@
 from collections import Counter
 
 from ..trials.build_evidence import complete
-from ..bridge.xs_bridge import SOURCES, STOCK_BY_SOURCE
+from ..bridge.xs_bridge import SOURCES, STOCK_BY_SOURCE, constructing
 from ..trials.placement_feedback import tile
 
 
@@ -122,7 +122,7 @@ def resource_ledger(snapshot, samples, commands, *, window_game_s=LEDGER_GAME_SE
                               unattributed_net_change=None if net is None else net - incoming + outgoing)
     complete_farms = {ident for ident, row in snapshot.records("farm").items() if complete(row)}
     worked_farms = {row["target"] for row in snapshot.records("worker").values()
-                    if row["target"] in complete_farms and row["order"] != 702}
+                    if row["target"] in complete_farms and not constructing(row)}
     return dict(window_game_s=snapshot.game_s - history[0].game_s, resources=rows,
                 farms_with_current_worker=len(worked_farms), farms_with_observed_delivery=len(farms_delivering))
 
@@ -134,8 +134,8 @@ def food_budget(snapshot, ledger, reserve):
                 shortfall=max(0, reserve - snapshot.food))
 
 
-def planned_building_budget(snapshot, plan):
-    buildings = (plan or {}).get("planned_buildings")
+def planned_building_budget(snapshot, items):
+    buildings = [kind for item in items for kind in item.get("planned_buildings", ())]
     if not buildings:
         return None
     total = sum(snapshot.building_cost(kind) for kind in buildings)

@@ -17,7 +17,9 @@ from aoe2_pilot.adapters.aoe2.xs.actions.map_action_checks import map_command
 from aoe2_pilot.adapters.aoe2.xs.observation.action_evidence import observed_action_feedback, recent_action_summary
 from aoe2_pilot.adapters.aoe2.xs.observation.farm_work import farm_assignments
 from aoe2_pilot.adapters.aoe2.xs.observation.pending_item import pending_item_view, update_pending_items
-from aoe2_pilot.adapters.aoe2.xs.observation.turn_observation import describe_feudal_turn, observe_turn, prepare_opening_prompt
+from aoe2_pilot.adapters.aoe2.xs.observation.turn_observation import (
+    describe_feudal_turn, food_decision_facts, observe_turn, prepare_opening_prompt,
+)
 from aoe2_pilot.adapters.aoe2.xs.observation.work_continuity import accepted_reassignment, reassignment_review
 
 from xs_fixtures import entity, sample
@@ -28,6 +30,37 @@ def farm(ident):
 
 
 class WorkContinuityTests(unittest.TestCase):
+    def test_food_decision_facts_keep_unknown_sources_and_live_construction_costs(self):
+        center = entity(40, "town_center", position=(35, 35, 0))
+        berries = entity(50, "berries", food=92, position=(38, 35, 0))
+        sheep = entity(60, "livestock", food=11, position=(35, 40, 0))
+        picker = entity(1, target=50, action=603, food=6, position=(38, 35, 0))
+        shepherd = entity(2, target=60, action=603, position=(35, 40, 0))
+        idle = dict(entity(3, position=(37, 35, 0)), order=700)
+        prior = sample(100, center, berries, sheep, picker, shepherd, idle, wood=54)
+        current = replace(sample(101, center, berries, dict(picker, food=0), shepherd, idle, wood=54, food=56),
+                          farm_available=True, camera=(35, 35, 0), building_wood_costs={"farm": 63, "house": 22})
+        image = Image.new("RGB", (1616, 909))
+        for snapshot, shortfall, wood_left, sites in (
+            (current, 9, None, []),
+            (replace(current, wood=64), 0, 1, ["T40"]),
+        ):
+            with self.subTest(wood=snapshot.wood):
+                history = [prior, snapshot]
+                view = observe_turn(snapshot, image, history, {1, 2, 3}, (), feudal_trial=True, map_actions=True)
+                context = describe_feudal_turn(view, history, (), (), {}, None, post_feudal=False)
+                facts = food_decision_facts(snapshot, context)
+                work = facts["food"]["current_work_by_source"]
+                self.assertEqual(work["berries"]["workers"], 1)
+                self.assertEqual(work["berries"]["remaining_by_target"], {"B50": 92})
+                self.assertEqual(work["livestock"]["remaining_by_target"], {"F60": None})
+                self.assertEqual(facts["food"]["observed_income_by_source"], {"berries": 6})
+                self.assertEqual(facts["farm"]["wood_cost"], 63)
+                self.assertEqual(facts["farm"]["wood_shortfall"], shortfall)
+                self.assertEqual(facts["farm"]["wood_after_one_if_built"], wood_left)
+                self.assertEqual(facts["farm"]["dropoff_sites"], sites)
+                self.assertEqual(facts["housing"]["house_wood_cost"], 22)
+
     def test_turn_observation_shows_current_jobs_and_conservative_returning_source(self):
         field = farm(30)
         center = entity(40, "town_center")
@@ -39,10 +72,33 @@ class WorkContinuityTests(unittest.TestCase):
         view = observe_turn(current, Image.new("RGB", (800, 600)), [prior], {1, 2}, (),
                             feudal_trial=True, map_actions=True)
         jobs = {row["id"]: row["current_job"] for row in view.descriptions if row["kind"] == "worker"}
-        self.assertEqual(jobs[1], dict(kind="farm", target="P30", phase="assigned", carrying={"food": 6},
-                                       farm_would_open_if_reassigned=True))
-        self.assertEqual(jobs[2], dict(kind="livestock", target="F60", phase="returning_to_dropoff",
-                                       carrying={"food": 9}))
+        self.assertEqual(jobs[1], dict(kind="farm", target="P30", source_id=30, resource="food",
+                                       phase="returning_to_dropoff", dropoff_id=40, carrying={"food": 6},
+                                       source_status="farm_target_confirmed", farm_would_open_if_reassigned=True))
+        self.assertEqual(jobs[2], dict(kind="livestock", target="F60", source_id=60, resource="food",
+                                       phase="returning_to_dropoff", dropoff_id=40, carrying={"food": 9},
+                                       source_status="source_unconfirmed",
+                                       last_seen_source=dict(game_s=100, kind="livestock", target="F60", remaining=32)))
+        context = describe_feudal_turn(view, [prior, current], (), (), {}, None, post_feudal=False)
+        self.assertEqual(context.allocation["resources"]["food"]["worker_source_status"], {"returning_to_dropoff": [1, 2]})
+        item = dict(status="active", purpose="核对交粮", next_step="决定是否改派",
+                    staffing_intent=dict(expected_resource="food", actors=[1, 2]))
+        pending = pending_item_view(item, (), snapshot=current, allocation=context.allocation, jobs=view.worker_jobs)
+        rows = pending["staffing_intent_review"]["current_jobs"]
+        self.assertEqual([(row["target_id"], row["phase"], row["dropoff_id"]) for row in rows],
+                         [(30, "returning_to_dropoff", 40), (60, "returning_to_dropoff", 40)])
+
+    def test_unknown_remaining_is_distinct_from_depletion_in_both_worker_views(self):
+        worker = entity(11, target=20, action=609)
+        image = Image.new("RGB", (800, 600))
+        for amount, source_state, self_phase in ((-1, "source_unconfirmed", "source_unconfirmed"),
+                                                  (0, "target_depleted", "depleted")):
+            with self.subTest(amount=amount):
+                current = sample(101, worker, entity(20, "berries", food=amount))
+                view = observe_turn(current, image, (), (), (), feudal_trial=True, map_actions=True)
+                context = describe_feudal_turn(view, (), (), (), {}, None, post_feudal=False)
+                self.assertEqual(view.worker_jobs[11]["phase"], self_phase)
+                self.assertEqual(context.allocation["resources"]["food"]["worker_source_status"], {source_state: [11]})
 
     def test_accepted_order_still_waits_for_departure_and_exposes_open_farms(self):
         deer = dict(entity(50, "hunt", food=140), predator=False, life_state="alive")
@@ -116,10 +172,13 @@ class WorkContinuityTests(unittest.TestCase):
                     commands = (command,)
                     view = observe_turn(current, image, samples, (), commands, feudal_trial=True, map_actions=True)
                     context = describe_feudal_turn(view, samples, commands, (), {}, None, post_feudal=False)
+                    item = dict(status="active", purpose="补粮", next_step="核实农田",
+                                last_action=dict(action_id="8.1", status="accepted"))
                     prompt = prepare_opening_prompt(
                         view, context, {}, commands, None, action_failures=(), auto_scout_result=None,
-                        resource_views=(), search_intent=None, pending_site_review=None, food_plan=None,
-                        last_model_choice=None, post_feudal=False, log=log, turn=9, samples=samples)[0]
+                        resource_views=(), pending_site_review=None,
+                        last_model_choice=None, post_feudal=False, log=log, turn=9, samples=samples,
+                        pending_items={"todo-5-1": item})[0]
                     economy = json.loads(next(line.split("：", 1)[1] for line in prompt.splitlines()
                                               if line.startswith("当前调配表：")))
                     build, = economy["staffing"]["farm_jobs"]["recent_builds"]
@@ -128,6 +187,10 @@ class WorkContinuityTests(unittest.TestCase):
                     self.assertEqual(feedback["current_farm_states"], {"50": old_state})
                     self.assertEqual(feedback["food_workers_net_change"], net)
                     self.assertEqual(prompt.count('"work_reassignment":'), 1)
+                    pending, = json.loads(next(line.partition("：")[2] for line in prompt.splitlines()
+                                              if line.startswith("你提出的未完成事项：")))
+                    self.assertEqual(pending["status"], "active")
+                    self.assertEqual(pending["last_action"]["observed"]["state"], state)
 
     def test_house_reassignment_reports_vacated_farm_and_camera_to_return(self):
         center = entity(40, "town_center", position=(35, 35, 0))
@@ -200,7 +263,8 @@ class WorkContinuityTests(unittest.TestCase):
             with self.subTest(receipt_code=receipt_code), TemporaryDirectory() as directory:
                 out = Path(directory)
                 collector = Mock(token=42)
-                collector.wait.return_value = replace(before, game_s=101, receipt=dict(code=receipt_code, game_s=101))
+                collector.wait.return_value = replace(before, game_s=101, receipt=dict(
+                    sequence=1, verb=5, target=50, code=receipt_code, game_s=101))
                 feedback, commands = Mock(), []
                 with patch("aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch.publish"):
                     dispatch_command(out, collector, 1, 5, dict(decision), view, turn=9, log=out / "actions.jsonl",

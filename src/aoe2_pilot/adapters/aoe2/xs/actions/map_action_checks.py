@@ -11,7 +11,7 @@ from .build_site import farm_view_error, footprint_clear
 from .build_site import build_footprint_conflict, resource_grounding
 from .build_site import layout_for_point, occupied_tiles, overlaps_resource_tiles, recent_resource_obstacles
 from .action_feedback import ActionCheckError
-from ..bridge.xs_bridge import LABELS, RESOURCES, SCOUT_MOVE, available_worker
+from ..bridge.xs_bridge import LABELS, RESOURCES, available_worker, command_verb, constructing
 from ..observation.game_observation import RESOURCE_QUANTITY, entity_in_playfield, map_point_visible
 from ..observation.work_area import DELIVERY_HISTORY_GAME_S, MIN_FOREST_TREES, WORK_AREA_TILES, connected_trees
 
@@ -36,7 +36,7 @@ def require_available_worker(actor, observed, current, reassign):
             message = f"村民 {actor} 在游戏 {snapshot.game_s} 秒的校验观察中不可用，请从新观察里选人。"
         elif available_worker(worker, reassign):
             continue
-        elif worker["action"] == 602 or worker["order"] == 702:
+        elif constructing(worker):
             state, message = "building", f"村民 {actor} 正在施工，请等其完工或另选人。"
         else:
             state = "requires_reassign"
@@ -69,21 +69,21 @@ def map_command(decision, observed, current, size, *, samples=(), placements=())
             raise ValueError("斥候落点超出本帧地图网格，请选当前画面内的一段")
         if dist(scout["position"][:2], decision["point"]) < 1.5:
             raise ValueError("斥候已在该点附近，请选另一个点")
-        return SCOUT_MOVE
+        return command_verb("scout")
     if decision["action"] == "camera" and decision.get("site"):
         if any(abs(value - center) > 17 for value, center in zip(decision["point"], current.camera)):
             raise ActionCheckError("site_out_of_reach", "该地点离当前镜头太远，请先向它所在方向移一段")
-        return 4
+        return command_verb("camera")
     if decision["action"] == "camera" and decision["target"] >= 0:
         target = current.entities.get(decision["target"])
         original = observed.entities.get(decision["target"])
         if original and original["kind"] == "scout":
             raise ActionCheckError("scout_camera_disabled", "斥候独立探路。请使用固定地点切镜头。")
         if target and original and target["kind"] == original["kind"] == "town_center":
-            return 4
+            return command_verb("camera")
         if not target or any(abs(value - center) > 17 for value, center in zip(decision["point"], current.camera)):
             raise ValueError("目标离当前镜头太远，请先向它所在方向移一段")
-        return 4
+        return command_verb("camera")
     if (decision["action"] == "build" and decision["building"] == "farm"
             and current.farm_available is False):
         raise ValueError("游戏报告本局当前无法建造农田。")
@@ -97,7 +97,7 @@ def map_command(decision, observed, current, size, *, samples=(), placements=())
             raise farm_view_error(observed, decision["point"])
         raise ActionCheckError("point_outside_view", "坐标在可确认地面之外，先用 camera 和目标的资源ID移到中央，再选落点")
     if decision["action"] == "camera":
-        return 4
+        return command_verb("camera")
     actor = decision["actors"][0]
     reassign = decision.get("reassign", False)
     require_available_worker(actor, observed, current, reassign)
@@ -127,7 +127,7 @@ def map_command(decision, observed, current, size, *, samples=(), placements=())
     cost = current.building_cost(decision["building"])
     if current.wood < cost:
         raise ActionCheckError("insufficient_wood", f"木材未达到建造预算，需要 {cost:g}，当前 {current.wood}")
-    return 6 if reassign else 3
+    return command_verb("build", reassign=reassign)
 
 
 def local_activity(snapshot, point):
@@ -479,6 +479,21 @@ def same_service_area(review, previous):
             and not set(current["source_ids"]).isdisjoint(old["source_ids"]))
 
 
+def overlapping_proposals(review, previous):
+    if review["building"] != previous["building"]:
+        return False
+    _, overlaps = footprint_relation(footprint_bounds(review["point"], review["building"]),
+                                     footprint_bounds(previous["point"], previous["building"]))
+    return overlaps
+
+
+def matching_site_review(review, candidates):
+    """Bind a nearby retry only when it identifies one previously reviewed proposal."""
+    matches = [candidate for candidate in candidates
+               if overlapping_proposals(review, candidate) and same_service_area(review, candidate)]
+    return matches[0] if len(matches) == 1 else None
+
+
 def needs_site_review(review, previous, accept_tradeoff):
     if review.get("blocked_by") or not accept_tradeoff or previous is None:
         return True
@@ -489,9 +504,7 @@ def needs_site_review(review, previous, accept_tradeoff):
         if review["building"] != previous["building"] or not same_service_area(review, previous):
             return True
         if review["point"] != previous["point"]:
-            _, overlaps = footprint_relation(footprint_bounds(review["point"], review["building"]),
-                                             footprint_bounds(previous["point"], previous["building"]))
-            if not overlaps or "possible_footprint_overlap" in review["checks"]:
+            if not overlapping_proposals(review, previous) or "possible_footprint_overlap" in review["checks"]:
                 return True
     elif not same_site(review, previous):
         return True

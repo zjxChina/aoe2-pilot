@@ -2,7 +2,8 @@
 
 from dataclasses import dataclass
 
-from ..actions.action_protocol import require_decision_action
+from ..actions.action_feedback import action_outcome
+from ..actions.action_protocol import action_id, require_decision_action
 from ..actions.unit_orders import UNIT_ACTIONS
 
 
@@ -52,10 +53,6 @@ def batch_dependencies(request, index, count):
     return dependencies
 
 
-def action_id(turn, index):
-    return f"{turn}.{index}"
-
-
 def run_batch(actions, turn, execute, skipped, *, is_batch=True):
     """Validate and run each step in order, preserving its original position."""
     boundary = None
@@ -64,6 +61,7 @@ def run_batch(actions, turn, execute, skipped, *, is_batch=True):
         ident = action_id(turn, index)
         if boundary is not None:
             skipped(request, ident, boundary)
+            results[index] = StepResult("not_attempted", boundary)
             continue
         try:
             dependencies = batch_dependencies(request, index, len(actions)) if is_batch else ()
@@ -83,3 +81,32 @@ def run_batch(actions, turn, execute, skipped, *, is_batch=True):
         outcome = execute(request, ident)
         results[index] = outcome
         boundary = outcome.boundary
+    return results
+
+
+def linked_step_outcomes(updates, turn, results=None, *, overflow=0, feedback=()):
+    """Give linked steps a result even when the reply or batch budget kept them from running."""
+    outcomes = {}
+    recorded = {row.get("action_id"): row for row in feedback}
+    for update in updates:
+        step = update.get("action_step")
+        if step is None:
+            continue
+        ident = action_id(turn, step)
+        if ident in recorded:
+            outcomes[ident] = action_outcome(recorded[ident])
+            continue
+        if results is None:
+            outcome = StepResult("not_sent", "invalid_decision")
+        elif step in results:
+            outcome = results[step]
+        elif step <= len(results) + overflow:
+            outcome = StepResult("not_sent", "batch_budget_exceeded")
+        else:
+            outcome = StepResult("not_sent", "action_step_missing")
+        delivery = outcome.status if outcome.status in ("not_sent", "not_attempted", "not_applicable", "unknown") else "sent"
+        receipt = {"not_sent": "not_applicable", "not_attempted": "not_applicable", "partial": "accepted"}.get(
+            outcome.status, outcome.status)
+        outcomes[ident] = action_outcome(dict(status=outcome.status, delivery=delivery, receipt_status=receipt,
+                                              reason_code=outcome.reason_code))
+    return outcomes

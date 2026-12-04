@@ -15,6 +15,7 @@ from aoe2_pilot.adapters.aoe2.xs.bridge.xs_bridge import END, MAGIC, ROW, decode
 from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
 from aoe2_pilot.adapters.aoe2.xs.observation.game_observation import build_observation, visible_resource_stats
 from aoe2_pilot.adapters.aoe2.xs.observation.production import town_center_production
+from aoe2_pilot.adapters.aoe2.xs.observation.resource_ledger import planned_building_budget
 from xs_fixtures import entity, sample
 from aoe2_pilot.adapters.aoe2.xs.observation.workforce import workforce_context
 
@@ -110,9 +111,9 @@ class FeudalTests(unittest.TestCase):
                           hit_points=50, max_hit_points=600)
         view = replace(sample(30, entity(61, "town_center"), foundation, wood=200), age=0, feudal_state=0,
                        building_wood_costs={"lumber_camp": 50, "mill": 50, "mining_camp": 50})
-        plan = dict(purpose="准备经济", next_step="建磨坊和兵营", review_when="开工",
-                    planned_buildings=["mill", "barracks"])
-        prompt = feudal_prompt(view, [], {}, [], None, food_plan=plan)
+        items = [dict(planned_buildings=["mill"]), dict(planned_buildings=["barracks"])]
+        budget = planned_building_budget(view, items)
+        prompt = feudal_prompt(view, [], {}, [], None, building_budget=budget)
         allocation = json.loads(next(line.split("：", 1)[1] for line in prompt.splitlines()
                                      if line.startswith("当前调配表：")))
         self.assertEqual(allocation["planned_building_budget"], dict(wood_stock=200, total_wood=225, additional_wood=25))

@@ -4,7 +4,7 @@ from math import dist, floor
 
 from .build_evidence import complete, dropoff_delivery
 from ..actions.building_space import FOOTPRINT_WIDTHS, footprint_obstacles
-from ..bridge.xs_bridge import BUILDINGS
+from ..bridge.xs_bridge import BUILDINGS, constructing
 
 
 PLACEMENT_WAIT_GAME_S = 18
@@ -52,7 +52,7 @@ def placement_record(snapshot, history, kind, site, attempts):
     waited = snapshot.game_s - latest["game_s"]
     matured = sum(snapshot.game_s - order["game_s"] >= PLACEMENT_WAIT_GAME_S for order in attempts)
     latest_actor = snapshot.records("worker").get(latest["actors"][0], {})
-    builder_busy = latest_actor.get("action") == 602 or latest_actor.get("order") == 702
+    builder_busy = constructing(latest_actor)
     other_structure = None
     if builder_busy:
         targets = [snapshot.entities.get(latest_actor.get(key), {}) for key in ("target", "secondary_target")]

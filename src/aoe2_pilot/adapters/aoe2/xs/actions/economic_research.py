@@ -1,6 +1,6 @@
 """Offer and validate optional economic research on the native game queues."""
 
-from ..bridge.xs_bridge import ECONOMIC_RESEARCH, ECONOMIC_TECHS, LABELS, TECH_STATES
+from ..bridge.xs_bridge import ECONOMIC_TECHS, LABELS, TECH_STATES, command_verb
 from ..trials.build_evidence import complete
 from .action_feedback import ActionCheckError
 
@@ -54,4 +54,4 @@ def validate_economic_research(decision, snapshot):
     if missing := missing_research_resources(snapshot, cost):
         raise ActionCheckError("insufficient_research_resources", "当前资源不足以研究该科技。", details={"unaffordable": missing})
     decision["research_cost"] = {resource: amount for resource, amount in cost.items() if amount > 0}
-    return ECONOMIC_RESEARCH
+    return command_verb("research")

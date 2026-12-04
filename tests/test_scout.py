@@ -16,8 +16,8 @@ from aoe2_pilot.adapters.aoe2.xs.observation.game_observation import build_obser
 from aoe2_pilot.adapters.aoe2.xs.observation.game_observation import resource_search_context, scout_feedback, view_point
 from aoe2_pilot.adapters.aoe2.xs.observation.game_observation import remember_decision_reason
 from aoe2_pilot.adapters.aoe2.xs.observation.action_evidence import recent_action_summary
-from aoe2_pilot.adapters.aoe2.xs.observation.pending_item import pending_item_view, update_pending_item
-from aoe2_pilot.adapters.aoe2.xs.observation.game_observation import retain_view_reason, update_resource_search_intent
+from aoe2_pilot.adapters.aoe2.xs.observation.pending_item import pending_item_view, update_pending_item, update_pending_items
+from aoe2_pilot.adapters.aoe2.xs.observation.game_observation import retain_view_reason
 from aoe2_pilot.adapters.aoe2.xs.observation.resource_report import mining_survey_feedback, resource_report
 from aoe2_pilot.adapters.aoe2.xs.observation.turn_observation import describe_feudal_turn, observe_turn
 from xs_fixtures import entity, sample
@@ -110,7 +110,6 @@ class ScoutTests(unittest.TestCase):
         answer = {"action": "camera", "direction": "right", "reason": reason}
         decision = parse_decision(answer, {}, map_actions=True, feudal=True, camera_steps=options)
         command = dict(retain_view_reason(decision, answer), sequence=47, game_s=1023)
-        self.assertIsNone(update_resource_search_intent(answer, None, first.game_s))
         after = replace(first, game_s=1024, camera=(115, 170, -1))
         search = resource_search_context(after, [{"kind": "wood", "nearby_trees": 14}], {}, [], commands=[command])
         self.assertEqual(search["last_view_intent"], dict(reason=reason, action="camera", sequence=47, game_s=1023))
@@ -122,27 +121,35 @@ class ScoutTests(unittest.TestCase):
 
     def test_model_can_continue_change_or_end_resource_search_across_frames(self):
         first = replace(sample(25), camera=(99, 175, 0), view_scope="full")
-        command = {"action": "camera", "direction": "up", "search_for": "berries"}
-        intent = update_resource_search_intent(command, None, first.game_s)
+        command = dict(action="camera", direction="up", pending_items=[dict(
+            status="active", purpose="寻找食物", next_step="回看新镜头", search_for="berries", action_step=1)])
+        items, _ = update_pending_items(command, {}, (), 1, game_s=first.game_s)
+        ident, = items
         options = camera_steps(first, (1304, 728))
         decision = parse_decision(command, {}, map_actions=True, feudal=True, camera_steps=options)
         next_view = replace(first, game_s=35, camera=(*decision["point"], 0))
-        empty = resource_search_context(next_view, [{"kind": "hunt"}], {}, [], intent=intent)
-        self.assertEqual(empty["intent"]["resource"], "berries")
-        self.assertEqual(empty["intent"]["current_candidates"], 0)
-        self.assertEqual(update_resource_search_intent({"action": "train"}, intent, 40), intent)
-        self.assertEqual(update_resource_search_intent({"search_for": ["berries"]}, intent, 41), intent)
-        self.assertEqual(update_resource_search_intent({"search_for": "berries"}, intent, 42), intent)
+        empty = resource_search_context(next_view, [{"kind": "hunt"}], {}, [])
+        waiting = pending_item_view(items[ident], (), resource_search=empty)
+        self.assertEqual(waiting["search_for"], "berries")
+        self.assertEqual(waiting["search_review"]["view_candidates"], 0)
+        self.assertEqual(update_pending_items({"action": "train"}, items, (), 2)[0], items)
+        # A free-floating hint does not change the cross-turn item.
+        self.assertEqual(update_pending_items({"search_for": "wood"}, items, (), 2)[0], items)
+        invalid = dict(pending_items=[dict(id=ident, status="active", search_for=["berries"])])
+        self.assertEqual(update_pending_items(invalid, items, (), 2)[0], items)
         berry_view = replace(first, game_s=45)
-        found = resource_search_context(berry_view, [{"kind": "berries"}], {}, [empty["current"]], intent=intent)
-        self.assertEqual(found["intent"]["current_candidates"], 1)
-        prompt = feudal_prompt(berry_view, [], {}, [], None, resource_search=found)
-        self.assertIn('"intent": {"resource": "berries", "since_game_s": 25, "current_candidates": 1', prompt)
-        broader = update_resource_search_intent({"search_for": "food"}, intent, 50)
-        overview = resource_search_context(replace(berry_view, game_s=51), [{"kind": "berries"}], {},
-                                           [empty["current"]], intent=broader)
-        self.assertEqual(overview["intent"]["recent_centers_with_candidates"], [empty["current"]["center"]])
-        self.assertIsNone(update_resource_search_intent({"search_for": None}, broader, 52))
+        found = resource_search_context(berry_view, [{"kind": "berries"}], {}, [empty["current"]])
+        self.assertEqual(pending_item_view(items[ident], (), resource_search=found)["search_review"]["view_candidates"], 1)
+        broader = dict(pending_items=[dict(id=ident, status="active", search_for="food", reason="回看所有食物")])
+        items, _ = update_pending_items(broader, items, (), 3)
+        overview = pending_item_view(items[ident], (), resource_search=found)
+        self.assertEqual(overview["search_review"]["recent_centers_with_candidates"], [empty["current"]["center"]])
+        prompt = feudal_prompt(berry_view, [], {}, [], None, resource_search=found, pending_items=[overview])
+        self.assertIn('"search_for": "food"', prompt)
+        closed = dict(pending_items=[dict(id=ident, status="closed", reason="有可用食物")])
+        items, _ = update_pending_items(closed, items, (), 4)
+        self.assertFalse(items)
+        self.assertNotIn("intent", found)
 
     def test_resource_search_preserves_other_views_and_marks_recent_return_directions(self):
         size = (1304, 728)

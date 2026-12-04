@@ -8,7 +8,8 @@ from aoe2_pilot.adapters.aoe2.xs.observation.economy_knowledge import knowledge_
 from aoe2_pilot.adapters.aoe2.xs.observation.resource_report import dropoff_comparisons, dropoff_focus
 from aoe2_pilot.adapters.aoe2.xs.observation.farm_work import farm_assignments
 from aoe2_pilot.adapters.aoe2.xs.trials.feudal_goal import feudal_prompt
-from aoe2_pilot.adapters.aoe2.xs.observation.food_transition import food_context, food_status, update_food_plan
+from aoe2_pilot.adapters.aoe2.xs.observation.food_transition import food_context, food_status
+from aoe2_pilot.adapters.aoe2.xs.observation.pending_item import update_pending_items
 from aoe2_pilot.adapters.aoe2.xs.observation.resource_ledger import resource_ledger
 from aoe2_pilot.adapters.aoe2.xs.observation.prompt_context import OBJECT_COLUMNS
 from aoe2_pilot.adapters.aoe2.xs.observation.turn_observation import describe_feudal_turn, observe_turn
@@ -63,6 +64,30 @@ class FoodTransitionTests(unittest.TestCase):
         self.assertEqual(known["ordinary_targets"][0]["life_state"], "dead")
         self.assertTrue(known["hunt_with_retaliation_risk"][0]["can_retaliate"])
         self.assertEqual(known["confirmed_depleted"], ["B44"])
+
+    def test_unknown_food_preserves_last_known_site_until_actual_depletion(self):
+        worker = entity(11, target=44, action=609)
+        berries = entity(44, "berries", food=20)
+        before = replace(full(10, berries, worker), view_request=1)
+        now = replace(full(11, dict(berries, food=-1), worker), view_request=2)
+        later_view = replace(full(11, dict(berries, food=72), worker), view_request=3)
+        samples = [before, now, later_view]
+        context = food_context(now, samples, [], {44})
+        self.assertEqual(context["food_choices"]["confirmed_depleted"], [])
+        self.assertEqual(context["food_choices"]["ordinary_targets"], [])
+        site, = context["berry_sites"]
+        self.assertEqual(site["last_seen_game_s"], 10)
+        self.assertFalse(site["currently_actionable"])
+        image = Image.new("RGB", (800, 600))
+        view = observe_turn(now, image, samples, {11}, (), feudal_trial=True, map_actions=True)
+        self.assertEqual(view.worker_jobs[11]["source_status"], "source_unconfirmed")
+        turn = describe_feudal_turn(view, samples, (), (), {}, None, post_feudal=False)
+        task_site, = turn.allocation["resource_report"]["food"]["sites"]
+        self.assertEqual((task_site["last_seen_remaining"], task_site["current_remaining"]), (20, None))
+        depleted = full(12, dict(berries, food=0), worker)
+        known = food_context(depleted, samples, [], {44})
+        self.assertEqual(known["food_choices"]["confirmed_depleted"], ["B44"])
+        self.assertEqual(known["berry_sites"], [])
 
     def test_farm_gather_uses_newest_occupation_and_rejects_multiple_workers(self):
         farm = dict(entity(45, "farm"), build_points=15, required_points=15, hit_points=480, max_hit_points=480)
@@ -139,15 +164,22 @@ class FoodTransitionTests(unittest.TestCase):
         self.assertFalse(summary["active_food_work_seen"])
 
     def test_model_plan_is_visible_after_temporary_actions_and_can_be_cleared(self):
-        plan = dict(purpose="恢复采食", next_step="攒木后造田", review_when="木材够造田")
-        saved = update_food_plan({"action": "gather", "food_plan": plan}, None)
-        for action in ("build", "camera", "observe"):
-            saved = update_food_plan({"action": action}, saved)
-        self.assertEqual(saved, plan)
-        self.assertEqual(update_food_plan({"food_plan": {"purpose": "未写完"}}, saved), saved)
-        prompt = feudal_prompt(full(20), [], {}, [], None, food_plan=saved)
+        plan = dict(status="deferred", purpose="恢复采食", next_step="核对田位",
+                    review_if={"all": [dict(metric="farm_wood_shortfall", op="lte", value=0)]})
+        saved, _ = update_pending_items(dict(action="gather", pending_items=[plan]), {}, (), 1)
+        ident, = saved
+        for turn, action in enumerate(("build", "camera", "observe"), 2):
+            saved, feedback = update_pending_items(dict(action=action), saved, (), turn)
+            self.assertEqual(feedback, [])
+        self.assertEqual(saved, {ident: plan})
+        unchanged, feedback = update_pending_items(dict(pending_items=[dict(status="active", purpose="未写完")]),
+                                                   saved, (), 5)
+        self.assertEqual((unchanged, feedback[0]["status"]), (saved, "invalid"))
+        prompt = feudal_prompt(full(20), [], {}, [], None, pending_items=[dict(plan, id=ident)])
         self.assertIn(plan["next_step"], prompt)
-        self.assertIsNone(update_food_plan({"food_plan": None}, saved))
+        closed, _ = update_pending_items(dict(pending_items=[dict(id=ident, status="closed", reason="已有食物来源")]),
+                                         saved, (), 6)
+        self.assertEqual(closed, {})
 
     def test_arrival_and_discovery_are_independent_and_berry_site_survives_view_change(self):
         scout = entity(31, "scout", position=(5, 5, 0))
@@ -185,10 +217,9 @@ class FoodTransitionTests(unittest.TestCase):
             ({"action": "build", "building": "farm"}, None,
              ("economy-allocation", "food-income", "building-layout")),
             ({"action": "gather", "resource": "stone"}, None, ("economy-allocation", "stone-income")),
-            ({"action": "camera"}, {"resource": "berries"},
+            ({"action": "camera", "action_id": "7.1"}, {"7.1": "berries"},
              ("economy-allocation", "food-income", "find-food-xs")),
-            ({"action": "observe", "food_plan_changed": True}, None, ("economy-allocation", "food-income")),
-            ({"action": "observe"}, {"resource": "berries"}, ("economy-allocation",)),
+            ({"action": "observe", "action_id": "7.1"}, {"7.1": "berries"}, ("economy-allocation",)),
             ({"action": "gather", "resource": "farm"}, None, ("economy-allocation", "food-income")),
             ({"action": "observe", "knowledge_card": "gold-income"}, None,
              ("economy-allocation", "gold-income")),
@@ -197,13 +228,24 @@ class FoodTransitionTests(unittest.TestCase):
         )
         for choice, intent, expected in cases:
             with self.subTest(choice=choice, intent=intent):
-                cards = select_economy_cards(choice, search_intent=intent)
+                cards = select_economy_cards(choice, search_by_action=intent)
                 self.assertEqual(cards, expected)
                 prompt = feudal_prompt(full(9), [], {}, [], None,
                                        references=tuple(knowledge[card] for card in cards))
                 for card, body in knowledge.items():
                     self.assertTrue(body)
                     self.assertEqual(body in prompt, card in cards)
+
+    def test_linked_search_controls_automatic_cards_and_explicit_requests_still_work(self):
+        answer = dict(action="camera", search_for="wood", site="berries-44")
+        parsed = dict(action="camera", action_id="7.1", site="berries-44")
+        choice = knowledge_choice(answer, parsed)
+        self.assertEqual(select_economy_cards(choice), ("economy-allocation",))
+        linked = {"7.1": "berries"}
+        self.assertEqual(select_economy_cards(choice, search_by_action=linked),
+                         ("economy-allocation", "food-income", "find-food-xs"))
+        explicit = knowledge_choice(dict(answer, knowledge_card="stone-income"), parsed)
+        self.assertIn("stone-income", select_economy_cards(explicit, search_by_action=linked))
 
     def test_wood_site_comparison_gets_references_before_the_first_build_decision(self):
         camera = {"action": "camera", "site": "forest-1"}

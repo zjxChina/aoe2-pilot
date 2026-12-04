@@ -5,13 +5,15 @@ from ..bridge.xs_bridge import RESOURCES, SOURCES, STOCK_BY_SOURCE
 
 
 BASE_ECONOMY_CARD = "economy-allocation"
-ECONOMY_CARDS = (BASE_ECONOMY_CARD, "food-income", "wood-income", "gold-income",
+FOOD_TRANSITION_EXPERIENCE = "food-transition-experience"
+ECONOMY_CARDS = (BASE_ECONOMY_CARD, "food-income", FOOD_TRANSITION_EXPERIENCE, "wood-income", "gold-income",
                  "stone-income", "resource-dropoff", "building-layout", "find-food-xs", "villager-production",
                  "feudal-prerequisites", "castle-prerequisites", "economic-research")
 
 CARD_TOPICS = (
     "按现有收入、库存和近期支出调整各资源分工",
     "接续食物来源、判断何时转采或发展农田",
+    "对局复盘中天然食物与农田并行的经验，比较余量、人手和开田时机",
     "散木采尽或伐木工转场后，比较当前工作区和成片树林",
     "根据实际黄金用途、交付距离和收入决定采金",
     "判断采石用途、所需人手和是否值得新建营地",
@@ -66,17 +68,17 @@ def consult_knowledge(answer, previous):
     return plan, "loaded", "查阅完成。先比较可行办法，再决定本轮行动。"
 
 
-def knowledge_choice(answer, decision=None, *, food_plan_changed=False):
+def knowledge_choice(answer, decision=None):
     """Keep parsed action semantics and the model's explicit requests."""
-    choice = {key: decision[key] for key in ("action", "resource", "building") if decision and key in decision}
-    return dict(choice, knowledge_card=answer.get("knowledge_card"), search_for=answer.get("search_for"),
-                food_plan_changed=food_plan_changed)
+    choice = {key: decision[key] for key in ("action", "action_id", "resource", "building") if decision and key in decision}
+    return dict(choice, knowledge_card=answer.get("knowledge_card"))
 
 
-def select_economy_cards(last_choice=None, *, search_intent=None, dropoff_resources=(), research_not_ready=False, castle_not_ready=False):
+def select_economy_cards(last_choice=None, *, search_by_action=None, dropoff_resources=(), research_not_ready=False,
+                         castle_not_ready=False):
     if isinstance(last_choice, list):
         selected = {card for choice in last_choice
-                    for card in select_economy_cards(choice, search_intent=search_intent,
+                    for card in select_economy_cards(choice, search_by_action=search_by_action,
                                                      dropoff_resources=dropoff_resources,
                                                      research_not_ready=research_not_ready,
                                                      castle_not_ready=castle_not_ready)}
@@ -109,11 +111,7 @@ def select_economy_cards(last_choice=None, *, search_intent=None, dropoff_resour
     for stock in dropoff_resources:
         selected.update((f"{stock}-income", "resource-dropoff"))
 
-    if choice.get("food_plan_changed"):
-        selected.add("food-income")
-    search = choice.get("search_for")
-    if search is None and action in ("camera", "scout"):
-        search = (search_intent or {}).get("resource")
+    search = ((search_by_action or {}).get(choice.get("action_id")) if action in ("camera", "scout") else None)
     for kind in (search, choice.get("resource") if action == "gather" else None):
         if isinstance(kind, str):
             stock = STOCK_BY_SOURCE.get(kind, kind)

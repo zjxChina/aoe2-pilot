@@ -82,7 +82,7 @@ class ResourceReportTests(unittest.TestCase):
             def prepare(site_review):
                 return prepare_opening_prompt(
                     view, context, {}, (), None, action_failures=(), auto_scout_result=None, resource_views=(),
-                    search_intent=None, pending_site_review=site_review, food_plan=None, last_model_choice=None,
+                    pending_site_review=site_review, last_model_choice=None,
                     post_feudal=False, log=log, turn=1, task_profile=EARLY_ECONOMY)[0]
 
             initial_prompt, prompt = prepare(None), prepare(review)
@@ -169,7 +169,7 @@ class ResourceReportTests(unittest.TestCase):
             for profile in (None, EARLY_ECONOMY):
                 prompt = prepare_opening_prompt(
                     view, context, {}, (), None, action_failures=(), auto_scout_result=None, resource_views=(),
-                    search_intent=None, pending_site_review=None, food_plan=None, last_model_choice=None,
+                    pending_site_review=None, last_model_choice=None,
                     post_feudal=False, log=log, turn=1, task_profile=profile)[0]
                 comparison = next(line for line in prompt.splitlines() if line.startswith("交付点比较："))
                 comparisons.append(json.loads(comparison.split("：", 1)[1])["food"])
@@ -208,7 +208,7 @@ class ResourceReportTests(unittest.TestCase):
             for profile in (None, EARLY_ECONOMY):
                 prompt, _, _ = prepare_opening_prompt(
                     view, context, {}, (), None, action_failures=(), auto_scout_result=None, resource_views=(),
-                    search_intent=None, pending_site_review=None, food_plan=None, last_model_choice=None,
+                    pending_site_review=None, last_model_choice=None,
                     post_feudal=False, log=log, turn=1, task_profile=profile)
                 self.assertIn(json.dumps(continuity, ensure_ascii=False), prompt)
                 self.assertEqual(prompt.count('"owned_livestock":'), 1)

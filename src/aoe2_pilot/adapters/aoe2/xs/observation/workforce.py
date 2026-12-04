@@ -4,7 +4,7 @@ from itertools import chain
 from math import dist
 
 from ..bridge.xs_bridge import LABELS, SOURCES, STOCK_BY_SOURCE, available_worker, idle
-from ..trials.build_evidence import DROP_OFFS, complete
+from ..trials.build_evidence import available_dropoff, complete
 from .game_observation import RESOURCE_QUANTITY
 
 
@@ -27,26 +27,92 @@ def worker_target_kinds(snapshot, samples, workers):
     return known
 
 
-def gathering_workers(snapshot, samples, workers):
-    """Group workers by current orders or loads, using sightings only to resolve target types."""
-    known = worker_target_kinds(snapshot, samples, workers)
+def source_status(kind, ident, row):
+    details = dict(kind=kind, target=f"{LABELS[kind]}{ident}")
+    quantity = RESOURCE_QUANTITY.get(kind)
+    if quantity and (remaining := row.get(quantity, -1)) >= 0:
+        details["remaining"] = remaining
+    if kind == "hunt":
+        life = row.get("life_state", "unknown")
+        details.update(life_state=life, can_retaliate=False if life == "dead" else row.get("predator"))
+    return details
+
+
+def vacates_farm(farm, actors):
+    return (farm["state"] == "occupied" and actors.issuperset(farm["workers"])
+            and actors.issuperset(farm["possible_workers"]))
+
+
+def worker_jobs(snapshot, samples, farms, *, actors=None, previous_view=None):
+    """Read each worker's resource, source, and phase once from the same observation."""
+    active = {ident: row for ident, row in snapshot.records("worker").items()
+              if (actors is None or ident in actors) and not idle(row) and available_worker(row, reassign=True)}
+    kinds = worker_target_kinds(snapshot, samples, active)
+    possible_farms = {actor: ident for ident, state in farms.items() for actor in state["possible_workers"]}
+    jobs = {}
+    for ident, worker in active.items():
+        primary, secondary = worker["target"], worker.get("secondary_target", -1)
+        carried = {stock: worker[stock] for stock in SOURCES if worker.get(stock, 0) > 0}
+        stock = STOCK_BY_SOURCE.get(kinds.get(primary))
+        if stock is None:
+            stock = next(iter(carried)) if len(carried) == 1 else STOCK_BY_SOURCE.get(kinds.get(secondary))
+        dropoff = next((target for target in (primary, secondary) if stock in carried
+                        and available_dropoff(snapshot.entities.get(target, {}), stock)), None)
+        source = primary if stock and STOCK_BY_SOURCE.get(kinds.get(primary)) == stock else None
+        inferred = False
+        if source is None and stock:
+            if STOCK_BY_SOURCE.get(kinds.get(secondary)) == stock:
+                source = secondary
+            elif stock == "food" and stock in carried and (dropoff is not None or primary == -1):
+                source = possible_farms.get(ident)
+                inferred = source is not None
+
+        job = dict(phase="unknown", source_status="source_unconfirmed")
+        if stock:
+            job.update(resource=stock, phase="source_unconfirmed")
+        if carried:
+            job["carrying"] = carried
+        if source is not None:
+            kind = "farm" if inferred else kinds[source]
+            target = snapshot.entities.get(source)
+            job.update(source_status(kind, source, target or {}), source_id=source)
+            if not inferred and target is not None:
+                if kind == "farm" and complete(target):
+                    job.update(phase="assigned", source_status="farm_target_confirmed")
+                elif job.get("remaining") == 0:
+                    job.update(phase="depleted", source_status="target_depleted")
+                elif job.get("remaining", 0) > 0:
+                    job.update(phase="assigned", source_status="resource_target_confirmed")
+            if inferred:
+                job["source_unconfirmed"] = True
+            if kind == "farm" and (farm := farms.get(source)) and vacates_farm(farm, {ident}):
+                job["farm_would_open_if_reassigned"] = True
+            if target is None and previous_view is not None:
+                old = previous_view.entities.get(source, {})
+                if old.get("kind") == kind:
+                    job["last_seen_source"] = dict(source_status(kind, source, old), game_s=previous_view.game_s)
+        if dropoff is not None:
+            job.update(phase="returning_to_dropoff", dropoff_id=dropoff)
+        jobs[ident] = job
+    return jobs
+
+
+def gathering_workers(snapshot, samples, workers, *, jobs=None):
+    """Group current roles from the shared worker observation."""
+    if jobs is None:
+        jobs = worker_jobs(snapshot, samples, {}, actors=workers)
     groups = {resource: [] for resource in SOURCES}
     other = 0
-    for row in workers.values():
-        if idle(row) or not available_worker(row, reassign=True):
-            continue
-        resource = STOCK_BY_SOURCE.get(known.get(row["target"]))
-        if resource is None:
-            loads = [resource for resource in SOURCES if row.get(resource, 0) > 0]
-            resource = loads[0] if len(loads) == 1 else STOCK_BY_SOURCE.get(known.get(row.get("secondary_target")))
+    for ident, job in jobs.items():
+        resource = job.get("resource")
         if resource is None:
             other += 1
         else:
-            groups[resource].append(row["id"])
+            groups[resource].append(ident)
     return {resource: sorted(ids) for resource, ids in groups.items()}, other
 
 
-def workforce_context(snapshot, samples):
+def workforce_context(snapshot, samples, *, jobs=None):
     workers = snapshot.records("worker")
     recent = [sample for sample in samples
               if snapshot.game_s - STALL_SECONDS <= sample.game_s < snapshot.game_s] + [snapshot]
@@ -62,7 +128,7 @@ def workforce_context(snapshot, samples):
                    and not any(row.get(resource, 0) for resource in ("food", "wood", "gold", "stone"))
                    and dist(row["position"][:2], worker["position"][:2]) < 0.5 for row in history):
                 stalled.append(ident)
-    groups, other = gathering_workers(snapshot, samples, workers)
+    groups, other = gathering_workers(snapshot, samples, workers, jobs=jobs)
     return dict(total=len(workers), gathering_by_resource={resource: len(ids) for resource, ids in groups.items()},
                 gatherer_ids_by_resource=groups, other_or_unknown=other,
                 carried_by_resource={resource: sum(row.get(resource, 0) for row in workers.values())
@@ -71,28 +137,12 @@ def workforce_context(snapshot, samples):
                 stalled_ids=sorted(stalled), stall_window_game_s=snapshot.game_s - recent[0].game_s)
 
 
-def work_source_status(snapshot, resource, worker_ids):
-    """Check the source separately from the worker's recorded role."""
+def work_source_status(jobs, worker_ids):
+    """Group the states already read for individual workers."""
     status = {}
     for ident in worker_ids:
-        worker = snapshot.entities[ident]
-        target = snapshot.entities.get(worker["target"], {})
-        secondary = snapshot.entities.get(worker.get("secondary_target"), {})
-        kind = target.get("kind")
-        quantity = RESOURCE_QUANTITY.get(kind)
-        if worker.get(resource, 0) > 0 and any(
-            row.get("kind") in DROP_OFFS[resource] and (row["kind"] == "town_center" or complete(row))
-            for row in (target, secondary)
-        ):
-            state = "returning_to_dropoff"
-        elif kind == "farm" and resource == "food" and complete(target):
-            state = "farm_target_confirmed"
-        elif kind in SOURCES[resource] and quantity and target[quantity] > 0:
-            state = "resource_target_confirmed"
-        elif kind in SOURCES[resource] and quantity:
-            state = "target_depleted"
-        else:
-            state = "source_unconfirmed"
+        job = jobs[ident]
+        state = job["phase"] if job["phase"] == "returning_to_dropoff" else job["source_status"]
         status.setdefault(state, []).append(ident)
     return status
 

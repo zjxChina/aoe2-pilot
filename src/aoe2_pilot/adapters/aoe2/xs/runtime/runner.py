@@ -8,12 +8,12 @@ import time
 
 from ..bridge.installer import OPENING_SCENES
 from ..trials.build_evidence import evaluate_build
-from ..actions.action_feedback import ActionCheckError, TRACKED_ACTIONS, record_action_feedback
+from ..actions.action_feedback import ActionCheckError, TRACKED_ACTIONS, action_outcome, record_action_feedback
 from ..actions.command_dispatch import dispatch_command, partial_gather_dispatch, record_action_failure
 from ..actions.action_preflight import check_batch_conflicts, require_current_view, validate_action
-from ..trials.records import append, model_usage_summary, resume_history
+from ..trials.records import append, cancellation_pending, model_usage_summary, resume_history, unconfirmed_cancellation
 from ..bridge.xs_bridge import Collector, VIEW_RESPONSE_TIMEOUT, prepared_token
-from ..actions.action_protocol import build_intent, parse_decision
+from ..actions.action_protocol import action_id, build_intent, parse_decision
 from ..actions.unit_orders import UNIT_ACTIONS, parse_unit_order
 from ..observation.economy_knowledge import knowledge_choice
 from ..observation.action_evidence import action_facts
@@ -22,7 +22,7 @@ from ..trials.smoke_trial import evaluate, smoke_prompt
 from ..trials.task_mode import evaluate_tasks
 from ..trials.task_profiles import selected_task_profile
 from .knowledge_decision import KnowledgeDecision
-from .action_batch import StepResult, action_id, decision_actions, run_batch
+from .action_batch import StepResult, decision_actions, linked_step_outcomes, run_batch
 from .model_requests import ModelRequestBudget
 from .observe_wait import OBSERVE_WAIT_SECONDS, read_wait_conditions, wait_for_observation
 
@@ -47,9 +47,9 @@ def starting_workers(snapshot, *, feudal, expected_civ=None):
 
 def play(args, collector, model, initial_snapshot, deadline, *,
          initial, sequence=0, first_turn=1, commands=None, last_model_choice=None, auto_scout_result=None,
-         resource_views=(), search_intent=None, food_plan=None, previous_work_areas=None, economy_start=None,
+         resource_views=(), restored_site_reviews=None, previous_work_areas=None, economy_start=None,
          knowledge_plan=None, recent_action_feedback=(), recent_decision_reasons=(), pending_items=None, pending_feedback=(),
-         staffing_review_history=None, army_after_castle=True):
+         staffing_review_history=None, army_after_castle=True, uncertain_cancel=None):
     from aoe2_pilot.adapters.aoe2.live_capture import capture_window
     from aoe2_pilot.core.clock import SystemClock
     from aoe2_pilot.core.model import ModelImage
@@ -61,7 +61,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
     from ..trials.army_goal import evaluate_army
     from ..trials.task_mode import actions_for_tasks, matched_tasks, task_progress
     from ..actions.map_action_checks import (
-        build_site_review, needs_site_review, refresh_dropoff_review, same_service_area, site_context,
+        build_site_review, matching_site_review, needs_site_review, refresh_dropoff_review, site_context,
     )
     from ..actions.build_site import explain_footprint_conflict, nearby_build_option, resolve_build_site, same_area_build_option
     from ..actions.train_queue import cancel_villager
@@ -69,15 +69,19 @@ def play(args, collector, model, initial_snapshot, deadline, *,
     from ..trials.feudal_economy import evaluate_economy
     from ..trials.castle_goal import evaluate_castle
     from ..trials.feudal_goal import evaluate_feudal, opening_instructions
-    from ..observation.food_transition import food_continuity, update_food_plan
+    from ..observation.food_transition import food_continuity
     from ..observation.game_observation import VIEW_HISTORY_LIMIT, encoded_image, remember_decision_reason, retain_view_reason
-    from ..observation.game_observation import update_resource_search_intent
-    from ..observation.pending_item import pending_sites, update_pending_items
+    from ..observation.pending_item import (
+        PENDING_ITEMS_SCHEMA, pending_sites, review_pending_items, settle_pending_actions, update_pending_items,
+    )
     from ..observation.staffing_review import StaffingReview
+    from ..observation.site_review import site_review_key
     from ..observation.task_observation import task_instructions, tutorial_panel
     from ..observation.task_result import observe_task_result
     from ..trials.placement_feedback import pending_duplicate, placement_constraints
-    from ..observation.turn_observation import describe_feudal_turn, observe_turn, prepare_model_images, prepare_opening_prompt
+    from ..observation.turn_observation import (
+        describe_feudal_turn, food_decision_facts, observe_turn, prepare_model_images, prepare_opening_prompt,
+    )
 
     clock = SystemClock()
     requests = ModelRequestBudget(model, getattr(args, "max_model_requests", None))
@@ -96,9 +100,8 @@ def play(args, collector, model, initial_snapshot, deadline, *,
     action_feedback = deque(recent_action_feedback, maxlen=6)
     decision_reasons = deque(recent_decision_reasons, maxlen=VIEW_HISTORY_LIMIT)
     commands = [] if commands is None else list(commands)
-    uncertain_cancel = next((item.get("game_s") for item in reversed(action_feedback)
-                             if item["action"] == "cancel_villager" and item["delivery"] != "not_sent"
-                             and item["receipt_status"] == "unknown"), None)
+    if uncertain_cancel is None:
+        uncertain_cancel = unconfirmed_cancellation(action_feedback, commands)
     previous_work_areas = dict(previous_work_areas or {})
     current = initial_snapshot
     log = output / "actions.jsonl"
@@ -121,7 +124,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                                                instructions=instructions, pinned_cards=(BASE_ECONOMY_CARD,))
     assessments = None
     model_timeouts = 0
-    site_reviews = {}
+    site_reviews = dict(restored_site_reviews or {})
     pending_items = dict(pending_items or {})
     resolver = WindowCapture(Win32CaptureBackend(), clock)
     stop = "time_budget"
@@ -135,6 +138,18 @@ def play(args, collector, model, initial_snapshot, deadline, *,
     def recorder(request, ident):
         return partial(record_action_feedback, action_feedback, log, turn, frame.frame_id,
                        observed, request, action_facts, action_id=ident)
+
+    def save_pending_items():
+        append(log, dict(event="pending_items", schema_version=PENDING_ITEMS_SCHEMA, turn=turn,
+                         game_s=observed.game_s, items=pending_items, feedback=pending_feedback))
+
+    def record_pending_outcomes(results=None, *, overflow=0):
+        nonlocal pending_items
+        outcomes = linked_step_outcomes(pending_feedback, turn, results, overflow=overflow, feedback=action_feedback)
+        updated = settle_pending_actions(pending_items, outcomes)
+        if updated is not pending_items:
+            pending_items = updated
+            save_pending_items()
 
     def skip_step(request, ident, reason, *, dependencies=(), validation_error=None):
         name = request.get("action") if isinstance(request, dict) else None
@@ -162,7 +177,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
         return matched_tasks(actions_for_tasks(task_profile, remaining), decision)
 
     def execute_step(request, ident):
-        nonlocal sequence, previous_error, auto_scout_result, uncertain_cancel, search_intent, assessments, stop, end_run
+        nonlocal sequence, previous_error, auto_scout_result, uncertain_cancel, assessments, stop, end_run
         name = request["action"]
         explicit_wait = name == "observe" and request.get("wait_for") is not None
         tracked = name in TRACKED_ACTIONS or (feudal_trial and (name == "scout" or explicit_wait))
@@ -174,7 +189,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                         elapsed_s=round(time.monotonic() - requested, 3), answer=request)
         if feudal_trial:
             remember_decision_reason(decision_reasons, request, turn, observed.game_s, action_id=ident)
-            choices.append(knowledge_choice(request, food_plan_changed=food_plan_changed))
+            choices.append(knowledge_choice(request))
         try:
             require_current_view(observed, current)
             if time.monotonic() >= deadline or (post_feudal and current.game_s >= economy_end):
@@ -212,12 +227,8 @@ def play(args, collector, model, initial_snapshot, deadline, *,
             if decision.get("remaining_actors"):
                 decision["dispatch"] = partial_gather_dispatch(decision)
             if feudal_trial:
-                choices[-1] = knowledge_choice(request, decision, food_plan_changed=food_plan_changed)
+                choices[-1] = knowledge_choice(request, decision)
                 decision = retain_view_reason(decision, request)
-                declared = update_resource_search_intent(request, search_intent, observed.game_s)
-                if declared != search_intent:
-                    search_intent = declared
-                    append(log, dict(event="resource_search_intent", turn=turn, game_s=observed.game_s, intent=search_intent))
             if name == "observe":
                 conditions = read_wait_conditions(request.get("wait_for"), observed)
                 if conditions:
@@ -235,6 +246,8 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                                  delivery="not_applicable",
                                  reason_code="wait_condition_observed" if matched else "wait_timeout",
                                  message="已观察到等待条件满足。" if matched else "短等待到期，条件仍待确认。",
+                                 observed_effect=dict(state="wait_condition_observed", matched=result["matched"])
+                                 if matched else None,
                                  details={"wait_result": dict(result, conditions=conditions)})
                 else:
                     time.sleep(min(1, remaining))
@@ -257,7 +270,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                 return StepResult("not_applicable", boundary=stop)
             if name == "cancel_villager":
                 target = decision["target"]
-                if target != economy_observation.production.get("cancel_villager_target"):
+                if uncertain_cancel is not None or target != economy_observation.production.get("cancel_villager_target"):
                     raise ActionCheckError("villager_queue_unconfirmed", "本轮没有可确认的村民取消项。")
                 outcome = cancel_villager(collector, target, observed, captured, clock=clock, deadline=deadline,
                                           recapture=partial(capture_window, args, clock), clicker=DpiClicker())
@@ -269,7 +282,8 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                     append(log, dict(event="cancel_villager_confirmed", turn=turn, command=confirmed))
                 elif status == "sent_unconfirmed":
                     uncertain_cancel = current.game_s
-                append(log, dict(metadata, event="cancel_villager", decision=decision, result=outcome))
+                append(log, dict(metadata, event="cancel_villager", decision=decision, result=outcome,
+                                 result_game_s=current.game_s))
                 feedback(current=current, stage="receipt", decision=decision, reason_code=outcome["reason"],
                          message={"confirmed": "已观察到一个村民训练项消失并退回食物。",
                                   "not_sent": "村民队列项无法复核，未发送取消。",
@@ -277,7 +291,8 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                          delivery=outcome.get("delivery", "sent" if status == "confirmed" else "not_sent"),
                          receipt_status={"confirmed": "accepted", "not_sent": "not_applicable",
                                          "sent_unconfirmed": "unknown"}[status])
-                return StepResult("not_applicable")
+                return StepResult({"confirmed": "accepted", "not_sent": "not_sent", "sent_unconfirmed": "unknown"}[status],
+                                  outcome["reason"])
             check_batch_conflicts(decision, sent)
             if feudal_trial and name == "build":
                 pending = pending_duplicate(current, collector.samples(), commands, decision)
@@ -287,7 +302,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
             check_window()
             verb, current = validate_action(decision, view, collector, deadline, placements=placements)
             if name == "build":
-                site_key = (decision["building"], tuple(decision["point"]))
+                site_key = site_review_key(decision)
                 previous_key = site_key
                 previous_review = site_reviews.get(previous_key)
                 report = economy_observation.allocation["resource_report"] if feudal_trial else None
@@ -299,12 +314,9 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                 review = build_site_review(decision, resource_report=report)
                 accept_tradeoff = request.get("accept_site_tradeoff") is True
                 if review and bound and accept_tradeoff and previous_review is None:
-                    for key, candidate in reversed(site_reviews.items()):
-                        prior_site = (candidate.get("site_grounding") or {}).get("site")
-                        if key[0] == site_key[0] and (same_service_area(review, candidate)
-                                                     or (prior_site is not None and prior_site == grounding.get("site"))):
-                            previous_key, previous_review = key, candidate
-                            break
+                    previous_review = matching_site_review(review, site_reviews.values())
+                    if previous_review is not None:
+                        previous_key = site_review_key(previous_review)
                 if review and (review["requires_confirmation"] or (bound and accept_tradeoff)):
                     if needs_site_review(review, previous_review, accept_tradeoff):
                         same_area = (same_area_build_option(
@@ -320,7 +332,8 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                                 review["alternative"] = alternative
                         site_reviews.pop(previous_key, None)
                         site_reviews[site_key] = review
-                        append(log, dict(metadata, event="build_site_review", decision=decision, review=review))
+                        append(log, dict(metadata, event="build_site_review", decision=decision, review=review,
+                                         replaced_point=list(previous_key[1])))
                         details = {"checks": review["checks"], "service_comparison": (
                             review.get("site_resource") or {}).get("same_area_buildings", [])}
                         option = same_area or review.get("alternative")
@@ -340,6 +353,10 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                     decision["site_review_accepted"] = review["checks"]
                 elif review:
                     decision["site_advice"] = review["checks"]
+                if previous_review is not None:
+                    decision["site_review_reference"] = {key: previous_review[key]
+                                                         for key in ("building", "point", "observed_game_s")
+                                                         if key in previous_review}
             work_reassignment = reassignment_review(decision, current, observed, samples) if feudal_trial else None
             require_current_view(observed, collector.samples()[-1])
             check_window()
@@ -376,20 +393,17 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                                   feudal_trial=feudal_trial, feedback=feedback, deadline=deadline,
                                   work_reassignment=work_reassignment)
         previous_error = result["previous_error"]
-        status = result["receipt_status"]
+        outcome = action_outcome(result)
+        status = outcome["status"]
         if status == "unknown":
             stop, end_run = previous_error, True
             return StepResult(status, result["reason_code"], boundary="receipt_unknown")
-        if status == "accepted":
+        if outcome["receipt_status"] == "accepted":
             sent.append(commands[-1])
             if name == "build":
                 site_reviews.pop(previous_key, None)
-            if decision.get("remaining_actors"):
-                return StepResult("partial", "gather_partial")
-        if result["delivery"] == "not_sent":
-            status = "not_sent"
         boundary = "camera_requires_new_view" if name == "camera" else None
-        return StepResult(status, result["reason_code"], boundary)
+        return StepResult(status, outcome["reason_code"], boundary)
 
     try:
         for turn in range(first_turn, first_turn + args.turns):
@@ -442,11 +456,10 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                 economy_observation = describe_feudal_turn(view, samples, commands, action_failures,
                                                            previous_work_areas, pending_site_review, post_feudal=post_feudal, castle_trial=castle_trial,
                                                            action_feedback=action_feedback)
-                if uncertain_cancel is not None:
-                    if any(order["action"] == "train" and order["game_s"] > uncertain_cancel for order in commands):
-                        uncertain_cancel = None
-                    else:
-                        economy_observation.production.pop("cancel_villager_target", None)
+                if cancellation_pending(uncertain_cancel, commands):
+                    economy_observation.production.pop("cancel_villager_target", None)
+                else:
+                    uncertain_cancel = None
             tutorial = encoded_image(tutorial_panel(image), "PNG") if task_profile is not None else None
             raw_image, id_image = prepare_model_images(view, evidence, output, feudal_trial=feudal_trial,
                                                        building_trial=building_trial, map_actions=map_actions,
@@ -460,15 +473,21 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                     # The click may change the UI and unit positions. Always use a new frame for the model.
                     continue
             if feudal_trial:
+                facts = food_decision_facts(observed, economy_observation)
+                updated, pending_reviews = review_pending_items(pending_items, facts, turn, snapshot=observed, samples=samples)
+                if updated is not pending_items:
+                    pending_items = updated
+                    save_pending_items()
                 prompt, resource_views, cards = prepare_opening_prompt(
                     view, economy_observation, evidence, commands, previous_error,
                     action_failures=action_failures, auto_scout_result=auto_scout_result, resource_views=resource_views,
-                    search_intent=search_intent, pending_site_review=pending_site_review, food_plan=food_plan,
+                    pending_site_review=pending_site_review,
                     last_model_choice=last_model_choice, post_feudal=post_feudal, castle_trial=castle_trial,
                     army_trial=army_trial, log=log, turn=turn,
                     knowledge_plan=knowledge_decision.plan, action_feedback=list(action_feedback),
                     decision_reasons=list(decision_reasons), pending_items=pending_items,
-                    pending_feedback=pending_feedback, site_review_updates=site_review_updates, samples=samples,
+                    pending_reviews=pending_reviews, pending_feedback=pending_feedback,
+                    site_review_updates=site_review_updates, samples=samples,
                     staffing_review=staffing_review, task_profile=task_profile)
                 last_model_choice = None
             elif building_trial:
@@ -497,7 +516,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                 if feudal_trial:
                     answer = knowledge_decision.ask(
                         requests, images=images, prompt=prompt, cards=cards, deadline=requested + model_budget,
-                        record=record)
+                        record=record, food_facts=facts)
                 else:
                     answer = requests.ask(images=images, prompt=prompt, timeout_seconds=model_budget, record_usage=record)
                 model_timeouts = 0
@@ -519,20 +538,15 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                 continue
             if post_feudal and collector.samples()[-1].game_s >= economy_end:
                 break
-            food_plan_changed = False
-            if feudal_trial and isinstance(answer, dict):
-                # Intent updates are independent of whether the proposed game actions can be sent.
-                pending_items, pending_feedback = update_pending_items(
-                    answer, pending_items, pending_sites(economy_observation), turn,
-                    worker_ids=observed.records("worker"), game_s=observed.game_s)
-                if pending_feedback:
-                    append(log, dict(event="pending_items", turn=turn, game_s=observed.game_s,
-                                     items=pending_items, feedback=pending_feedback))
-                updated_plan = update_food_plan(answer, food_plan)
-                food_plan_changed = updated_plan is not None and updated_plan != food_plan
-                if updated_plan != food_plan:
-                    food_plan = updated_plan
-                    append(log, dict(event="food_plan", turn=turn, game_s=observed.game_s, plan=food_plan))
+            if feudal_trial:
+                pending_feedback = ()
+                if isinstance(answer, dict):
+                    # Save intent even when the proposed action cannot be sent.
+                    pending_items, pending_feedback = update_pending_items(
+                        answer, pending_items, pending_sites(economy_observation), turn,
+                        worker_ids=observed.records("worker"), game_s=observed.game_s, snapshot=observed)
+                    if pending_feedback:
+                        save_pending_items()
             try:
                 actions, deferred = decision_actions(answer, allow_batch=feudal_trial)
             except ValueError as error:
@@ -544,6 +558,8 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                         current=collector.samples()[-1], stage="batch", reason_code="invalid_batch",
                         message=f"整批发出 0 条动作。{error}", details={"sent_actions": 0})
                     previous_error = None
+                if feudal_trial:
+                    record_pending_outcomes()
                 continue
             if answer["action"] == "observe":
                 acknowledge_staffing_review()
@@ -551,17 +567,12 @@ def play(args, collector, model, initial_snapshot, deadline, *,
             end_run = False
             sent = []
             farm_failures = {}
-            choices = [knowledge_choice(answer, food_plan_changed=food_plan_changed)] if (
+            choices = [knowledge_choice(answer)] if (
                 feudal_trial and answer["action"] == "batch") else []
             if answer["action"] == "batch":
-                declared = update_resource_search_intent(answer, search_intent, observed.game_s)
-                if declared != search_intent:
-                    search_intent = declared
-                    append(log, dict(event="resource_search_intent", turn=turn, game_s=observed.game_s,
-                                     intent=search_intent))
                 append(log, dict(event="batch_decision", turn=turn, frame=frame.frame_id, game_s=observed.game_s,
                                  batch=answer, elapsed_s=round(time.monotonic() - requested, 3)))
-            run_batch(actions, turn, execute_step, skip_step, is_batch=answer["action"] == "batch")
+            results = run_batch(actions, turn, execute_step, skip_step, is_batch=answer["action"] == "batch")
             if deferred:
                 unsent = [dict(action_id=action_id(turn, index), delivery="not_sent", proposal=request)
                           for index, request in enumerate(deferred, len(actions) + 1)]
@@ -569,6 +580,8 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                     current=collector.samples()[-1], stage="batch", reason_code="batch_budget_exceeded",
                     message="以下动作超出本轮执行预算，未发送。可根据新观察重提仍需要的动作。",
                     details=dict(max_actions=len(actions), unsent_actions=unsent))
+            if feudal_trial:
+                record_pending_outcomes(results, overflow=len(deferred))
             if feudal_trial and choices:
                 last_model_choice = choices
             if end_run:
@@ -634,11 +647,12 @@ def run(args, *, model_factory=None):
     model = model_factory()
 
     army_after_castle = True
+    uncertain_cancel = None
     if args.resume:
         (token, confirmed, history, first_turn, commands, last_model_choice,
-         auto_scout_result, resource_views, search_intent, food_plan, previous_work_areas,
+         auto_scout_result, resource_views, restored_site_reviews, previous_work_areas,
          knowledge_plan, recent_action_feedback, recent_decision_reasons, pending_items, pending_feedback,
-         staffing_review_history, army_after_castle) = resume_history(args)
+         staffing_review_history, army_after_castle, uncertain_cancel) = resume_history(args)
         if continue_economy and history[-1].age < 1:
             raise ValueError("The recorded match has not reached Feudal Age yet")
     else:
@@ -647,8 +661,7 @@ def run(args, *, model_factory=None):
         confirmed, history, first_turn, commands, last_model_choice = None, [], 1, [], None
         auto_scout_result = None
         resource_views = ()
-        search_intent = None
-        food_plan = None
+        restored_site_reviews = None
         knowledge_plan = None
         previous_work_areas = None
         recent_action_feedback = ()
@@ -681,18 +694,18 @@ def run(args, *, model_factory=None):
                 last_game_s = collector.samples()[-1].game_s
                 economy_start = collector.wait(lambda sample: sample.game_s > last_game_s,
                                                timeout=args.listen_wait).game_s
-                last_model_choice = food_plan = knowledge_plan = None
+                last_model_choice = knowledge_plan = None
                 append(args.output / "actions.jsonl", dict(event="post_feudal_start", game_s=economy_start,
                                                           duration_game_s=args.post_feudal_game_seconds))
             result = play(args, collector, model, first, time.monotonic() + args.seconds, initial=initial,
                           sequence=confirmed["sequence"] if confirmed else 0, first_turn=first_turn,
                           commands=commands, last_model_choice=last_model_choice, auto_scout_result=auto_scout_result,
-                          resource_views=resource_views, search_intent=search_intent, food_plan=food_plan,
+                          resource_views=resource_views, restored_site_reviews=restored_site_reviews,
                           previous_work_areas=previous_work_areas, economy_start=economy_start,
                           knowledge_plan=knowledge_plan, recent_action_feedback=recent_action_feedback,
                           recent_decision_reasons=recent_decision_reasons, pending_items=pending_items,
                           pending_feedback=pending_feedback, staffing_review_history=staffing_review_history,
-                          army_after_castle=army_after_castle)
+                          army_after_castle=army_after_castle, uncertain_cancel=uncertain_cancel)
     except Exception as error:
         if continue_economy:
             evidence = dict(run_status="incomplete", goal_status="unverified")

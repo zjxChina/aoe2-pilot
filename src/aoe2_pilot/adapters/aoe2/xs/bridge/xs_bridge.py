@@ -72,6 +72,7 @@ ECONOMIC_TECH_NAMES = {ident: name for name, (ident, _) in ECONOMIC_TECHS.items(
 TECH_STATES = {-2: "invalid", -1: "disabled", 0: "not_ready", 1: "ready",
                2: "researching", 3: "done", 4: "queued"}
 AUTO_SCOUT_ACTION, AUTO_SCOUT_ORDER = 701, 801
+BUILD_ACTION, BUILD_ORDER = 602, 702
 KINDS = {2: "worker", 3: "wood", 4: "berries", 5: "livestock", 6: "town_center",
          9: "lumber_camp", 10: "mill", 11: "mining_camp", 12: "gold", 13: "stone",
          17: "house", 18: "barracks", 19: "farm", 20: "scout", 22: "hunt", 27: "market", 28: "blacksmith",
@@ -80,6 +81,16 @@ PREDATOR_CLASS = 910
 ACCEPTED_CODES = {1, 2, 4, 7, 9, 13, FOUNDATION_ORDER_ATTEMPTED}
 MAX_GATHER_ACTORS = 6
 MAX_MOVE_ACTORS = 4
+COMMAND_VERBS = {
+    "gather": 1, "train": 2, "build": 3, "camera": 4, "research_feudal": 8, "scout": SCOUT_MOVE,
+    "research_castle": 10, "research": ECONOMIC_RESEARCH, "bring_livestock": HERD_MOVE,
+    "train_military": MILITARY_TRAIN, "rally_army": ARMY_MOVE, "continue_build": CONTINUE_BUILD,
+}
+REASSIGN_VERBS = {"gather": 5, "build": 6, "continue_build": CONTINUE_BUILD_REASSIGN}
+
+
+def command_verb(action, *, reassign=False):
+    return REASSIGN_VERBS[action] if reassign and action in REASSIGN_VERBS else COMMAND_VERBS[action]
 
 
 def encode(token, sequence=0, verb=0, target=-1, actors=(), point=None, *, tech_id=None, unit_id=None):
@@ -111,6 +122,22 @@ def encode(token, sequence=0, verb=0, target=-1, actors=(), point=None, *, tech_
             raise ValueError("Map points are reserved for build, camera and scout commands")
         payload[1:3] = [round(value * 1000) for value in point]
     return PACKET.pack(MAGIC, token, sequence, verb, target, len(ids), *payload, END)
+
+
+def encode_command(token, sequence, verb, decision):
+    """Use the resolved decision to produce or verify an exact mailbox payload."""
+    action = decision["action"]
+    if verb != command_verb(action, reassign=decision.get("reassign", False)):
+        raise ValueError("The XS verb does not match the resolved action")
+    tech_id = ECONOMIC_TECHS[decision["technology"]][0] if action == "research" else None
+    unit_id = MILITARY_UNITS[decision["unit"]][0] if action == "train_military" else None
+    return encode(token, sequence, verb, decision["target"], decision["actors"], decision.get("point"),
+                  tech_id=tech_id, unit_id=unit_id)
+
+
+def receipt_matches(receipt, sequence, verb, target):
+    return bool(receipt and (receipt.get("sequence"), receipt.get("verb"), receipt.get("target"))
+                == (sequence, verb, target))
 
 
 def command_path(profile, scene=SCENE):
@@ -312,12 +339,16 @@ def decode(data, token):
 
 
 def idle(unit):
-    return unit["kind"] == "worker" and unit["target"] == -1 and unit["action"] == -1
+    return available_worker(unit, reassign=False)
+
+
+def constructing(unit):
+    return unit.get("action") == BUILD_ACTION or unit.get("order") == BUILD_ORDER
 
 
 def available_worker(unit, reassign):
-    return idle(unit) or (reassign and unit["kind"] == "worker"
-                          and unit["action"] != 602 and unit["order"] != 702)
+    return (unit["kind"] == "worker" and not constructing(unit)
+            and (reassign or (unit["target"] == -1 and unit["action"] == -1)))
 
 
 def auto_scouting(unit):

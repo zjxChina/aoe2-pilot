@@ -6,17 +6,41 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from aoe2_pilot.adapters.aoe2.xs.actions.action_feedback import ActionCheckError
 from aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch import command_from, resource_to_recheck
 from aoe2_pilot.adapters.aoe2.xs.runtime.runner import starting_workers
 from aoe2_pilot.adapters.aoe2.xs.bridge.xs_bridge import (
     Collector, EARLY_ECONOMY_INBOX, EARLY_ECONOMY_SCENE, EARLY_ECONOMY_VIEW_INBOX, END, INBOX, MAGIC, ROW,
-    VIEW_PACKET, decode, encode, prepare, prepared_token,
+    VIEW_PACKET, available_worker, decode, encode, idle, prepare, prepared_token,
 )
 from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
 from xs_fixtures import entity, sample
 
 
 class XSBridgeTests(unittest.TestCase):
+    def test_construction_order_takes_precedence_over_apparent_idle_state(self):
+        available = entity(11)
+        ordered = dict(available, order=702)
+        working = dict(available, action=602, target=99)
+        self.assertTrue(idle(available))
+        for worker in (ordered, working):
+            self.assertFalse(idle(worker))
+            self.assertFalse(available_worker(worker, reassign=True))
+            self.assertFalse(available_worker(worker, reassign=False))
+            view = sample(30, worker, entity(20, "wood", wood=100))
+            with self.assertRaises(ActionCheckError):
+                command_from(dict(action="gather", target=20, actors=[11], reassign=True), view, view)
+
+    def test_large_gather_requires_explicit_group_reassignment(self):
+        view = sample(30, entity(20, "wood", wood=100), *(entity(worker) for worker in range(1, 8)))
+        answer = dict(action="gather", target="W20", actors=list(range(1, 8)))
+        with self.assertRaisesRegex(ActionCheckError, "reassign:true") as invalid:
+            parse_decision(answer, view.entities, map_actions=True, feudal=True)
+        self.assertEqual(invalid.exception.reason_code, "gather_actor_limit")
+        decision = parse_decision(dict(answer, reassign=True), view.entities, map_actions=True, feudal=True)
+        self.assertEqual(decision["actors"], list(range(1, 7)))
+        self.assertEqual(decision["remaining_actors"], [7])
+
     def test_training_accepts_current_town_center_labels(self):
         view = sample(4, entity(61, "town_center"), entity(11), food=200)
         for target in (61, "61", "T61"):

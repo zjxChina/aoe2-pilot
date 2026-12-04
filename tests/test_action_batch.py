@@ -15,7 +15,7 @@ from aoe2_pilot.adapters.aoe2.xs.actions.action_preflight import check_batch_con
 from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
 from aoe2_pilot.adapters.aoe2.xs.observation.action_evidence import recent_action_summary
 from aoe2_pilot.adapters.aoe2.xs.observation.pending_item import pending_item_view, update_pending_items
-from aoe2_pilot.adapters.aoe2.xs.runtime.action_batch import StepResult, decision_actions, run_batch
+from aoe2_pilot.adapters.aoe2.xs.runtime.action_batch import StepResult, decision_actions, linked_step_outcomes, run_batch
 from aoe2_pilot.adapters.aoe2.xs.runtime.runner import play
 from xs_fixtures import entity, sample
 
@@ -92,10 +92,19 @@ class ActionBatchTests(TestCase):
         self.assertEqual(deferred, tuple(rest))
         execute = Mock(return_value=StepResult("accepted"))
         skipped = Mock()
-        run_batch(actions, 122, execute, skipped)
+        results = run_batch(actions, 122, execute, skipped)
         self.assertEqual([call.args for call in execute.call_args_list],
                          list(zip(first, ["122.1", "122.2", "122.3"])))
         skipped.assert_not_called()
+        outcomes = linked_step_outcomes([dict(action_step=3), dict(action_step=4), dict(action_step=99)],
+                                        122, results, overflow=len(deferred))
+        self.assertEqual(outcomes, {
+            "122.3": dict(status="accepted", delivery="sent", receipt_status="accepted", reason_code=None),
+            "122.4": dict(status="not_sent", delivery="not_sent", receipt_status="not_applicable",
+                          reason_code="batch_budget_exceeded"),
+            "122.99": dict(status="not_sent", delivery="not_sent", receipt_status="not_applicable",
+                           reason_code="action_step_missing"),
+        })
 
         camera = dict(action="camera")
         actions, deferred = decision_actions(dict(action="batch", actions=[*first[:2], camera, *rest]),
@@ -107,11 +116,14 @@ class ActionBatchTests(TestCase):
         actions = [dict(action="train"), dict(action="build"), dict(action="camera")]
         execute = Mock(return_value=StepResult("unknown", "receipt_timeout", "receipt_unknown"))
         skipped = Mock()
-        run_batch(actions, 172, execute, skipped)
+        results = run_batch(actions, 172, execute, skipped)
         execute.assert_called_once_with(actions[0], "172.1")
         self.assertEqual([call.args for call in skipped.call_args_list],
                          [(actions[1], "172.2", "receipt_unknown"),
                           (actions[2], "172.3", "receipt_unknown")])
+        self.assertEqual(results, {1: StepResult("unknown", "receipt_timeout", "receipt_unknown"),
+                                   2: StepResult("not_attempted", "receipt_unknown"),
+                                   3: StepResult("not_attempted", "receipt_unknown")})
 
     def test_batch_dependencies_require_unique_earlier_step_numbers(self):
         first = dict(action="gather")
@@ -174,6 +186,9 @@ class ActionBatchTests(TestCase):
             dict(action="gather", actors=[31], target="P20", resource="food"),
             dict(action="gather", actors=[30], target="B40", resource="food", reassign=True, depends_on=[1]),
             dict(action="train", target="T10"),
+        ], pending_items=[
+            dict(status="active", purpose="采食转场", next_step="交接农田后调人采果", action_step=2),
+            dict(status="active", purpose="增加一名村民", next_step="核对城镇中心队列", action_step=3),
         ]), dict(action="observe")]
         window = SimpleNamespace(handle=1, process_id=2, process="aoe2", title="fixture",
                                  client_origin=(0, 0), client_size=(800, 600), foreground=True)
@@ -205,6 +220,13 @@ class ActionBatchTests(TestCase):
         next_prompt = model.ask.call_args_list[1].kwargs["prompt"]
         self.assertIn("dependency_outcomes", next_prompt)
         self.assertIn("batch_dependency_unmet", next_prompt)
+        handoff, production = json.loads(next(line.partition("：")[2] for line in next_prompt.splitlines()
+                                             if line.startswith("你提出的未完成事项：")))
+        self.assertEqual(handoff["last_action"], dict(action_id="1.2", action="gather", status="not_attempted",
+                                                    delivery="not_attempted", receipt_status="not_applicable",
+                                                    reason_code="batch_dependency_unmet"))
+        self.assertEqual(production["last_action"]["action_id"], "1.3")
+        self.assertEqual((production["status"], production["last_action"]["status"]), ("active", "accepted"))
 
     def test_receipts_and_unsent_attempts_do_not_share_a_summary_entry(self):
         sent = [dict(turn=172, action_id="172.1", sequence=20, game_s=181, action="train", target=9776)]

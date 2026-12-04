@@ -91,10 +91,10 @@ bool openingActor(int unit = -1, bool reassign = false) {
         return (false);
     }
     int action = xsGetUnitProperty(unit, cUnitActionId, 0);
-    if (reassign) {
-        return (action != cUnitActionBuild && xsGetUnitProperty(unit, cUnitOrderId, 0) != cUnitOrderBuild);
+    if (action == cUnitActionBuild || xsGetUnitProperty(unit, cUnitOrderId, 0) == cUnitOrderBuild) {
+        return (false);
     }
-    return (action == -1 && xsGetUnitTargetUnitId(unit) == -1);
+    return (reassign || (action == -1 && xsGetUnitTargetUnitId(unit) == -1));
 }
 
 bool openingHuntable(int unit = -1, int unitClass = -1) {

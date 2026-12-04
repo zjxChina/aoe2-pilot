@@ -4,9 +4,9 @@ from collections import defaultdict
 from math import dist
 
 from ..trials.build_evidence import complete, deposit
-from ..bridge.xs_bridge import FEUDAL_BUILDINGS, LABELS, SOURCES, available_worker
+from ..bridge.xs_bridge import LABELS, SOURCES, available_worker
 from .game_observation import scout_feedback
-from .work_continuity import source_status
+from .workforce import source_status
 
 
 FOOD_KINDS = ("livestock", "berries", "hunt")
@@ -178,8 +178,10 @@ def food_context(snapshot, samples, commands, actionable, *, camera_steps=None):
     actionable = set(actionable)
     through_now = [sample for sample in samples if sample.game_s < snapshot.game_s] + [snapshot]
     full_views = [view for view in through_now if view.view_scope in ("full", "legacy")]
-    last_seen = {row["id"]: (view.game_s, row) for view in through_now if view.view_scope != "compact"
-                 for row in food_rows(view)}
+    cutoff = snapshot.game_s, snapshot.view_request
+    last_seen = {row["id"]: (view.game_s, row) for view in (*samples, snapshot)
+                 if (view.game_s, view.view_request) <= cutoff and view.view_scope != "compact"
+                 for row in food_rows(view) if row["food"] >= 0}
     workers = snapshot.records("worker").values()
     workers_by_target = defaultdict(list)
     for worker in workers:
@@ -187,9 +189,11 @@ def food_context(snapshot, samples, commands, actionable, *, camera_steps=None):
             workers_by_target[worker["target"]].append(worker["id"])
     wild_food = {}
     food_choices = dict(ordinary_targets=[], hunt_with_retaliation_risk=[], confirmed_depleted=[])
+    current_food_targets = set()
     for kind in FOOD_KINDS:
         known = snapshot.records(kind).values()
         rows = [row for row in known if row["id"] in actionable and row["food"] > 0]
+        current_food_targets.update(row["id"] for row in rows)
         wild_food[kind] = dict(targets=len(rows), remaining=sum(row["food"] for row in rows) if rows else None)
         for row in rows:
             entry = source_status(kind, row["id"], row)
@@ -198,7 +202,7 @@ def food_context(snapshot, samples, commands, actionable, *, camera_steps=None):
             risky = entry.get("can_retaliate")
             food_choices["hunt_with_retaliation_risk" if risky else "ordinary_targets"].append(entry)
         food_choices["confirmed_depleted"].extend(
-            f"{LABELS[kind]}{row['id']}" for row in known if row["food"] <= 0
+            f"{LABELS[kind]}{row['id']}" for row in known if row["food"] == 0
             and last_seen.get(row["id"], (None,))[0] == snapshot.game_s
             and any(view.entities.get(row["id"], {}).get("food", 0) > 0 for view in full_views[-4:])
         )
@@ -217,9 +221,9 @@ def food_context(snapshot, samples, commands, actionable, *, camera_steps=None):
                                   now=snapshot.food, increases=len(gains),
                                   last_increase_game_s=gains[-1].game_s if gains else None,
                                   observed_delivery_game_s=delivery["game_s"] if delivery else None),
-                berry_sites=berry_sites(last_seen, snapshot, actionable),
-                scout_berry_sites=scout_berry_sites(snapshot, through_now, full_views, actionable, camera_steps),
-                scout_berry_review=scout_berry_review(snapshot, commands, actionable),
+                berry_sites=berry_sites(last_seen, snapshot, current_food_targets),
+                scout_berry_sites=scout_berry_sites(snapshot, through_now, full_views, current_food_targets, camera_steps),
+                scout_berry_review=scout_berry_review(snapshot, commands, current_food_targets),
                 last_scout=scout_food_observation(snapshot, commands, full_views))
 
 
@@ -234,21 +238,3 @@ def food_status(food, allocation):
                                            or food["workers_carrying_food"]),
                 current_targets=balance["current_targets"],
                 recently_rejected_targets=balance.get("recently_rejected_targets", []))
-
-
-def update_food_plan(answer, previous):
-    if not isinstance(answer, dict) or "food_plan" not in answer:
-        return previous
-    proposed = answer["food_plan"]
-    if proposed is None:
-        return None
-    fields = ("purpose", "next_step", "review_when")
-    if isinstance(proposed, dict) and all(isinstance(proposed.get(key), str) and proposed[key].strip()
-                                          for key in fields):
-        plan = {key: proposed[key].strip()[:120] for key in fields}
-        buildings = proposed.get("planned_buildings")
-        if isinstance(buildings, list) and all(isinstance(kind, str) and kind in FEUDAL_BUILDINGS
-                                               for kind in buildings) and len(buildings) <= 6:
-            plan["planned_buildings"] = buildings
-        return plan
-    return previous

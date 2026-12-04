@@ -11,6 +11,10 @@ SITE_REVIEW_PROTOCOL = ("\naccept_site_tradeoff:true 和 reason 是对经复核�
                         "仅在该提案允许确认时生效。")
 
 
+def site_review_key(proposal):
+    return proposal["building"], tuple(proposal["point"])
+
+
 CHECKS = {
     "possible_footprint_overlap": "估计占地可能与已观察物体重叠",
     "limited_passage_space": "这处占地可能挤窄建筑间的通路",

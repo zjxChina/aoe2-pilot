@@ -7,8 +7,12 @@ from ..actions.building_space import finished_dropoffs
 from ..bridge.xs_bridge import LABELS, STOCK_BY_SOURCE
 from .food_transition import FOOD_KINDS
 from .game_observation import RESOURCE_QUANTITY, map_point_visible
-from .prompt_context import without_repeated_fields
 from .work_area import CAMERA_REACH_TILES, MIN_FOREST_TREES, WORK_AREAS, WORK_AREA_TILES, connected_trees
+
+
+def without_repeated_fields(row, known):
+    """Keep facts which differ from or are absent in the referenced record."""
+    return {key: value for key, value in row.items() if key not in known or value != known[key]}
 
 
 def referenced_site(sites, reference):
@@ -257,13 +261,15 @@ def resource_report(snapshot, samples, current_targets, descriptions, food, farm
     other_stocks = ("wood", "gold", "stone")
     known = {kind: {} for kind in (*other_stocks, *FOOD_KINDS)}
     full_views = []
+    cutoff = snapshot.game_s, snapshot.view_request
     for sample in (*samples, snapshot):
-        if sample.game_s <= snapshot.game_s and sample.view_scope != "compact":
+        if (sample.game_s, sample.view_request) <= cutoff and sample.view_scope != "compact":
             if sample.view_scope in ("full", "legacy"):
                 full_views.append(sample)
             for ident, row in sample.entities.items():
-                if row["kind"] in known:
-                    known[row["kind"]][ident] = (sample.game_s, row)
+                kind = row["kind"]
+                if kind in known and row.get(RESOURCE_QUANTITY[kind], -1) >= 0:
+                    known[kind][ident] = (sample.game_s, row)
     states = Counter(row["work_state"] for row in descriptions if row["kind"] == "farm")
     food_sites = [site for kind in FOOD_KINDS
                   for site in observed_sites(snapshot, kind, known[kind], current_targets, camera_steps, full_views)

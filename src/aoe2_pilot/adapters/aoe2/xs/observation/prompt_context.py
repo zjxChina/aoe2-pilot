@@ -1,5 +1,20 @@
 """Fixed field descriptions and shared references in the model prompt."""
 
+from .review_condition import METRICS, STOCK_METRICS
+
+
+REVIEW_CONDITION_GUIDE = (
+    '\n待办中可观察的回查条件写在 "review_if":{"all":[{"metric":"wood_stock","op":"gte","value":你选择的数值}]}。'
+    'next_step 写准备做的事。all 表示全部满足，any 表示满足任一项，每组一至四项。op 可用 gte、gt、lte、lt。'
+    '可核对的指标有 ' + '、'.join(f"{key}（{name}）" for key, (_, name) in METRICS.items()) + '。'
+    '每项也可用下方 wait_for 同样的游戏事件格式，按保存回查条件以来的观察核对。'
+    'review 是本轮核对结果，readings 按条件原顺序列出读数，null 表示未知。review_due_since 表示条件曾满足，待你决定下一步。'
+    '要推进该事项，用同一 id 和 status:"active"，并用 action_step 关联本轮动作序号（单条动作为 1）。'
+    'last_action 给出关联动作的回执和可见结果。已受理或结果未知时先核对实际效果，未发送或被拒时可修改后再做。'
+    '继续暂缓时用 deferred 和新的 review_if。用 review_if:null 可取消这项回查。'
+    '可附 planned_buildings 列出尚未下令的建筑，费用按你当前列的计划合计。'
+)
+
 
 GAME_ACTIONS_GUIDE = """\n每轮只返回一个JSON对象。action 是本轮请求执行的操作，reason 用一句话解释同一个决定，批次内逐项适用。决定等待时用 observe；以后再做的事可写进待办，由你在后续轮次决定是否下令。工具：
 需要连续操作时，可提交 {"action":"batch","actions":[一到三条完整动作]}，按你给的顺序逐条发令。每轮只处理前三条，超出的动作会逐条反馈为未发送。同一个村民或斥候本批只分配一次。如果某项以本批前面的指令被接受为前提，在这项写 "depends_on":[1]（引用本批前序动作，从 1 开始，可写多个）。单项格式错误按原序号反馈。前项被拒、未发送或部分执行时，跳过依赖它的动作，独立动作仍可执行。若决定依赖已有人接手、施工完工、出生或研发结果，先用新观察核实，接受回执只表示指令获接受。camera 要放在本轮排定动作的最后；需要去新视野继续的事项写入待办。observe、auto_scout 和取消村民单独提交。
@@ -16,11 +31,10 @@ GAME_ACTIONS_GUIDE = """\n每轮只返回一个JSON对象。action 是本轮请�
 派工和建造按村民实际位置选目标。直线超过34格时，先评估是否值得转场，确认后可附 allow_long_travel:true 并写明用途。
 {"action":"cancel_villager","target":城镇中心编号,"reason":"依据"}。只可用本轮 town_center_production.cancel_villager_target，尝试取消一个已识别的村民训练项。结果不明时先重新观察。
 {"action":"observe","reason":"等待什么或重新核对什么"}
-任一动作可附 "food_plan":{"purpose":"待解决的食物问题","next_step":"你打算接下来做什么","review_when":"什么变化后回来核对"}。可附 planned_buildings 列出自己计划中尚未下令的建筑，下一轮按本局费用合计。只在需要跨轮续做时填写或更新；省略保留原计划，null 表示你决定结束。临时动作可与计划并存。
-本轮有明确的跨轮后续安排时，把它写在顶层 "pending_items":[{"status":"active","purpose":"要解决的问题","next_step":"下一步或回查条件","site":"可选的资源区编号"}]，尤其是切镜头后才能做的事。最多保留三条。新事项省略 id，同一目的用已有 id 更新。顶层 reason 可作为多条更新的共同理由，个别事项可以写自己的 reason。暂缓用 deferred，确认完成用 completed，放弃用 closed。省略某事项会保留它。可以一边执行其他动作一边更新待办。
+本轮有明确的跨轮后续安排时，把它写在顶层 "pending_items":[{"status":"active","purpose":"要解决的问题","next_step":"准备做的事","site":"可选的资源区编号"}]，尤其是切镜头后才能做的事。最多保留三条。新事项省略 id，同一目的用已有 id 更新。顶层 reason 可作为多条更新的共同理由，个别事项可以写自己的 reason。暂缓用 deferred，确认完成用 completed，放弃用 closed。省略某事项会保留它。可以一边执行其他动作一边更新待办。""" + REVIEW_CONDITION_GUIDE + """
 若要跨轮补某类采集人手，可在待办附 "staffing_intent":{"expected_resource":"food","actors":[]}。资源可选 food、wood、gold、stone。尚未选人时 actors 留空，选定后填你决定的村民编号。staffing_intent_review 对照期望岗位与已观察的实际岗位。可修改期望、人选或暂缓，更新时附 reason。临时岗位可沿用 temporary_work，期待的后续岗位仍保留。待办完成由你明确提交。staffing_intent 可设为 null 清除。
-如果你决定先临时安排一批村民，等目标资源可派工后再考虑改派，可在对应待办附 "temporary_work":{"actors":[你选的村民编号],"resource":"wood","review_resource":"gold"}。资源可选 food、wood、gold、stone。把回查条件写在 next_step，限定区域时用 site 指定要回看的区域。待办已满时可更新已有事项，或先明确关闭旧事项。temporary_work_review 同时给出这些人的实际岗位与本轮可选目标。targets_visible 只表示看到可派工目标，是否调人、调哪些人仍由你决定。要删除这项临时安排，可更新该待办并把 temporary_work 设为 null。
-如果你决定等指定村民交完这趟再考虑改派，可在待办附 "after_delivery":{"actors":[村民编号],"resource":"food"}。after_delivery_review 按人报告已核对到的交付，是否改派由你决定。设为 null 可清除这个回查条件。
+如果你决定先临时安排一批村民，等目标资源可派工后再考虑改派，可在对应待办附 "temporary_work":{"actors":[你选的村民编号],"resource":"wood","review_resource":"gold"}。资源可选 food、wood、gold、stone。限定区域时用 site 指定要回看的区域。temporary_work_review 给出这些人的实际岗位与本轮可选目标。targets_visible 表示看到可派工目标，是否调人、调哪些人仍由你决定。清除临时安排可将 temporary_work 设为 null。
+如果需要跨轮寻找资源，在相应待办写 search_for，例如 berries、food 或 gold。search_review 按这个目标提供当前视野可选数量和以前见过候选的镜头。用 site 指定已知地点，设 search_for:null 取消这项搜索。
 W树、B浆果、F家畜、D猎物、G金矿、S石矿、V村民、T城镇中心、L伐木场、M磨坊、C采矿场、H住房、A兵营、P农田、E斥候。可对 D 使用 gather。hunt_with_retaliation_risk 中的活猎物会反击，普通采集命令会直接接近目标。资源只能使用当前列表里的编号。根据新画面和状态区分已发送、已施工、已完成。
 stalled_ids 是连续约20游戏秒无目标、无携带、位置未明显改变的村民，即使游戏 idle 为 false 也值得核对，改派时用 reassign。村民的 current_job 记录当前资源目标、携带量和已能辨认的返回状态。农田的 uncertain 表示可能有人在交粮或返回。回执的 work_reassignment 并列记录改派前的工作和已复核的新目标，last_seen_source 是旧来源的上次观察。农田的实际占用以随后观察为准。研发期间仍可继续经营。
 按用途选址。建交付点先选接下来要持续采的林区、食物区或矿区，再比较是否需要新建筑。城镇中心收四种资源，采矿营地收金和石。可以先回查成片资源。农田靠交粮点。其他建筑选址时，先看完整占地和周围间隙，给村民往返城镇中心、交付点和工作区留出通路。距离为直线格数。"""
@@ -52,14 +66,16 @@ OBSERVATION_GUIDE = (
     "nearby_visible_resources 统计下令时锚点周围的可采目标。"
     "\nresource_search 记录各镜头看到的目标，省略的类型在该视野没有可操作候选。"
     "largest_wood_group 是可见树锚点周围最大的可采树组。"
-    "last_view_intent 来自你上次换镜头或派斥候时的理由。search_for 省略时保留已有类型，设为 null 可清除。"
+    "last_view_intent 记录上次换镜头或派斥候时的理由。"
     "历史地点用来回查，派工用本轮有效编号。"
     "\n可引用对象每行依次为 [标签, 数字ID, 类型, 地图坐标, 其他字段]，命名对象按字段读取。"
     "actors 仍用所选对象的数字ID，地图坐标仍为 [X, Y]。"
-    '\n选 observe 时可附 wait_for:[{"event":"resource_income","resource":"food"},'
-    '{"event":"building_finished","target":已有地基编号}]。'
-    '入库资源可选 food、wood、gold、stone。也可等 {"event":"research_state_changed","target":"feudal"}，'
-    'target 可选 feudal 或 castle。任一条件有新证据或短等待到期即回到新观察。'
+    '\n短等待的 wait_for 和跨轮 review_if 共用游戏事件与库存比较格式。可用 {"event":"resource_income","resource":"food"}、'
+    '{"event":"building_finished","target":已有建筑或地基编号}、{"event":"research_state_changed","target":"feudal"}、'
+    '{"event":"workers_delivered","actors":[你选的村民编号],"resource":"food"}。'
+    '资源可选 food、wood、gold、stone，研发可选 feudal 或 castle。workers_delivered 等指定村民各交付一次。'
+    '短等待可在同一个 wait_for 列表混用游戏事件和库存比较（' + '、'.join(STOCK_METRICS) + '）。'
+    '库存按最新读数核对，阈值由你选。选 observe 时，任一项满足或短等待到期即回到新观察。'
     '近期行动简报的 wait_result 给出命中的条件及证据，或到期时仍待确认的条件。'
 )
 
@@ -76,11 +92,6 @@ def objects_for_prompt(objects):
         else:
             result.append(row)
     return result
-
-
-def without_repeated_fields(row, known):
-    """Keep facts which differ from or are absent in the record referenced by this row."""
-    return {key: value for key, value in row.items() if key not in known or value != known[key]}
 
 
 def action_summary_for_prompt(actions, placements, farm_builds=()):

@@ -12,9 +12,7 @@ from .economic_research import validate_economic_research
 from .map_action_checks import REJECTIONS, check_villager_travel, require_available_worker
 from ..trials.records import append
 from ..bridge.transport import publish
-from ..bridge.xs_bridge import (
-    ACCEPTED_CODES, CONTINUE_BUILD, CONTINUE_BUILD_REASSIGN, ECONOMIC_TECHS, MAP_RESOURCES, MILITARY_UNITS, encode,
-)
+from ..bridge.xs_bridge import ACCEPTED_CODES, MAP_RESOURCES, command_verb, encode_command, receipt_matches
 from ..trials.build_evidence import unfinished_building
 
 
@@ -78,7 +76,7 @@ def command_from(decision, observed, current):
             if "insufficient_food" in blockers:
                 reasons.append(f"食物 {facts['food']}，训练需要 {facts['villager_food_cost']:g}")
             raise ActionCheckError(blockers[0], "。".join(reasons) + "。")
-        return 2
+        return command_verb("train")
     if decision["action"] == "continue_build":
         if target is None or target["kind"] != decision["building"] or not unfinished_building(target):
             raise ActionCheckError("foundation_unavailable", "该地基已完工或不再可用，续建未发送。")
@@ -86,7 +84,7 @@ def command_from(decision, observed, current):
         for actor in decision["actors"]:
             require_available_worker(actor, observed, current, reassign)
         check_villager_travel(decision, current, target["position"])
-        return CONTINUE_BUILD_REASSIGN if reassign else CONTINUE_BUILD
+        return command_verb("continue_build", reassign=reassign)
     if not target or target["kind"] != observed.entities[decision["target"]]["kind"]:
         raise ActionCheckError("target_unavailable", "Target no longer present")
     if decision["action"] == "research_feudal":
@@ -110,7 +108,7 @@ def command_from(decision, observed, current):
     for actor in decision["actors"]:
         require_available_worker(actor, observed, current, reassign)
     check_villager_travel(decision, current, target["position"])
-    return 5 if reassign else 1
+    return command_verb("gather", reassign=reassign)
 
 
 def resource_to_recheck(decision, observed):
@@ -122,67 +120,20 @@ def resource_to_recheck(decision, observed):
     return None
 
 
-def dispatch_command(output, collector, sequence, verb, decision, view, *,
-                     turn, log, commands, action_failures, feudal_trial, feedback=None, deadline=None,
-                     work_reassignment=None):
-    observed, image, annotated = view.snapshot, view.image, view.annotated
-    submitted = time.monotonic()
-    try:
-        tech_id = ECONOMIC_TECHS[decision["technology"]][0] if decision["action"] == "research" else None
-        unit_id = MILITARY_UNITS[decision["unit"]][0] if decision["action"] == "train_military" else None
-        packet = encode(collector.token, sequence, verb, decision["target"], decision["actors"], decision.get("point"),
-                        tech_id=tech_id, unit_id=unit_id)
-    except ValueError as error:
-        if feedback is not None:
-            feedback(current=observed, stage="dispatch", decision=decision, sequence=sequence,
-                     reason_code="invalid_packet", message=str(error))
-        return dict(sequence=sequence, delivery="not_sent", receipt_status="not_applicable", receipt_code=None,
-                    effect=None, reason_code="invalid_packet", previous_error=str(error))
-    try:
-        publish(collector.command_path, packet)
-    except OSError:
-        if feedback is not None:
-            feedback(current=observed, stage="dispatch", decision=decision, sequence=sequence,
-                     reason_code="mailbox_write_failed", message="写入 XS 命令文件失败，请先核对游戏状态。",
-                     delivery="unknown", receipt_status="unknown")
-        return dict(sequence=sequence, delivery="unknown", receipt_status="unknown", receipt_code=None,
-                    effect=None, reason_code="mailbox_write_failed", previous_error="mailbox_write_failed")
-    if "dispatch" in decision:
-        decision["dispatch"] = partial_gather_dispatch(decision, sent=True)
-    append(log, dict(turn=turn, sequence=sequence, submitted=True, command=decision))
-    action = decision["action"]
-    try:
-        if action == "build":
-            annotated = annotated.copy()
-            mark_site(annotated, observed, decision["point"], decision["building"])
-            image.save(output / f"build-{sequence:02d}-scene.jpg", quality=85)
-        annotated.save(output / f"command-{sequence:02d}.jpg", quality=85)
-    except OSError as error:
-        append(log, dict(turn=turn, sequence=sequence, screenshot_error=str(error)))
-    try:
-        remaining = 5 if deadline is None else min(5, deadline - time.monotonic())
-        if remaining <= 0:
-            raise TimeoutError("No time remains to wait for the XS receipt")
-        receipt_frame = collector.wait(lambda sample: sample.receipt and sample.receipt["sequence"] == sequence,
-                                       timeout=remaining)
-    except TimeoutError:
-        if feedback is not None:
-            feedback(current=collector.samples()[-1], stage="receipt", decision=decision, sequence=sequence,
-                     reason_code="receipt_timeout", message="指令已发送，等待回执超时。请先核对后续观察。",
-                     delivery="sent", receipt_status="unknown")
-        return dict(sequence=sequence, delivery="sent", receipt_status="unknown", receipt_code=None,
-                    effect=None, reason_code="receipt_timeout", previous_error="receipt_timeout")
+def acknowledged_command(decision, receipt_frame, turn, commands, *, work_reassignment=None, receipt_elapsed_s=None):
+    """Interpret a verified receipt identically during dispatch and journal recovery."""
     receipt = receipt_frame.receipt
-    if "dispatch" in decision:
-        decision["dispatch"] = partial_gather_dispatch(decision, sent=True, receipt_code=receipt["code"])
-    command = dict(decision, turn=turn, sequence=sequence, game_s=receipt["game_s"], code=receipt["code"],
-                   receipt_elapsed_s=round(time.monotonic() - submitted, 3))
+    action = decision["action"]
+    command = dict(decision, turn=turn, sequence=receipt["sequence"], game_s=receipt["game_s"], code=receipt["code"])
+    if decision.get("remaining_actors"):
+        command["dispatch"] = partial_gather_dispatch(decision, sent=True, receipt_code=receipt["code"])
+    if receipt_elapsed_s is not None:
+        command["receipt_elapsed_s"] = receipt_elapsed_s
     accepted = receipt["code"] in ACCEPTED_CODES
     if accepted and work_reassignment is not None:
         command["work_reassignment"] = accepted_reassignment(work_reassignment, commands, turn)
     if accepted and decision["action"] == "train":
         command["player_villagers_created_at_receipt"] = receipt_frame.created
-    append(log, dict(turn=turn, receipt=receipt, command=command))
     rejected_reason = RESEARCH_REJECTIONS.get(receipt["code"], REJECTIONS.get(receipt["code"], "XS 未接受请求。"))
     if not accepted and action == "research_castle":
         rejected_reason = {10: "游戏没有接受城堡时代研发，请核对队列和状态。",
@@ -205,18 +156,83 @@ def dispatch_command(output, collector, sequence, verb, decision, view, *,
         rejected_reason = "XS 未能下达移动，请核对单位列表和当前视野。"
     if receipt["code"] == 3 and action == "gather":
         rejected_reason = "XS 未接受这批派工。资源目标或至少一名村民未通过检查，具体原因未知。"
-    reason_code, effect, message = (ACCEPTED_FEEDBACK[action] if accepted else
-                                    ("training_rejected" if action == "train" else "xs_rejected", None, rejected_reason))
+    reason_code, awaiting, message = (ACCEPTED_FEEDBACK[action] if accepted else
+                                      ("training_rejected" if action == "train" else "xs_rejected", None, rejected_reason))
+    command["reason_code"] = reason_code
+    if awaiting is not None:
+        command["awaiting_evidence"] = awaiting
+    details = {"work_reassignment": command["work_reassignment"]} if "work_reassignment" in command else None
+    feedback = dict(current=receipt_frame, stage="receipt", decision=command, sequence=receipt["sequence"],
+                    receipt_code=receipt["code"], receipt_game_s=receipt["game_s"], delivery="sent",
+                    receipt_status="accepted" if accepted else "rejected", reason_code=reason_code, message=message,
+                    awaiting_evidence=awaiting, details=details)
+    return command, feedback
+
+
+def dispatch_command(output, collector, sequence, verb, decision, view, *,
+                     turn, log, commands, action_failures, feudal_trial, feedback=None, deadline=None,
+                     work_reassignment=None):
+    observed, image, annotated = view.snapshot, view.image, view.annotated
+    submitted = time.monotonic()
+    try:
+        packet = encode_command(collector.token, sequence, verb, decision)
+    except ValueError as error:
+        if feedback is not None:
+            feedback(current=observed, stage="dispatch", decision=decision, sequence=sequence,
+                     reason_code="invalid_packet", message=str(error))
+        return dict(sequence=sequence, delivery="not_sent", receipt_status="not_applicable", receipt_code=None,
+                    reason_code="invalid_packet", previous_error=str(error))
+    try:
+        publish(collector.command_path, packet)
+    except OSError:
+        if feedback is not None:
+            feedback(current=observed, stage="dispatch", decision=decision, sequence=sequence,
+                     reason_code="mailbox_write_failed", message="写入 XS 命令文件失败，请先核对游戏状态。",
+                     delivery="unknown", receipt_status="unknown")
+        return dict(sequence=sequence, delivery="unknown", receipt_status="unknown", receipt_code=None,
+                    reason_code="mailbox_write_failed", previous_error="mailbox_write_failed")
+    if "dispatch" in decision:
+        decision["dispatch"] = partial_gather_dispatch(decision, sent=True)
+    submission = dict(turn=turn, sequence=sequence, verb=verb, submitted=True, command=decision,
+                      observation_game_s=observed.game_s, view_request=observed.view_request)
+    if work_reassignment is not None:
+        submission["work_reassignment"] = work_reassignment
+    append(log, submission)
+    try:
+        if decision["action"] == "build":
+            annotated = annotated.copy()
+            mark_site(annotated, observed, decision["point"], decision["building"])
+            image.save(output / f"build-{sequence:02d}-scene.jpg", quality=85)
+        annotated.save(output / f"command-{sequence:02d}.jpg", quality=85)
+    except OSError as error:
+        append(log, dict(turn=turn, sequence=sequence, screenshot_error=str(error)))
+    try:
+        remaining = 5 if deadline is None else min(5, deadline - time.monotonic())
+        if remaining <= 0:
+            raise TimeoutError("No time remains to wait for the XS receipt")
+        receipt_frame = collector.wait(lambda sample: receipt_matches(sample.receipt, sequence, verb, decision["target"]),
+                                       timeout=remaining)
+    except TimeoutError:
+        if feedback is not None:
+            feedback(current=collector.samples()[-1], stage="receipt", decision=decision, sequence=sequence,
+                     reason_code="receipt_timeout", message="指令已发送，等待回执超时。请先核对后续观察。",
+                     delivery="sent", receipt_status="unknown")
+        return dict(sequence=sequence, delivery="sent", receipt_status="unknown", receipt_code=None,
+                    reason_code="receipt_timeout", previous_error="receipt_timeout")
+    receipt = receipt_frame.receipt
+    command, response = acknowledged_command(decision, receipt_frame, turn, commands,
+                                             work_reassignment=work_reassignment,
+                                             receipt_elapsed_s=round(time.monotonic() - submitted, 3))
+    if "dispatch" in command:
+        decision["dispatch"] = command["dispatch"]
+    append(log, dict(turn=turn, receipt=receipt, command=command))
     if feedback is not None:
-        details = {"work_reassignment": command["work_reassignment"]} if "work_reassignment" in command else None
-        feedback(current=receipt_frame, stage="receipt", decision=decision, sequence=sequence,
-                 receipt_code=receipt["code"], receipt_game_s=receipt["game_s"], delivery="sent",
-                 receipt_status="accepted" if accepted else "rejected", reason_code=reason_code, message=message,
-                 effect=effect, details=details)
-    if accepted:
+        feedback(**response)
+    if response["receipt_status"] == "accepted":
         commands.append(command)
         previous_error = None
     else:
+        rejected_reason = response["message"]
         previous_error = dict(sequence=sequence, action=decision, code=receipt["code"], reason=rejected_reason)
         if feedback is not None:
             previous_error = None
@@ -224,5 +240,6 @@ def dispatch_command(output, collector, sequence, verb, decision, view, *,
             record_action_failure(action_failures, log, turn, receipt["game_s"], decision,
                                   "game_rejected", rejected_reason, code=receipt["code"])
             previous_error = None
-    return dict(sequence=sequence, delivery="sent", receipt_status="accepted" if accepted else "rejected",
-                receipt_code=receipt["code"], effect=effect, reason_code=reason_code, previous_error=previous_error)
+    return dict(sequence=sequence, delivery="sent", receipt_status=response["receipt_status"],
+                receipt_code=receipt["code"], reason_code=response["reason_code"], previous_error=previous_error,
+                **({"dispatch": command["dispatch"]} if "dispatch" in command else {}))

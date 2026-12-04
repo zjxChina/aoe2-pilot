@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from aoe2_pilot.adapters.aoe2.xs.actions.action_feedback import ActionCheckError
 from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
-from aoe2_pilot.adapters.aoe2.xs.actions.map_action_checks import build_site_review, map_command, needs_site_review
+from aoe2_pilot.adapters.aoe2.xs.actions.map_action_checks import build_site_review, map_command, matching_site_review, needs_site_review
 from aoe2_pilot.adapters.aoe2.xs.actions.map_action_checks import recheck_build_binding, refresh_dropoff_review, site_context
 from aoe2_pilot.adapters.aoe2.xs.actions.build_site import nearby_build_option, overlaps_resource_tiles
 from aoe2_pilot.adapters.aoe2.xs.actions.build_site import recent_resource_obstacles, resolve_build_site
@@ -15,10 +15,42 @@ from aoe2_pilot.adapters.aoe2.xs.actions.build_site import same_area_build_optio
 from aoe2_pilot.adapters.aoe2.xs.actions.building_space import footprint_bounds
 from aoe2_pilot.adapters.aoe2.xs.observation.action_evidence import recent_action_summary
 from aoe2_pilot.adapters.aoe2.xs.observation.site_review import site_review_feedback
+from aoe2_pilot.adapters.aoe2.xs.trials.records import site_review_history
 from xs_fixtures import entity, sample
 
 
 class BuildSiteTests(unittest.TestCase):
+    def test_review_history_restores_only_current_and_unconsumed_reviews(self):
+        first = dict(building="mill", point=[20, 20], observed_game_s=4)
+        neighbor = dict(first, point=[20.5, 20], observed_game_s=7)
+        house = dict(building="house", point=[24, 20], observed_game_s=9)
+        saved = [dict(event="build_site_review", review=first), dict(event="build_site_review", review=house)]
+        saved.append(dict(event="build_site_review", review=neighbor, replaced_point=first["point"]))
+        stale = dict(event="site_review_invalidated", building="mill", point=neighbor["point"], replaces_game_s=4)
+        self.assertEqual(site_review_history([*saved, stale]), {("house", (24, 20)): house, ("mill", (20.5, 20)): neighbor})
+        accepted = dict(receipt=dict(code=4), command=dict(action="build", building="mill", point=[21, 20],
+                                                          site_review_reference=neighbor))
+        rejected = dict(accepted, receipt=dict(code=3))
+        self.assertEqual(site_review_history([*saved, rejected]), site_review_history(saved))
+        self.assertEqual(site_review_history([*saved, accepted]), {("house", (24, 20)): house})
+        correct = dict(stale, replaces_game_s=7)
+        self.assertEqual(site_review_history([*saved, correct]), {("house", (24, 20)): house})
+
+    def test_nearby_site_review_matches_its_footprint_before_consuming_a_proposal(self):
+        service = dict(stock="food", region=[20, 23], source_ids=[51, 52])
+        first = dict(building="mill", point=[20, 20], checks=["same_area_dropoff"], site_resource=service)
+        second = dict(first, point=[23, 20])
+        retry = dict(first, point=[19.5, 20])
+        selected = matching_site_review(retry, (first, second))
+        self.assertIs(selected, first)
+        self.assertFalse(needs_site_review(retry, selected, True))
+        riskier = dict(retry, checks=["same_area_dropoff", "possible_footprint_overlap"])
+        self.assertTrue(needs_site_review(riskier, selected, True))
+        ambiguous = dict(first, point=[20.5, 20])
+        self.assertIsNone(matching_site_review(retry, (first, second, ambiguous)))
+        unrelated = dict(ambiguous, site_resource=dict(service, source_ids=[61, 62]))
+        self.assertIs(matching_site_review(retry, (first, second, unrelated)), first)
+
     def setUp(self):
         center = entity(10, "town_center", position=(20, 20, 0))
         fruit = entity(41, "berries", food=100, position=(31.5, 20.5, 0))

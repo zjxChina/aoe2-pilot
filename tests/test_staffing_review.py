@@ -89,7 +89,7 @@ class StaffingReviewTests(unittest.TestCase):
             def prepare(profile):
                 return prepare_opening_prompt(
                     view, context, {}, (), None, action_failures=(), auto_scout_result=None, resource_views=(),
-                    search_intent=None, pending_site_review=None, food_plan=None, last_model_choice=None,
+                    pending_site_review=None, last_model_choice=None,
                     post_feudal=False, log=Path(tmp) / "actions.jsonl", turn=1, samples=samples, task_profile=profile,
                 )
 
@@ -482,14 +482,13 @@ class StaffingReviewTests(unittest.TestCase):
         view = observe_turn(latest, Image.new("RGB", (1616, 909)), (), (), (accepted, settled),
                             feudal_trial=True, map_actions=True)
         context = describe_feudal_turn(view, (), (accepted, settled), (), {}, None, post_feudal=False)
-        plan = dict(purpose="补粮", next_step="照看农田进度", review_when="田完工")
-        prompt = feudal_prompt(latest, (), {}, [], None, allocation=context.allocation, food_plan=plan,
+        item = dict(id="todo-2-1", status="active", purpose="补粮", next_step="照看农田进度")
+        prompt = feudal_prompt(latest, (), {}, [], None, allocation=context.allocation, pending_items=[item],
                                include_instructions=False)
         economy = json.loads(next(text.split("：", 1)[1] for text in prompt.splitlines()
                                   if text.startswith("当前调配表：")))
-        self.assertEqual(economy["food_plan"], plan)
-        self.assertNotIn("recent_builds", economy["staffing"]["farm_jobs"])
-        newest, previous = economy["recent_farm_progress"]
+        self.assertEqual(prompt.count(item["next_step"]), 1)
+        newest, previous = economy["staffing"]["farm_jobs"]["recent_builds"]
         self.assertEqual((newest["state"], newest["assigned_worker_ids"]), ("completed", [11]))
         self.assertEqual(previous["state"], "sent_pending")
 
@@ -511,7 +510,7 @@ class StaffingReviewTests(unittest.TestCase):
                 context = describe_feudal_turn(view, samples, (), (), {}, None, post_feudal=False)
                 return prepare_opening_prompt(
                     view, context, {}, (), None, action_failures=(), auto_scout_result=None, resource_views=(),
-                    search_intent=None, pending_site_review=None, food_plan=None, last_model_choice=None,
+                    pending_site_review=None, last_model_choice=None,
                     post_feudal=False, log=log, turn=turn, samples=samples, staffing_review=tracker)[0]
 
             self.assertNotIn("本轮分工复核", prompt(active, 1, [active]))
@@ -603,13 +602,12 @@ class StaffingReviewTests(unittest.TestCase):
 
         collector.request_view.side_effect = capture_view
         collector.samples.side_effect = lambda: list(history)
-        food_plan = {"purpose": "接续食物收入", "next_step": "回看磨坊旁田位", "review_when": "本批过后"}
+        item = dict(status="active", purpose="安排原采果者", next_step="回看磨坊旁田位", action_step=1)
         model = Mock()
         model.ask.side_effect = [
             {"action": "observe"},
             ModelError("model_timeout", "test timeout"),
-            {"action": "batch", "actions": [], "food_plan": food_plan,
-             "pending_items": [{"status": "active", "purpose": "安排原采果者", "next_step": "核对田位"}]},
+            {"action": "batch", "actions": [], "pending_items": [item]},
             {"action": "train"},
             {"action": "observe"},
             {"action": "observe"},
@@ -642,6 +640,10 @@ class StaffingReviewTests(unittest.TestCase):
         self.assertIn("整批发出 0 条动作", prompts[3])
         self.assertIn("回看磨坊旁田位", prompts[3])
         self.assertIn("安排原采果者", prompts[3])
+        item, = json.loads(next(line.partition("：")[2] for line in prompts[3].splitlines()
+                               if line.startswith("你提出的未完成事项：")))
+        self.assertEqual(item["last_action"], dict(action_id="3.1", status="not_sent", delivery="not_sent",
+                                                  receipt_status="not_applicable", reason_code="invalid_decision"))
 
     def test_resume_keeps_pending_deliveries_and_restores_acknowledgment(self):
         tracker = StaffingReview()

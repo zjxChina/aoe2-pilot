@@ -21,12 +21,13 @@ from aoe2_pilot.adapters.aoe2.xs.observation.task_observation import task_instru
 from aoe2_pilot.adapters.aoe2.xs.observation.task_result import read_task_result
 from aoe2_pilot.adapters.aoe2.xs.runtime.runner import play
 from aoe2_pilot.adapters.aoe2.xs.trials.early_economy import EARLY_ECONOMY, evaluate_early_economy, lesson_progress
-from aoe2_pilot.adapters.aoe2.xs.trials.records import append, audit
+from aoe2_pilot.adapters.aoe2.xs.trials.records import append, audit, pending_items_history
 from aoe2_pilot.adapters.aoe2.xs.trials.task_mode import (
     Objective, TaskProfile, action_options, actions_for_tasks, building_progress, evaluate_tasks, matched_tasks,
     task_progress, task_training_progress,
 )
 from aoe2_pilot.adapters.aoe2.xs.trials.task_profiles import selected_task_profile
+from aoe2_pilot.core.model import ModelError
 from xs_fixtures import entity, sample
 
 
@@ -136,6 +137,58 @@ class EarlyEconomyTests(TestCase):
                                                        feudal_observed=False, first_feudal_game_s=None,
                                                        feudal_research_state="researching"))
 
+    def test_pending_review_survives_timeout_and_stock_drop_until_the_condition_changes(self):
+        center, worker = entity(10, "town_center"), entity(11)
+        snapshots = [replace(sample(second, center, worker, wood=stock), age=0)
+                     for second, stock in ((10, 65), (20, 45), (30, 55), (40, 55), (50, 85))]
+        initial = snapshots[0]
+        collector = Mock(token=42)
+        collector.request_view.side_effect = snapshots
+        collector.samples.return_value = snapshots
+        ident = "todo-0-1"
+        plan = dict(status="deferred", purpose="接续采食", next_step="回查第二块田的位置",
+                    review_if={"all": [dict(metric="wood_stock", op="gte", value=60)]})
+        defer = dict(id=ident, status="deferred", reason="调整这次施工预算",
+                     review_if={"all": [dict(metric="wood_stock", op="gte", value=120)]})
+        conflict = dict(defer, next_step="木材到60后造田")
+        model = Mock()
+        model.ask.side_effect = [
+            ModelError("model_timeout", "test timeout"),
+            dict(action="observe"),
+            dict(action="observe", pending_items=[conflict]),
+            dict(action="observe", pending_items=[defer]),
+            dict(action="observe"),
+        ]
+        window = SimpleNamespace(handle=1, process_id=2, process="aoe2", title="fixture", foreground=True,
+                                 client_origin=(0, 0), client_size=(800, 600))
+        frame = (SimpleNamespace(frame_id="fixture"), Image.new("RGB", (800, 600)),
+                 None, None, None, SimpleNamespace(window=window))
+        with (TemporaryDirectory() as tmp,
+              patch("aoe2_pilot.adapters.aoe2.live_capture.capture_window", return_value=frame),
+              patch("aoe2_pilot.adapters.aoe2.xs.runtime.runner.time.sleep")):
+            output = Path(tmp)
+            log = output / "actions.jsonl"
+            args = SimpleNamespace(build_dropoffs=False, feudal=True, output=output, turns=5,
+                                   model_seconds=4, map="arena")
+            play(args, collector, model, initial, time.monotonic() + 30, initial={11}, pending_items={ident: plan})
+            events = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+
+        prompts = [call.kwargs["prompt"] for call in model.ask.call_args_list]
+        models_items = [json.loads(next(line.partition("：")[2] for line in prompt.splitlines()
+                                       if line.startswith("你提出的未完成事项：")))[0] for prompt in prompts]
+        self.assertEqual([item["review"]["status"] for item in models_items], ["met"] + ["pending"] * 4)
+        self.assertEqual([item.get("review_due_since") for item in models_items], [1] * 4 + [None])
+        self.assertEqual([item["review"]["readings"] for item in models_items], [[65], [45], [55], [55], [85]])
+        self.assertIn("木材库存 ≥ 120", prompts[3])
+        self.assertNotIn("修改尚未保存", prompts[4])
+        self.assertEqual(models_items[-1]["review_if"], defer["review_if"])
+        first_write = next(i for i, event in enumerate(events) if event.get("event") == "pending_items")
+        saved, _ = pending_items_history(events[:first_write + 1])
+        self.assertEqual(saved, {ident: dict(plan, review_due_since=1)})
+        saved, _ = pending_items_history(events)
+        self.assertEqual(saved, {ident: dict(plan, review_if=defer["review_if"], reason=defer["reason"])})
+        self.assertTrue(all("food_plan" not in prompt and prompt.count('"review_if":') == 1 for prompt in prompts))
+
     def test_result_banner_requires_an_unambiguous_heading(self):
         image = Image.new("RGB", (800, 600))
         with (TemporaryDirectory() as tmp,
@@ -244,8 +297,10 @@ class EarlyEconomyTests(TestCase):
             None,
         ])
         income = dict(event="resource_income", resource="food")
+        food_threshold = dict(metric="food_stock", op="gte", value=250)
+        income_wait = [income, food_threshold]
         research = dict(event="research_state_changed", target="feudal")
-        model.ask.side_effect = [lookup, batch, dict(action="observe", wait_for=[income]),
+        model.ask.side_effect = [lookup, batch, dict(action="observe", wait_for=income_wait),
                                  dict(action="observe", wait_for=[research]), dict(action="observe")]
         window = SimpleNamespace(handle=1, process_id=2, process="aoe2", title="fixture",
                                  client_origin=(0, 0), client_size=(800, 600), foreground=True)
@@ -282,7 +337,7 @@ class EarlyEconomyTests(TestCase):
         self.assertTrue(all(call.kwargs["prompt"].count(card) == 1 for call in calls[1:]))
         waits = [row for row in events if row.get("event") == "observe_wait"]
         self.assertEqual([(row["turn"], row["status"], row["wait_for"]) for row in waits],
-                         [(2, "timeout", [income]), (3, "observed", [research])])
+                         [(2, "timeout", income_wait), (3, "observed", [research])])
         stale, unmatched, malformed, timed_out, matched = (row for row in events if row.get("event") == "action_feedback")
         self.assertEqual((stale["stage"], stale["reason_code"], stale["delivery"]), ("parse", "invalid_target", "not_sent"))
         self.assertEqual((unmatched["stage"], unmatched["reason_code"], unmatched["delivery"]),
@@ -292,7 +347,7 @@ class EarlyEconomyTests(TestCase):
                          ("1.3", "invalid_batch_action", "not_sent"))
         self.assertEqual(timed_out["reason_code"], "wait_timeout")
         self.assertEqual(matched["reason_code"], "wait_condition_observed")
-        self.assertEqual(timed_out["details"]["wait_result"], dict(status="timeout", conditions=[income]))
+        self.assertEqual(timed_out["details"]["wait_result"], dict(status="timeout", conditions=income_wait))
         self.assertEqual(matched["details"]["wait_result"], dict(
             status="observed", matched=dict(research, game_s=40, previous=0, current=1), conditions=[research]))
         for feedback, call in zip((timed_out, matched), calls[3:], strict=True):

@@ -14,16 +14,36 @@ from aoe2_pilot.adapters.aoe2.xs.actions.action_feedback import ActionCheckError
 from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
 from aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch import command_from, dispatch_command
 from aoe2_pilot.adapters.aoe2.xs.observation.production import town_center_production, training_observation
-from aoe2_pilot.adapters.aoe2.xs.observation.action_evidence import action_facts, observed_action_feedback, recent_action_summary
+from aoe2_pilot.adapters.aoe2.xs.observation.action_evidence import (
+    action_facts, action_records, observed_action_feedback, recent_action_summary,
+)
 from aoe2_pilot.adapters.aoe2.xs.observation.pending_item import pending_item_view, update_pending_item
 from aoe2_pilot.adapters.aoe2.xs.observation.prompt_context import action_summary_for_prompt
 from aoe2_pilot.adapters.aoe2.xs.observation.turn_observation import describe_feudal_turn, observe_turn
 from aoe2_pilot.adapters.aoe2.xs.trials.feudal_goal import feudal_prompt
+from aoe2_pilot.adapters.aoe2.xs.trials.records import pending_journal_outcomes
 
 from xs_fixtures import entity, sample
 
 
 class DecisionContinuityTests(unittest.TestCase):
+    def test_action_views_share_a_partial_receipt_without_claiming_an_observation(self):
+        entry = dict(event="action_feedback", action_id="2.1", turn=2, game_s=15, action="gather",
+                     delivery="sent", receipt_status="accepted", reason_code="gather_accepted",
+                     effect="awaiting_gather_observation", dispatch=dict(unsent_actors=[18]))
+        summary, = recent_action_summary([], [entry])
+        self.assertEqual(summary["awaiting_evidence"], "awaiting_gather_observation")
+        self.assertNotIn("observed", summary)
+        self.assertEqual(summary["remaining_actors"], [18])
+        result = pending_journal_outcomes([entry])["2.1"]
+        self.assertEqual(result, dict(status="partial", delivery="sent", receipt_status="accepted",
+                                      reason_code="gather_partial"))
+        item = dict(status="active", purpose="派工", next_step="核对结果",
+                    last_action=dict(action_id="2.1", status="unknown"))
+        pending = pending_item_view(item, (), linked_actions={"2.1": summary})["last_action"]
+        self.assertEqual({key: pending[key] for key in result}, result)
+        self.assertNotIn("observed", pending)
+
     def test_prompt_references_a_matching_build_and_keeps_a_different_observation(self):
         completed = dict(action_id="3.1", state="completed", structure_id=55, delivery={"wood": 10})
         observed = dict(state="completed", structure_id=55, delivery={"wood": 10}, game_s=70)
@@ -46,6 +66,21 @@ class DecisionContinuityTests(unittest.TestCase):
         first_feedback, latest_feedback = observed_action_feedback(view, context, [first, latest], receipts)
         self.assertNotIn("observed_effect", first_feedback)
         self.assertEqual(latest_feedback["observed_effect"]["structure_id"], 55)
+
+    def test_old_gather_link_receives_current_evidence_without_taking_a_recent_slot(self):
+        linked_id = "4.1"
+        order = dict(action="gather", turn=4, action_id=linked_id, game_s=72, sequence=3, target=2752,
+                     actors=[2678], code=1, awaiting_evidence="awaiting_gather_observation")
+        recent = [dict(action="observe", turn=turn, game_s=72 + turn, action_id=f"{turn}.1",
+                       delivery="not_sent", receipt_status="not_applicable") for turn in range(5, 11)]
+        view = SimpleNamespace(snapshot=sample(89, entity(2678, target=2752)))
+        feedback = observed_action_feedback(view, None, [order], recent, linked={linked_id})
+        rows = action_records([order], feedback, linked={linked_id})
+        self.assertEqual([row["action_id"] for row in rows[-6:]], [row["action_id"] for row in recent])
+        old, = (row for row in rows if row["action_id"] == linked_id)
+        self.assertEqual(old["observed"], dict(state="target_observed", game_s=89, workers_matching_target=[2678]))
+        self.assertNotIn("awaiting_evidence", old)
+        self.assertNotIn("delivery", old["observed"])
 
     def test_stale_mine_feedback_points_to_its_own_camera_site_without_sending(self):
         mine = entity(9916, "gold", wood=800, position=(18, 12, 0))
@@ -214,15 +249,23 @@ class TrainingFeedbackTests(unittest.TestCase):
             return result
 
     def test_accepted_receipt_and_later_birth_are_separate_observations(self):
-        receipt = {"sequence": 1, "code": 2, "game_s": 103}
+        receipt = dict(sequence=1, verb=2, target=self.decision["target"], code=2, game_s=103)
         at_receipt = replace(self.observed, game_s=103, food=100, receipt=receipt)
         collector = Mock(token=42)
-        collector.wait.return_value = at_receipt
+
+        def wait(predicate, timeout):
+            self.assertFalse(predicate(replace(at_receipt, receipt=dict(receipt, target=999))))
+            self.assertFalse(predicate(replace(at_receipt, receipt=dict(receipt, verb=1))))
+            self.assertTrue(predicate(at_receipt))
+            return at_receipt
+
+        collector.wait.side_effect = wait
         commands = []
         self.dispatch(collector, commands)
         feedback = self.recent[-1]
         self.assertEqual(feedback["receipt_status"], "accepted")
-        self.assertEqual(feedback["effect"], "awaiting_birth_observation")
+        self.assertEqual(feedback["awaiting_evidence"], "awaiting_birth_observation")
+        self.assertNotIn("observed_effect", feedback)
         pending = town_center_production(at_receipt, [self.observed], commands)["centers"][0]
         self.assertEqual(pending["accepted_pending_birth_at_least"], 1)
         self.assertEqual(pending["player_births_since_last_training_receipt"], 0)
@@ -257,7 +300,8 @@ class TrainingFeedbackTests(unittest.TestCase):
         )
         for verb, code, decision, expected in cases:
             with self.subTest(action=decision["action"]):
-                current = replace(self.observed, game_s=104, receipt=dict(sequence=2, code=code, game_s=103))
+                current = replace(self.observed, game_s=104, receipt=dict(
+                    sequence=2, verb=verb, target=decision["target"], code=code, game_s=103))
                 collector = Mock(token=42)
                 collector.wait.return_value = current
                 commands = []
@@ -291,7 +335,7 @@ class TrainingFeedbackTests(unittest.TestCase):
 
     def test_native_build_rejection_does_not_create_a_pending_placement(self):
         decision = dict(action="build", target=68, actors=[11], building="mill", point=[5, 6])
-        rejected = replace(self.observed, game_s=103, receipt=dict(sequence=2, code=5, game_s=103))
+        rejected = replace(self.observed, game_s=103, receipt=dict(sequence=2, verb=3, target=68, code=5, game_s=103))
         collector = Mock(token=42)
         collector.wait.return_value = rejected
         commands = []

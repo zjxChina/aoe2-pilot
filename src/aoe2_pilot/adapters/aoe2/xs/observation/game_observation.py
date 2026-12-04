@@ -99,17 +99,8 @@ def camera_result(snapshot, commands):
     return result
 
 
-def update_resource_search_intent(answer, previous, game_s):
-    if "search_for" not in answer:
-        return previous
-    kind = answer["search_for"]
-    if kind is None:
-        return None
-    if not isinstance(kind, str) or (kind != "food" and kind not in RESOURCE_QUANTITY):
-        return previous
-    if previous and previous["resource"] == kind:
-        return previous
-    return dict(resource=kind, since_game_s=game_s)
+def valid_search_kind(kind):
+    return isinstance(kind, str) and (kind == "food" or kind in RESOURCE_QUANTITY)
 
 
 def retain_view_reason(decision, answer):
@@ -130,7 +121,7 @@ def remember_decision_reason(recent, answer, turn, game_s, *, action_id=None):
         recent.append(note)
 
 
-def resource_search_context(snapshot, objects, look_options, history, *, intent=None, commands=()):
+def resource_search_context(snapshot, objects, look_options, history, *, commands=()):
     """Remember resource candidates from matching screenshots, grouped by camera center."""
     center = [round(value, 1) for value in snapshot.camera[:2]]
     counts = Counter(row["kind"] for row in objects if row["kind"] in RESOURCE_QUANTITY)
@@ -147,13 +138,15 @@ def resource_search_context(snapshot, objects, look_options, history, *, intent=
             and 0 <= snapshot.game_s - previous_look["game_s"] <= VIEW_HISTORY_SECONDS):
         result["last_view_intent"] = dict(reason=previous_look["view_reason"], action=previous_look["action"],
                                           sequence=previous_look["sequence"], game_s=previous_look["game_s"])
-    if intent is not None:
-        kind = intent["resource"]
-        choices = FOOD_SEARCH_KINDS if kind == "food" else (kind,)
-        result["intent"] = dict(intent, current_candidates=sum(counts[key] for key in choices),
-                                recent_centers_with_candidates=[view["center"] for view in recent
-                                                                if any(view["resource_choices"].get(key) for key in choices)])
     return result
+
+
+def resource_search_evidence(search, kind):
+    choices = FOOD_SEARCH_KINDS if kind == "food" else (kind,)
+    current = search["current"]["resource_choices"]
+    return dict(view_candidates=sum(current.get(key, 0) for key in choices),
+                recent_centers_with_candidates=[view["center"] for view in search["other_recent_views"]
+                                                if any(view["resource_choices"].get(key) for key in choices)])
 
 
 def draw_map_grid(draw, snapshot, size):

@@ -9,7 +9,7 @@ from .resource_report import dropoff_site_option
 from .staffing_balance import (
     current_options, farm_build_options, farm_construction, shortage_options, staffing_resource_comparison,
 )
-from .workforce import worker_target_kinds
+from .workforce import worker_jobs
 
 
 STAFFING_BLOCKERS = {
@@ -68,10 +68,10 @@ class StaffingReview:
                 delivered.append(entry["notice_id"])
         return sorted(delivered)
 
-    def observe(self, snapshot, allocation, production, action_summary, *, turn, samples=()):
+    def observe(self, snapshot, allocation, production, action_summary, *, turn, samples=(), jobs=None):
         """Reconcile outstanding notices with fresh telemetry and offer relevant undelivered facts."""
         workers = snapshot.records("worker")
-        current_jobs = observed_jobs(snapshot, allocation, samples, workers)
+        current_jobs = observed_jobs(allocation, worker_jobs(snapshot, samples, {}) if jobs is None else jobs)
         previous = self.previous
         intents = production.get("recent_training_intents", ())
         staffing = allocation["staffing"]
@@ -463,16 +463,13 @@ def visible_job(worker, entities):
     return None
 
 
-def observed_jobs(snapshot, allocation, samples, workers):
+def observed_jobs(allocation, worker_states):
     """Use the workforce's resolved role. An exact source is optional."""
-    known = worker_target_kinds(snapshot, samples, workers)
     jobs = {}
     for stock, row in allocation["resources"].items():
         for ident in row["worker_ids"]:
-            worker = workers[ident]
-            sources = (worker["target"], worker.get("secondary_target", -1))
-            source = next((ident for ident in sources if STOCK_BY_SOURCE.get(known.get(ident)) == stock), None)
-            jobs[ident] = dict(resource=stock, previous_source=source, source_kind=known.get(source))
+            state = worker_states.get(ident, {})
+            jobs[ident] = dict(resource=stock, previous_source=state.get("source_id"), source_kind=state.get("kind"))
     return jobs
 
 

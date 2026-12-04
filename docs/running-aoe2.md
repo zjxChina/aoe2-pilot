@@ -104,7 +104,7 @@ aoe2-pilot --profile $profilePath run --map arena --feudal --output runs/arena-o
 
 用量记录包含请求的 UTC 时间和费用估算。DeepSeek Flash 采用北京时间的人民币峰谷价，工作日高峰按普通工作日估算。GPT-6 Luna 采用标准美元价格。报告分别汇总不同币种和缺少费用估算的次数，实际扣费以服务商账单为准。[DeepSeek 定价](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/) · [GPT-6 Luna 定价](https://developers.openai.com/api/docs/models/gpt-6-luna)
 
-模型明确选择 `observe` 时可以附上 `wait_for`。XS 在本地等候已确认的入库、指定地基完工或指定时代研发状态变化。任一事件出现就刷新画面，最多等 10 秒且受整局时间预算限制。`observe_wait` 记录等到了哪项证据或等候到期。
+模型选择 `observe` 时，可在 `wait_for` 列表混用游戏事件和库存比较，条件格式与待办的 `review_if` 一致。事件包括已确认入库、指定地基完工、指定时代研发状态变化或指定村民交付。库存比较使用最新的食物、木材、黄金或石料读数，例如 `{"metric":"food_stock","op":"gte","value":50}`。任一条件满足就刷新画面，最多等 10 秒且受整局时间预算限制。`observe_wait` 记录匹配的条件和证据，或等候到期。
 
 ### 查看结果
 

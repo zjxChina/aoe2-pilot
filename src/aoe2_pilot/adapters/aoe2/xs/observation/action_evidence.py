@@ -3,6 +3,7 @@
 from itertools import chain
 from math import dist
 
+from ..actions.action_feedback import action_outcome, unsent_actors
 from ..actions.action_protocol import entity_reference
 from ..actions.economic_research import research_state
 from ..actions.unit_orders import GROUP_MOVES, group_movement
@@ -16,11 +17,22 @@ from .work_area import WORK_AREA_TILES
 from .work_continuity import build_work_reassignment, observed_reassignment
 
 
-def recent_action_summary(commands, feedback, reasons=(), *, limit=6):
-    """Join recent commands, receipts and reasons without treating a send as success."""
+def compact_observed_effect(effect):
+    if effect.get("state") == "sent_pending":
+        return {}
+    return {key: effect[key] for key in (
+        "state", "game_s", "workers_matching_target", "structure_id", "delivery",
+        "site_destination", "accepted_pending_birth_at_least", "player_births_since_last_training_receipt",
+        "arrived_ids", "moved_ids", "unavailable_ids", "new_unit", "matched",
+    ) if key in effect}
+
+
+def action_records(commands, feedback, reasons=(), *, limit=6, linked=(), construction=(), game_s=None):
+    """Join recent records and the exact actions referenced by open items."""
     rows = {}
     by_turn = {}
-    for order in commands[-limit:]:
+    prior = (order for order in commands[:-limit] if order.get("action_id") in linked)
+    for order in chain(prior, commands[-limit:]):
         sequence, turn = order.get("sequence"), order.get("turn")
         action_id = order.get("action_id")
         key = ("action", action_id) if action_id else ("sequence", sequence) if sequence is not None else ("turn", turn)
@@ -28,7 +40,12 @@ def recent_action_summary(commands, feedback, reasons=(), *, limit=6):
                                           "resource", "resource_id", "building", "point", "site", "site_advice",
                                           "technology", "work_reassignment", "unit")
                if key in order and order[key] not in (None, [])}
-        rows[key] = dict(row, delivery="sent", receipt_status="accepted")
+        row.update(action_outcome(order))
+        if awaiting := order.get("awaiting_evidence"):
+            row["awaiting_evidence"] = awaiting
+        if unsent := unsent_actors(order):
+            row["remaining_actors"] = unsent
+        rows[key] = row
         if turn is not None and not action_id:
             by_turn[turn] = key
     for entry in feedback:
@@ -46,8 +63,7 @@ def recent_action_summary(commands, feedback, reasons=(), *, limit=6):
             row["action_id"] = action_id
         else:
             by_turn[turn] = key
-        row.update(turn=turn, game_s=entry["game_s"], action=entry["action"],
-                   delivery=entry["delivery"], receipt_status=entry["receipt_status"])
+        row.update(turn=turn, game_s=entry["game_s"], action=entry["action"], **action_outcome(entry))
         if sequence is not None:
             row["sequence"] = sequence
         target = entry.get("target")
@@ -58,10 +74,9 @@ def recent_action_summary(commands, feedback, reasons=(), *, limit=6):
         params = entry.get("applied_parameters") or entry.get("requested_parameters", {})
         row.update({field: params[field] for field in ("actors", "actor", "resource", "resource_id", "building", "point", "site",
                                                         "direction", "technology", "unit") if field in params and params[field] not in (None, [])})
-        if entry["receipt_status"] != "accepted":
-            row.update(reason_code=entry["reason_code"], feedback=entry["message"])
+        if entry["receipt_status"] != "accepted" and "message" in entry:
+            row["feedback"] = entry["message"]
         else:
-            row.pop("reason_code", None)
             row.pop("feedback", None)
         details = entry.get("details") or {}
         if recovery := details.get("camera_action"):
@@ -74,23 +89,30 @@ def recent_action_summary(commands, feedback, reasons=(), *, limit=6):
                     "unaffordable", "work_reassignment", "dependency_outcomes", "wait_result"):
             if key in details:
                 row[key] = details[key]
-        if entry.get("dispatch", {}).get("remaining_actors"):
-            row["remaining_actors"] = entry["dispatch"]["remaining_actors"]
-        if effect := entry.get("observed_effect"):
-            row["observed"] = {key: effect[key] for key in (
-                "state", "game_s", "workers_matching_target", "structure_id", "delivery",
-                "site_destination", "accepted_pending_birth_at_least", "player_births_since_last_training_receipt",
-                "arrived_ids", "moved_ids", "unavailable_ids", "new_unit")
-                if key in effect}
-        elif entry.get("effect"):
-            row["observed"] = {"state": entry["effect"]}
+        if unsent := unsent_actors(entry):
+            row["remaining_actors"] = unsent
+        if effect := compact_observed_effect(entry.get("observed_effect") or {}):
+            row["observed"] = effect
+        elif awaiting := entry.get("awaiting_evidence") or entry.get("effect"):
+            row["awaiting_evidence"] = awaiting
     for note in reasons:
         key = ("action", note["action_id"]) if note.get("action_id") else by_turn.get(note["turn"], ("turn", note["turn"]))
         row = rows.setdefault(key, {key: note[key] for key in ("turn", "game_s", "action")})
         if note.get("action_id"):
             row["action_id"] = note["action_id"]
         row["reason"] = note["reason"]
-    return sorted(rows.values(), key=lambda row: (row["game_s"], row.get("turn", 0)))[-limit:]
+    for site in construction:
+        key = ("action", site.get("action_id"))
+        if key in rows and (effect := compact_observed_effect(dict(site, game_s=game_s))):
+            rows[key]["observed"] = effect
+    for row in rows.values():
+        if row.get("observed"):
+            row.pop("awaiting_evidence", None)
+    return sorted(rows.values(), key=lambda row: (row["game_s"], row.get("turn", 0)))
+
+
+def recent_action_summary(commands, feedback, reasons=(), *, limit=6):
+    return action_records(commands, feedback, reasons, limit=limit)[-limit:]
 
 
 def action_facts(request, snapshot):
@@ -182,13 +204,16 @@ def resource_recheck(view, report, samples, entry):
                 last_seen_resource=dict(kind=kind, remaining=source[quantity], game_s=sighting.game_s))
 
 
-def observed_action_feedback(view, context, commands, feedback, *, samples=()):
+def observed_action_feedback(view, context, commands, feedback, *, samples=(), linked=()):
     observed = view.snapshot
     accepted = {order["sequence"]: order for order in commands if "sequence" in order}
     births = (training_births([sample for sample in samples if sample.game_s < observed.game_s] + [observed], commands)
               if any(order["action"] == "train_military" for order in accepted.values()) else {})
+    recent_sequences = {entry.get("sequence") for entry in feedback}
+    recalled = (dict(order, delivery="sent", receipt_status="accepted") for seq, order in accepted.items()
+                if seq not in recent_sequences and order.get("action_id") in linked)
     result = []
-    for entry in feedback:
+    for entry in chain(feedback, recalled):
         if context is not None and (recheck := resource_recheck(view, context.allocation["resource_report"], samples, entry)):
             entry = dict(entry, details=dict(entry.get("details") or {}, **recheck))
         if context is not None and entry.get("reason_code") == "farm_outside_view":
@@ -198,6 +223,9 @@ def observed_action_feedback(view, context, commands, feedback, *, samples=()):
             if option:
                 entry = dict(entry, details=dict(entry.get("details") or {}, camera_action=option["camera_action"]))
         order = accepted.get(entry.get("sequence")) if entry["receipt_status"] == "accepted" else None
+        if (order is not None and order.get("action_id") and entry.get("action_id")
+                and order["action_id"] != entry["action_id"]):
+            order = None
         effect = None
         if order is not None and observed.game_s > order["game_s"]:
             effect = observed_effect(view, context, order, birth=births.get(order["sequence"]))

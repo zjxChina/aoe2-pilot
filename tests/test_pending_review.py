@@ -1,0 +1,124 @@
+from unittest import TestCase
+
+from aoe2_pilot.adapters.aoe2.xs.observation.pending_item import (
+    PENDING_ITEMS_SCHEMA, review_pending_items, update_pending_items,
+)
+from aoe2_pilot.adapters.aoe2.xs.observation.review_condition import evaluate_review, legacy_review, read_review_if
+from aoe2_pilot.adapters.aoe2.xs.trials.records import pending_items_history
+
+
+class PendingReviewTests(TestCase):
+    def test_legacy_disjunction_keeps_uncertain_branch_separate_from_wood_threshold(self):
+        condition = legacy_review("食物入库明显增加或木材到60时")
+        self.assertIsNone(read_review_if(condition))
+        for wood, status in ((54, "unknown"), (60, "met"), (64, "met")):
+            with self.subTest(wood=wood):
+                self.assertEqual(evaluate_review(condition, dict(wood=dict(stock=wood))),
+                                 dict(status=status, readings=[None, wood]))
+
+    def test_all_checks_keep_missing_observations_unknown(self):
+        condition = {"all": [dict(metric="gold_stock", op="gte", value=150),
+                             dict(metric="farm_sites", op="gt", value=0)]}
+        for gold, sites, status in ((None, ["T2"], "unknown"), (None, [], "pending"),
+                                    (150, [], "pending"), (150, ["T2"], "met")):
+            with self.subTest(gold=gold, sites=sites):
+                facts = dict(gold=dict(stock=gold), farm=dict(dropoff_sites=sites))
+                self.assertEqual(evaluate_review(condition, facts), dict(status=status, readings=[gold, len(sites)]))
+
+    def test_unrecognized_legacy_text_cannot_trigger_review(self):
+        for text in ("木材未到60时", "食物下降且农田完工或木材到60", "木材差不多够了"):
+            with self.subTest(text=text):
+                plan = dict(purpose="接续采食", next_step="回查", review_when=text,
+                            review_if={"all": [dict(metric="unobserved", op="gte", value=1)]})
+                items, _ = pending_items_history([dict(event="food_plan", plan=plan)])
+                item, = items.values()
+                self.assertNotIn("review_when", item)
+                self.assertEqual(item["review_if"], {"all": [dict(text=text.removesuffix("时"))]})
+                self.assertEqual(evaluate_review(item["review_if"], dict(wood=dict(stock=64)))["status"], "unknown")
+
+    def test_conflicting_wait_keeps_prior_condition_and_does_not_affect_the_action(self):
+        ident = "todo-1-1"
+        before = dict(status="active", purpose="接续采食", next_step="回查田位", review_due_since=24,
+                      review_if={"all": [dict(metric="wood_stock", op="gte", value=80)]})
+        proposed = dict(id=ident, status="deferred", next_step="回查浆果；木材达 60 后开田",
+                        review_if={"any": [dict(metric="wood_stock", op="gte", value=100),
+                                           dict(metric="food_stock", op="lt", value=60)]})
+        answer = dict(action="train", target=1, reason="调整建造预算", pending_items=[proposed])
+        items, feedback = update_pending_items(answer, {ident: before}, (), 25)
+        self.assertEqual(items, {ident: before})
+        self.assertIn("木材库存 ≥ 60", feedback[0]["reason"])
+        self.assertIn("木材库存 ≥ 100", feedback[0]["reason"])
+        self.assertEqual(answer["action"], "train")
+
+        for step in ("木材回 100 后开田", "准备开田，单块农田费用 60 木"):
+            with self.subTest(step=step):
+                corrected = dict(proposed, next_step=step)
+                items, feedback = update_pending_items(dict(answer, pending_items=[corrected]), items, (), 26)
+                self.assertEqual(items[ident]["review_if"], proposed["review_if"])
+                self.assertNotIn("review_due_since", items[ident])
+                self.assertEqual(items[ident]["next_step"], step)
+                self.assertEqual(feedback[0]["status"], "applied")
+
+    def test_new_condition_is_evaluated_at_the_next_observation(self):
+        ident = "todo-25-2"
+        stock = lambda value: dict(wood=dict(stock=value))
+        before = dict(status="deferred", purpose="接续采食", next_step="确认田位", review_due_since=26,
+                      review_if={"all": [dict(metric="wood_stock", op="gte", value=100)]})
+        answer = dict(action="build", building="farm", reason="开第一块田，交付后再看能不能开第二块",
+                      pending_items=[dict(id=ident, status="deferred", next_step="回查下一块田位",
+                                          review_if={"all": [dict(metric="wood_stock", op="gte", value=60)]})])
+        items, _ = update_pending_items(answer, {ident: before}, (), 26)
+        items, reviews = review_pending_items(items, stock(45), 27)
+        self.assertEqual(reviews[ident], dict(status="pending", readings=[45]))
+        self.assertNotIn("review_due_since", items[ident])
+        items, reviews = review_pending_items(items, stock(65), 29)
+        self.assertEqual(reviews[ident], dict(status="met", readings=[65]))
+        self.assertEqual(items[ident]["review_due_since"], 29)
+
+    def test_resume_preserves_legacy_items_even_at_capacity_and_adopts_the_saved_condition(self):
+        items = {f"todo-{index}-1": dict(status="active", purpose=f"其他事项 {index}", next_step="回看")
+                 for index in range(1, 4)}
+        plan = dict(purpose="接续采食", next_step="回查补粮", review_when="食物达100或确认羊群可采时",
+                    review_if={"any": [dict(metric="food_stock", op="gte", value=100),
+                                       dict(metric="farm_sites", op="gte", value=1)]})
+        events = [dict(event="pending_items", turn=3, items=items), dict(event="food_plan", turn=4, plan=plan),
+                  dict(event="food_plan_review", turn=5, status="met")]
+        saved, feedback = pending_items_history(events)
+        self.assertFalse(feedback)
+        self.assertEqual({ident: saved[ident] for ident in items}, items)
+        legacy = saved["legacy-food-plan"]
+        self.assertNotIn("review_when", legacy)
+        self.assertEqual((legacy["review_due_since"], legacy["review_if"]), (5, plan["review_if"]))
+        self.assertEqual(evaluate_review(legacy["review_if"], dict(food=dict(stock=43), farm=dict(dropoff_sites=["M28"]))),
+                         dict(status="met", readings=[43, 1]))
+        ended = dict(event="pending_items", schema_version=PENDING_ITEMS_SCHEMA, items=items)
+        self.assertEqual(pending_items_history([*events, ended]), (items, []))
+
+        same = {"todo-3-1": dict(status="active", purpose=plan["purpose"], next_step=plan["next_step"], site="F1")}
+        merged, _ = pending_items_history([dict(events[0], items=same), *events[1:]])
+        self.assertEqual(merged, {"todo-3-1": dict(legacy, **same["todo-3-1"])})
+
+    def test_resume_recovers_recorded_receipt_without_assuming_construction_completed(self):
+        link = dict(action_id="43.1", action="build", status="unknown")
+        item = dict(status="active", purpose="接续采食", next_step="造田", last_action=link, review_due_since=29)
+        checkpoint = dict(event="pending_items", schema_version=PENDING_ITEMS_SCHEMA, items={"todo-25-2": item})
+        receipt = dict(turn=43, command=dict(action_id="43.1"), receipt=dict(sequence=9, code=4))
+        feedback = dict(event="action_feedback", action_id="43.1", delivery="sent", receipt_status="accepted",
+                        reason_code="build_attempted")
+        self.assertEqual(pending_items_history([checkpoint])[0]["todo-25-2"]["last_action"], link)
+        saved = pending_items_history([checkpoint, receipt])[0]["todo-25-2"]
+        self.assertEqual(saved["last_action"]["status"], "accepted")
+        saved = pending_items_history([checkpoint, receipt, feedback])[0]["todo-25-2"]
+        self.assertEqual(saved["last_action"], dict(link, status="accepted", delivery="sent", receipt_status="accepted",
+                                                 reason_code="build_attempted"))
+        self.assertEqual((saved["status"], saved["review_due_since"]), ("active", 29))
+
+    def test_legacy_search_enters_pending_list_once_and_closing_it_survives_resume(self):
+        old = dict(event="resource_search_intent", intent=dict(resource="berries", since_game_s=13))
+        saved, feedback = pending_items_history([old])
+        ident, = saved
+        self.assertEqual((saved[ident]["search_for"], feedback[0]["id"]), ("berries", ident))
+        closed, _ = update_pending_items(dict(pending_items=[dict(id=ident, status="closed", reason="找到田位")]),
+                                         saved, (), 9)
+        checkpoint = dict(event="pending_items", schema_version=PENDING_ITEMS_SCHEMA, items=closed)
+        self.assertEqual(pending_items_history([old, checkpoint]), ({}, []))
