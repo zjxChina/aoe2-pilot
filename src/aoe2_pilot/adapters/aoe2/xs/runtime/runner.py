@@ -23,6 +23,7 @@ from ..trials.task_mode import evaluate_tasks
 from ..trials.task_profiles import selected_task_profile
 from .knowledge_decision import KnowledgeDecision
 from .action_batch import StepResult, decision_actions, linked_step_outcomes, run_batch
+from .diagnostics import runner_diagnostics
 from .model_requests import ModelRequestBudget
 from .observe_wait import OBSERVE_WAIT_SECONDS, read_wait_conditions, wait_for_observation
 
@@ -49,7 +50,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
          initial, sequence=0, first_turn=1, commands=None, last_model_choice=None, auto_scout_result=None,
          resource_views=(), restored_site_reviews=None, previous_work_areas=None, economy_start=None,
          knowledge_plan=None, recent_action_feedback=(), recent_decision_reasons=(), pending_items=None, pending_feedback=(),
-         staffing_review_history=None, army_after_castle=True, uncertain_cancel=None):
+         staffing_review_history=None, army_after_castle=True, uncertain_cancel=None, diagnostics=None):
     from aoe2_pilot.adapters.aoe2.live_capture import capture_window
     from aoe2_pilot.core.clock import SystemClock
     from aoe2_pilot.core.model import ModelImage
@@ -130,10 +131,18 @@ def play(args, collector, model, initial_snapshot, deadline, *,
     stop = "time_budget"
     verified_status = "task_objectives_observed" if task_profile is not None else "verified"
 
+    def capture(context, **options):
+        if diagnostics is None:
+            return capture_window(args, clock, **options)
+        diagnostics("capture_started", **context)
+        result = capture_window(args, clock, **options)
+        diagnostics("capture_completed", frame=result[0].frame_id, **context)
+        return result
+
     def enable_scout(target, frame_capture):
         return dict(target=target, **enable_auto_scout(
             collector, target, frame_capture, clock=clock, deadline=deadline,
-            recapture=partial(capture_window, args, clock), clicker=DpiClicker()))
+            recapture=partial(capture, dict(capture_context, scope="auto_scout")), clicker=DpiClicker()))
 
     def recorder(request, ident):
         return partial(record_action_feedback, action_feedback, log, turn, frame.frame_id,
@@ -273,7 +282,8 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                 if uncertain_cancel is not None or target != economy_observation.production.get("cancel_villager_target"):
                     raise ActionCheckError("villager_queue_unconfirmed", "本轮没有可确认的村民取消项。")
                 outcome = cancel_villager(collector, target, observed, captured, clock=clock, deadline=deadline,
-                                          recapture=partial(capture_window, args, clock), clicker=DpiClicker())
+                                          recapture=partial(capture, dict(capture_context, scope="cancel_villager")),
+                                          clicker=DpiClicker())
                 current = collector.samples()[-1]
                 status = outcome["status"]
                 if status == "confirmed":
@@ -427,7 +437,9 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                 stop = "model_request_budget"
                 break
             observed = collector.request_view(timeout=min(VIEW_RESPONSE_TIMEOUT, remaining - 2))
-            frame, image, _, _, _, captured = capture_window(args, clock, handle=game_window.handle if game_window else None)
+            capture_context = dict(scope="observation", turn=turn, game_s=observed.game_s,
+                                   view_request=observed.view_request)
+            frame, image, _, _, _, captured = capture(capture_context, handle=game_window.handle if game_window else None)
             if game_window is None:
                 game_window = captured.window
             elif not window_matches(game_window, captured.window):
@@ -466,6 +478,8 @@ def play(args, collector, model, initial_snapshot, deadline, *,
             raw_image, id_image = prepare_model_images(view, evidence, output, feudal_trial=feudal_trial,
                                                        building_trial=building_trial, map_actions=map_actions,
                                                        post_feudal=post_feudal, turn=turn, first_turn=first_turn)
+            if diagnostics is not None:
+                diagnostics("encoding_completed", frame=frame.frame_id, **capture_context)
             if feudal_trial:
                 scout = next(iter(observed.records("scout")), None)
                 if not post_feudal and auto_scout_result is None and scout is not None:
@@ -602,7 +616,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
     final_image = None
     if task_profile is not None and game_window is not None:
         final_image, outcome = observe_task_result(
-            output, partial(capture_window, args, clock, handle=game_window.handle),
+            output, partial(capture, dict(scope="task_result", game_s=current.game_s), handle=game_window.handle),
             partial(window_matches, game_window))
         evidence = evaluate_tasks(task_profile, samples, commands, scenario_result=outcome)
         if outcome["status"] != "unknown":
@@ -613,7 +627,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
     if completed and game_window is not None and not task_stop:
         try:
             if task_profile is None:
-                _, final_image, *_ = capture_window(args, clock, handle=game_window.handle)
+                _, final_image, *_ = capture(dict(scope="final", game_s=current.game_s), handle=game_window.handle)
             if final_image is not None:
                 filename = ("task-objectives.jpg" if task_profile is not None
                             else "post-feudal-final.jpg" if post_feudal else "verified.jpg")
@@ -673,7 +687,8 @@ def run(args, *, model_factory=None):
 
     try:
         model.prepare()
-        with Collector(args.profile, token, args.output / "telemetry.jsonl", history, scene=scene) as collector:
+        with (runner_diagnostics(args.output, resume=args.resume) as diagnostics,
+              Collector(args.profile, token, args.output / "telemetry.jsonl", history, scene=scene) as collector):
             if confirmed:
                 latest = collector.wait(lambda sample: sample.game_s > history[-1].game_s
                                         and sample.receipt == confirmed, timeout=args.listen_wait)
@@ -707,7 +722,7 @@ def run(args, *, model_factory=None):
                           knowledge_plan=knowledge_plan, recent_action_feedback=recent_action_feedback,
                           recent_decision_reasons=recent_decision_reasons, pending_items=pending_items,
                           pending_feedback=pending_feedback, staffing_review_history=staffing_review_history,
-                          army_after_castle=army_after_castle, uncertain_cancel=uncertain_cancel)
+                          army_after_castle=army_after_castle, uncertain_cancel=uncertain_cancel, diagnostics=diagnostics)
     except Exception as error:
         if continue_economy:
             evidence = dict(run_status="incomplete", goal_status="unverified")

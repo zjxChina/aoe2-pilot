@@ -110,6 +110,8 @@ aoe2-pilot --profile $profilePath run --map arena --feudal --output runs/arena-o
 
 `actions.jsonl` 记录模型决策、执行指令和游戏回执。`telemetry.jsonl` 记录游戏观察。`result.json` 给出停止原因和验收证据。日志与关键截图保存在 `--output` 指定的本地目录。
 
+`runner-diagnostics.log` 逐条写入抓屏开始（`capture_started`）、抓屏完成（`capture_completed`）和模型图片编码完成（`encoding_completed`）。记录带有 UTC 时间、进程号以及适用的轮次、游戏时间和观察编号。运行器遇到可由 `faulthandler` 捕获的致命错误时，线程堆栈也写入这份日志。`--resume` 会接着追加。
+
 - 模型请求改派超过六人时，`dispatch` 分别记录请求、已发、未发的人选及游戏回执。已发只表示指令写入，游戏确认接受也仍需后续观察工作结果。未发人选由模型在新一轮决定是否继续安排。
 - 封建报告用 `goal_status` 记录是否到达封建，用 `research_command_status` 记录本次命令的证据，用 `standard_checks` 核对标准费用、时长和采样。观测到的食物净扣减会受到同时入库的影响。
 - 城堡报告沿用 `goal_status` 和 `research_command_status`。验收需要匹配本次 XS 研发回执，随后从游戏观测到城堡时代及研发完成。报告中的末次封建和首次城堡采样给出升级时间范围。
