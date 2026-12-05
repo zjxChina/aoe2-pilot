@@ -73,6 +73,36 @@ def food_rows(snapshot):
     return (row for row in snapshot.entities.values() if row["kind"] in FOOD_KINDS)
 
 
+def food_remaining_trends(snapshot, full_views, actionable):
+    """Compare recent readings of the same natural food object."""
+    earlier = {view.game_s: view for view in full_views if view.game_s < snapshot.game_s}
+    recent = [*(earlier[second] for second in sorted(earlier)[-2:]), snapshot]
+    visible = [view for view in recent if view.view_scope in ("full", "legacy")]
+    sources = {row["id"]: row["kind"] for row in food_rows(snapshot) if row["id"] in actionable}
+    for view in reversed(visible):
+        for worker in view.records("worker").values():
+            for target in (worker["target"], worker.get("secondary_target")):
+                kind = view.entities.get(target, {}).get("kind")
+                if kind in FOOD_KINDS:
+                    sources.setdefault(target, kind)
+
+    trends = {}
+    for ident, kind in sorted(sources.items()):
+        readings = []
+        for view in visible:
+            row = view.entities.get(ident, {})
+            if row.get("kind") == kind and row.get("food", -1) >= 0:
+                readings.append(dict(game_s=view.game_s, remaining=row["food"]))
+        current = readings[-1]["remaining"] if readings and readings[-1]["game_s"] == snapshot.game_s else None
+        entry = dict(current_remaining=current, readings=readings, trend="unknown")
+        if current is not None and len(readings) >= 2:
+            change = current - readings[0]["remaining"]
+            trend = "decreasing" if change < 0 else "increasing" if change > 0 else "stable"
+            entry.update(trend=trend, observed_change=change)
+        trends[f"{LABELS[kind]}{ident}"] = entry
+    return trends
+
+
 def berry_groups(last_seen):
     berries = sorted(((second, row) for second, row in last_seen.values()
                       if row["kind"] == "berries" and row["food"] > 0), key=lambda item: -item[0])
@@ -216,6 +246,7 @@ def food_context(snapshot, samples, commands, actionable, *, camera_steps=None):
     delivery = next((evidence for entity in dropoffs
                      if (evidence := deposit(recent, entity, "food", recent[0].game_s)) is not None), None)
     return dict(actionable_wild_food=wild_food, food_choices=food_choices,
+                remaining_trends=food_remaining_trends(snapshot, full_views, current_food_targets),
                 workers_targeting_known_food=sum(row["target"] in food_ids and available_worker(row, reassign=True)
                                                 for row in workers),
                 workers_carrying_food=sum(row["food"] > 0 for row in workers),

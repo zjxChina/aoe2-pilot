@@ -10,6 +10,7 @@ from .game_observation import resource_search_evidence, valid_search_kind
 from .observed_event import event_history
 from .resource_report import referenced_site
 from .review_condition import conflicting_step_condition, evaluate_review, read_review_if
+from .staffing_balance import farm_build_options
 from .work_area import WORK_AREA_TILES
 from .work_continuity import delivery_review
 from .workforce import worker_jobs
@@ -66,8 +67,10 @@ def update_pending_items(answer, items, sites, turn, *, worker_ids=None, game_s=
                             and isinstance(top_reason, str) and bool(top_reason.strip()))
         if inherited_reason:
             request = dict(request, reason=top_reason)
+        step = request.get("action_step")
+        proposal = action_at_step(answer, step)
         item, problem = parse_pending_item(request, previous, sites, worker_ids=worker_ids, game_s=game_s,
-                                           snapshot=snapshot)
+                                           snapshot=snapshot, proposal=proposal)
         if item is None:
             feedback.append(dict(index=index, id=ident, status="invalid" if problem else "unchanged",
                                  reason=f"{path}.{problem}，修改尚未保存。" if problem else "原事项已保留。"))
@@ -87,8 +90,8 @@ def update_pending_items(answer, items, sites, turn, *, worker_ids=None, game_s=
         if item["status"] in CLOSED_STATUSES:
             del result[ident]
         else:
-            if step := request.get("action_step"):
-                item = dict(item, last_action=proposed_action_link(answer, turn, step))
+            if step is not None:
+                item = dict(item, last_action=proposed_action_link(proposal, turn, step))
             result[ident] = item
         feedback.append(dict(index=index, id=ident, status="applied", item=item,
                              **({"action_step": request["action_step"]} if "action_step" in request else {}),
@@ -107,13 +110,21 @@ def valid_planned_buildings(buildings):
         isinstance(kind, str) and kind in FEUDAL_BUILDINGS for kind in buildings)
 
 
-def proposed_action_link(answer, turn, step):
-    link = dict(action_id=action_id(turn, step), status="unknown")
+def action_at_step(answer, step):
+    if type(step) is not int or step < 1:
+        return None
     actions = answer.get("actions") if answer.get("action") == "batch" else [answer]
     if isinstance(actions, list) and step <= len(actions):
         proposal = actions[step - 1]
-        if isinstance(proposal, dict) and isinstance(name := proposal.get("action"), str):
-            link["action"] = name
+        if isinstance(proposal, dict):
+            return proposal
+    return None
+
+
+def proposed_action_link(proposal, turn, step):
+    link = dict(action_id=action_id(turn, step), status="unknown")
+    if proposal and isinstance(name := proposal.get("action"), str):
+        link["action"] = name
     return link
 
 
@@ -122,11 +133,12 @@ def update_pending_item(answer, previous, sites=(), *, worker_ids=None):
     request = answer.get("pending_item")
     if not isinstance(request, dict):
         return None
-    item, _ = parse_pending_item(request, previous, sites, worker_ids=worker_ids)
+    item, _ = parse_pending_item(request, previous, sites, worker_ids=worker_ids,
+                                 proposal=action_at_step(answer, request.get("action_step")))
     return item
 
 
-def parse_pending_item(request, previous, sites, *, worker_ids=None, game_s=None, snapshot=None):
+def parse_pending_item(request, previous, sites, *, worker_ids=None, game_s=None, snapshot=None, proposal=None):
     status = request.get("status")
     if status not in (*OPEN_STATUSES, *CLOSED_STATUSES):
         return None, "status 需使用 active、deferred、completed 或 closed"
@@ -180,6 +192,10 @@ def parse_pending_item(request, previous, sites, *, worker_ids=None, game_s=None
         if not isinstance(work, dict):
             return None, "temporary_work 需为对象或 null"
         actors, resource, review_resource = (work.get(key) for key in ("actors", "resource", "review_resource"))
+        if "actors" not in work:
+            if not proposal or proposal.get("action") != "gather":
+                return None, "temporary_work 需填写 actors，或用 action_step 引用本轮采集动作"
+            actors = proposal.get("actors")
         if not actors or not valid_actors(actors, worker_ids, (old_work or {}).get("actors", ())):
             return None, "temporary_work.actors 需提供有效且不重复的人选"
         for field, value in (("resource", resource), ("review_resource", review_resource)):
@@ -334,7 +350,7 @@ def staffing_intent_review(item, snapshot, allocation, worker_states):
                 current_jobs=jobs)
 
 
-def temporary_work_review(item, site, snapshot, allocation, worker_states):
+def temporary_work_review(item, site, snapshot, allocation, worker_states, *, due=False):
     work = item["temporary_work"]
     resource = work["review_resource"]
     resources = allocation["resources"]
@@ -354,10 +370,21 @@ def temporary_work_review(item, site, snapshot, allocation, worker_states):
             if tag in offered and (ident in mine_ids if mine_ids else
                                    dist(row["position"][:2], anchor) <= WORK_AREA_TILES):
                 candidates.append(tag)
-    return dict(game_s=snapshot.game_s, resource=resource,
-                state="targets_visible" if candidates else "waiting_for_targets",
-                current_targets=candidates,
-                current_jobs=observed_actor_jobs(work["actors"], snapshot, allocation, worker_states))
+    review = dict(game_s=snapshot.game_s, resource=resource,
+                  state="targets_visible" if candidates else "waiting_for_targets",
+                  current_targets=candidates,
+                  current_jobs=observed_actor_jobs(work["actors"], snapshot, allocation, worker_states))
+    if due and resource == "food":
+        staffing = allocation["staffing"]
+        farm = staffing.get("farm_jobs", {}).get("new_farm", {})
+        review["food_options"] = dict(
+            open_farms=[tag for tag in staffing.get("open_farm_ids", ()) if tag in offered],
+            **farm_build_options(staffing),
+            farm_sites_to_recheck=farm.get("sites_to_recheck", []),
+            pending_births_at_least=staffing.get("pending_births_at_least"),
+            centers_with_unknown_pending_births=staffing.get("centers_with_unknown_pending_births", []),
+        )
+    return review
 
 
 def pending_target_age(item):
@@ -406,7 +433,8 @@ def pending_item_view(item, sites, *, snapshot=None, allocation=None, samples=()
     if snapshot is not None and allocation is not None and ("temporary_work" in item or "staffing_intent" in item):
         jobs = worker_jobs(snapshot, samples, {}) if jobs is None else jobs
         if "temporary_work" in item:
-            result["temporary_work_review"] = temporary_work_review(item, site, snapshot, allocation, jobs)
+            due = "review_due_since" in item or (review or {}).get("status") == "met"
+            result["temporary_work_review"] = temporary_work_review(item, site, snapshot, allocation, jobs, due=due)
         if "staffing_intent" in item:
             result["staffing_intent_review"] = staffing_intent_review(item, snapshot, allocation, jobs)
     return result

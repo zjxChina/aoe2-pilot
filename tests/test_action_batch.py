@@ -14,7 +14,9 @@ from aoe2_pilot.adapters.aoe2.xs.actions.action_feedback import ActionCheckError
 from aoe2_pilot.adapters.aoe2.xs.actions.action_preflight import check_batch_conflicts, require_market_review
 from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
 from aoe2_pilot.adapters.aoe2.xs.observation.action_evidence import recent_action_summary
-from aoe2_pilot.adapters.aoe2.xs.observation.pending_item import pending_item_view, update_pending_items
+from aoe2_pilot.adapters.aoe2.xs.observation.pending_item import (
+    pending_item_view, review_pending_items, settle_pending_actions, update_pending_items,
+)
 from aoe2_pilot.adapters.aoe2.xs.runtime.action_batch import StepResult, decision_actions, linked_step_outcomes, run_batch
 from aoe2_pilot.adapters.aoe2.xs.runtime.runner import play
 from xs_fixtures import entity, sample
@@ -341,6 +343,56 @@ class ActionBatchTests(TestCase):
         bad = dict(request, temporary_work=dict(actors=[99], resource="wood", review_resource="gold"))
         rejected, feedback = update_pending_items(dict(pending_items=[bad]), {}, [mine], 141, worker_ids=workers)
         self.assertFalse(rejected)
+        self.assertEqual(feedback[0]["status"], "invalid")
+
+    def test_due_temporary_food_work_reuses_dispatch_actors_and_shows_current_options(self):
+        actors = [31, 24, 35]
+        condition = {"all": [dict(metric="wood_stock", op="gte", value=73)]}
+        original = {"todo-4-1": dict(status="active", purpose="接续食物", next_step="回看后再选岗位",
+                                     review_if=condition)}
+        update = dict(id="todo-4-1", status="active", action_step=2,
+                      temporary_work=dict(resource="wood", review_resource="food"))
+        answer = dict(action="batch", reason="现在缺建造木材，之后复核采食岗位", pending_items=[update],
+                      actions=[dict(action="train", target=10),
+                               dict(action="gather", actors=actors, target="W50", resource="wood", reassign=True)])
+        items, feedback = update_pending_items(answer, original, (), 5, worker_ids=actors)
+        self.assertEqual(feedback[0]["status"], "applied")
+        ident = update["id"]
+        item = items[ident]
+        self.assertEqual(item["temporary_work"]["actors"], actors)
+        self.assertEqual(item["review_if"], condition)
+        self.assertEqual(item["last_action"], dict(action="gather", action_id="5.2", status="unknown"))
+        items = settle_pending_actions(items, {"5.2": dict(status="not_sent", reason_code="worker_unavailable")})
+        self.assertEqual(items[ident]["last_action"]["status"], "not_sent")
+
+        snapshot = sample(100, entity(31, target=50), entity(24, action=602), entity(50, "wood", wood=40))
+        staffing = dict(idle_ids=[], stalled_ids=[], open_farm_ids=["P90", "P91"], pending_births_at_least=2,
+                        centers_with_unknown_pending_births=[12],
+                        farm_jobs=dict(new_farm=dict(wood_cost=65, dropoff_sites=["T10", "M11"])))
+        allocation = dict(resources={"wood": {"worker_ids": [31]}, "food": {
+            "worker_ids": [], "current_targets": ["P90", "P91"], "recently_rejected_targets": ["P91"],
+        }}, staffing=staffing)
+        items, reviews = review_pending_items(items, dict(wood=dict(stock=72)), 6)
+        waiting = pending_item_view(items[ident], (), snapshot=snapshot, allocation=allocation, review=reviews[ident])
+        self.assertNotIn("food_options", waiting["temporary_work_review"])
+        items, reviews = review_pending_items(items, dict(wood=dict(stock=73)), 7)
+        view = pending_item_view(items[ident], (), snapshot=snapshot, allocation=allocation, review=reviews[ident])
+        review = view["temporary_work_review"]
+        self.assertEqual(view["review_due_since"], 7)
+        self.assertEqual(view["review"], dict(status="met", readings=[73]))
+        self.assertEqual([(row["id"], row["job"]) for row in review["current_jobs"]],
+                         [(31, "wood"), (24, "building"), (35, "not_observed")])
+        self.assertEqual(review["food_options"], dict(
+            open_farms=["P90"], farm_builds=[dict(action="build", building="farm", site="T10"),
+                                            dict(action="build", building="farm", site="M11")],
+            farm_wood_cost=65, farm_sites_to_recheck=[], pending_births_at_least=2,
+            centers_with_unknown_pending_births=[12],
+        ))
+        self.assertEqual(view["last_action"]["status"], "not_sent")
+
+        invalid = dict(answer, pending_items=[dict(update, action_step=1)])
+        unchanged, feedback = update_pending_items(invalid, original, (), 5, worker_ids=actors)
+        self.assertEqual(unchanged, original)
         self.assertEqual(feedback[0]["status"], "invalid")
 
     def test_duplicate_purpose_points_to_the_existing_task(self):

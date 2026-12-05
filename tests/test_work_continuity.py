@@ -15,12 +15,15 @@ from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
 from aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch import command_from, dispatch_command
 from aoe2_pilot.adapters.aoe2.xs.actions.map_action_checks import map_command
 from aoe2_pilot.adapters.aoe2.xs.observation.action_evidence import observed_action_feedback, recent_action_summary
+from aoe2_pilot.adapters.aoe2.xs.observation.economy_knowledge import FOOD_TRANSITION_EXPERIENCE, load_economy_knowledge
 from aoe2_pilot.adapters.aoe2.xs.observation.farm_work import farm_assignments
+from aoe2_pilot.adapters.aoe2.xs.observation.food_tradeoffs import FOOD_TRADEOFF_HEADING
 from aoe2_pilot.adapters.aoe2.xs.observation.pending_item import pending_item_view, update_pending_items
 from aoe2_pilot.adapters.aoe2.xs.observation.turn_observation import (
     describe_feudal_turn, food_decision_facts, observe_turn, prepare_opening_prompt,
 )
 from aoe2_pilot.adapters.aoe2.xs.observation.work_continuity import accepted_reassignment, reassignment_review
+from aoe2_pilot.adapters.aoe2.xs.trials.early_economy import EARLY_ECONOMY
 
 from xs_fixtures import entity, sample
 
@@ -60,6 +63,53 @@ class WorkContinuityTests(unittest.TestCase):
                 self.assertEqual(facts["farm"]["wood_after_one_if_built"], wood_left)
                 self.assertEqual(facts["farm"]["dropoff_sites"], sites)
                 self.assertEqual(facts["housing"]["house_wood_cost"], 22)
+
+    def test_food_tradeoffs_group_live_costs_and_queue_without_loading_experience(self):
+        center = entity(40, "town_center", position=(35, 35, 0))
+        berries = entity(50, "berries", food=100, position=(38, 35, 0))
+        pig = dict(entity(51, "hunt", food=340, position=(40, 35, 0)), predator=True, life_state="alive")
+        workers = [entity(ident, position=(35, 36, 0)) for ident in range(1, 20)]
+        prior = replace(sample(100, center, berries, pig, *workers), created=19)
+        current = replace(sample(110, center, berries, pig, *workers, wood=120, food=270),
+                          created=19, farm_available=True, camera=(35, 35, 0), villager_food_cost=47,
+                          building_wood_costs={"farm": 63, "lumber_camp": 104})
+        commands = [dict(action="train", target=40, code=2, game_s=second, turn=turn, sequence=turn)
+                    for turn, second in enumerate((102, 104), 1)]
+        history = [prior, current]
+        view = observe_turn(current, Image.new("RGB", (1616, 909)), history, (), commands,
+                            feudal_trial=True, map_actions=True)
+        context = describe_feudal_turn(view, history, commands, (), {}, None, post_feudal=False)
+        with TemporaryDirectory() as tmp:
+            log = Path(tmp) / "actions.jsonl"
+            prompt, _, cards = prepare_opening_prompt(
+                view, context, {}, commands, None, action_failures=(), auto_scout_result=None,
+                resource_views=(), pending_site_review=None, last_model_choice=None, post_feudal=False,
+                log=log, turn=3, task_profile=EARLY_ECONOMY, samples=history,
+            )
+            recorded = json.loads(log.read_text(encoding="utf-8"))["food_tradeoffs"]
+
+        lines = prompt.splitlines()
+        heading = lines.index(FOOD_TRADEOFF_HEADING)
+        shown = json.loads(lines[heading + 1])
+        self.assertEqual(recorded, shown)
+        self.assertLess(prompt.index(FOOD_TRADEOFF_HEADING), prompt.index("当前调配表"))
+        self.assertEqual(shown["food"]["gather_targets"], [dict(kind="berries", target="B50", remaining=100)])
+        self.assertEqual(shown["food"]["remaining_trends"]["B50"]["readings"],
+                         [dict(game_s=100, remaining=100), dict(game_s=110, remaining=100)])
+        self.assertEqual(shown["food"]["hunt_with_retaliation_risk"],
+                         [dict(kind="hunt", target="D51", remaining=340, life_state="alive", can_retaliate=True)])
+        self.assertEqual(shown["food"]["open_farms"], [])
+        self.assertEqual(shown["wood"]["farm"]["wood_cost"], 63)
+        self.assertEqual(shown["wood"]["farm"]["build_options"], [dict(action="build", building="farm", site="T40")])
+        self.assertEqual(shown["wood"]["lumber_camp"]["wood_cost"], 104)
+        self.assertEqual(shown["wood"]["wood_shortfall_for_farm_and_camp"], 47)
+        self.assertEqual(shown["training"]["accepted_pending_births_at_least"], 2)
+        self.assertEqual(shown["training"]["task_births"]["villagers"]["remaining_after_accepted_orders"], 0)
+        self.assertEqual(shown["training"]["villager_food_cost"], 47)
+        self.assertIn('"action":"consult_knowledge"', lines[heading + 2])
+        self.assertIn("review_if", lines[heading + 2])
+        self.assertNotIn(FOOD_TRANSITION_EXPERIENCE, cards)
+        self.assertNotIn(load_economy_knowledge()[FOOD_TRANSITION_EXPERIENCE], prompt)
 
     def test_turn_observation_shows_current_jobs_and_conservative_returning_source(self):
         field = farm(30)

@@ -504,7 +504,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                     decision_reasons=list(decision_reasons), pending_items=pending_items,
                     pending_reviews=pending_reviews, pending_feedback=pending_feedback,
                     site_review_updates=site_review_updates, samples=samples,
-                    staffing_review=staffing_review, task_profile=task_profile)
+                    staffing_review=staffing_review, task_profile=task_profile, food_facts=facts)
                 last_model_choice = None
             elif building_trial:
                 prompt = build_prompt(observed, commands, evidence, view.descriptions, previous_error,

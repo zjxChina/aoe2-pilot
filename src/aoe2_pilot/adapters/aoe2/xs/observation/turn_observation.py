@@ -15,6 +15,7 @@ from ..trials.feudal_goal import (
     feudal_prompt, feudal_queue_feedback, prerequisite_building_progress, prerequisite_stage, upcoming_research_costs,
 )
 from ..trials.task_mode import task_stockpile_targets
+from .food_tradeoffs import food_tradeoff_context
 from .food_transition import food_context, food_continuity, food_status
 from .game_observation import build_observation, camera_result, camera_steps, encoded_image
 from .game_observation import map_point_visible, mark_failed_placements, mark_site, resource_search_context
@@ -360,7 +361,7 @@ def prepare_opening_prompt(view, context, evidence, commands, previous_error, *,
                            pending_site_review, last_model_choice, post_feudal, log, turn,
                            knowledge_plan=None, action_feedback=(), decision_reasons=(), pending_items=None,
                            pending_reviews=None, pending_feedback=(), site_review_updates=(), samples=(), castle_trial=False,
-                           army_trial=False, staffing_review=None, task_profile=None):
+                           army_trial=False, staffing_review=None, task_profile=None, food_facts=None):
     """Build the same game observation for both entry points, adding lesson progress when supplied."""
     observed, capture_size = view.snapshot, view.capture_size
     descriptions, look_options, last_camera = view.descriptions, view.look_options, view.last_camera
@@ -383,6 +384,8 @@ def prepare_opening_prompt(view, context, evidence, commands, previous_error, *,
         staffing_review=staffing_review, turn=turn, linked=linked)
     action_summary = actions[-6:]
     report = context.allocation["resource_report"]
+    if food_facts is None:
+        food_facts = food_decision_facts(observed, context)
     dropoff_resources = dropoff_focus(report, context.work_areas, pending_site_review)
     comparisons = dropoff_comparisons(report, context.work_areas, dropoff_resources,
                                       resources=allocation["resources"], research_costs=research_costs,
@@ -409,6 +412,16 @@ def prepare_opening_prompt(view, context, evidence, commands, previous_error, *,
                                                  samples=samples, review=pending_reviews.get(ident),
                                                  linked_actions=linked_actions, jobs=view.worker_jobs,
                                                  resource_search=search)) is not None]
+    food_prompt, food_tradeoffs = food_tradeoff_context(
+        food_facts, allocation, context.production, task_state.get("task_training_progress", {}),
+        remaining_trends=context.food["remaining_trends"],
+        lumber_camp_cost=observed.building_cost("lumber_camp"),
+        food_goal=(stockpile_targets or {}).get("food", research_costs.get("food")),
+        due_items=[item for item in item_view if "review_due_since" in item],
+    )
+    shown_reviews = food_tradeoffs.get("due_review", {}).get("temporary_work_reviews", {})
+    prompt_items = [{key: value for key, value in item.items() if key != "temporary_work_review"}
+                    if item["id"] in shown_reviews else item for item in item_view]
     recent_failures = list(action_failures)
     research_options = economic_research_options(observed, commands)
     units = {}
@@ -431,14 +444,14 @@ def prepare_opening_prompt(view, context, evidence, commands, previous_error, *,
                            mining_areas={resource: context.work_areas[resource] for resource in ("gold", "stone")
                                          if resource in context.work_areas},
                            post_feudal=post_feudal, allocation=allocation, resource_stats=resource_stats,
-                           dropoff_comparisons=comparisons, pending_items=item_view, pending_feedback=pending_feedback,
+                           dropoff_comparisons=comparisons, pending_items=prompt_items, pending_feedback=pending_feedback,
                            mining_survey=mine_review, site_review_updates=site_review_updates,
                            staffing_review=review,
                            castle_trial=castle_trial, include_instructions=False, owned_buildings=owned_buildings,
                            building_progress=building_progress, research_options=research_options, unit_context=units,
                            foundations=view.foundations)
     append(log, dict(event="task_observation" if task_profile is not None else "food_observation",
-                     turn=turn, game_s=observed.game_s, **task_state,
+                     turn=turn, game_s=observed.game_s, food_tradeoffs=food_tradeoffs, **task_state,
                      knowledge_cards=cards_for_context(cards, knowledge_plan), knowledge_plan=knowledge_plan,
                      dropoff_resources=sorted(dropoff_resources), dropoff_comparisons=comparisons,
                      mining_survey=mine_review,
@@ -462,4 +475,4 @@ def prepare_opening_prompt(view, context, evidence, commands, previous_error, *,
                      **({"staffing_review": review} if review else {}),
                      **({"staffing_review_state": staffing_review.state()} if staffing_review is not None else {}),
                      **{f"{resource}_area": context.work_areas.get(resource) for resource in WORK_AREAS}))
-    return task_prompt + prompt, resource_views, cards
+    return task_prompt + food_prompt + prompt, resource_views, cards

@@ -89,6 +89,35 @@ class FoodTransitionTests(unittest.TestCase):
         self.assertEqual(known["food_choices"]["confirmed_depleted"], ["B44"])
         self.assertEqual(known["berry_sites"], [])
 
+    def test_recent_remaining_uses_same_target_and_fresh_full_views(self):
+        sheep = entity(60, "livestock", food=49)
+        berries = entity(61, "berries", food=125)
+        worker = entity(11, target=60, action=609)
+        first = full(287, sheep, worker)
+        second = full(299, dict(sheep, food=37), worker)
+        compact = replace(full(305, dict(sheep, food=0), worker), view_scope="compact")
+        now = full(308, dict(sheep, food=28), berries, worker)
+        future = full(319, dict(sheep, food=9), berries, worker)
+        samples = [first, second, compact, now, future]
+
+        trends = food_context(now, samples, [], {60, 61})["remaining_trends"]
+        self.assertEqual(trends["F60"], dict(current_remaining=28, trend="decreasing", observed_change=-21,
+                                             readings=[dict(game_s=287, remaining=49),
+                                                       dict(game_s=299, remaining=37),
+                                                       dict(game_s=308, remaining=28)]))
+        self.assertEqual(trends["B61"], dict(current_remaining=125, trend="unknown",
+                                             readings=[dict(game_s=308, remaining=125)]))
+
+        hidden = full(330, berries, dict(worker, target=-1))
+        trends = food_context(hidden, samples, [], {61})["remaining_trends"]
+        self.assertEqual(trends["F60"], dict(current_remaining=None, trend="unknown",
+                                             readings=[dict(game_s=308, remaining=28),
+                                                       dict(game_s=319, remaining=9)]))
+        empty = full(330, dict(sheep, food=0), berries, worker)
+        trends = food_context(empty, samples, [], {61})["remaining_trends"]
+        self.assertEqual(trends["F60"]["current_remaining"], 0)
+        self.assertEqual(trends["F60"]["trend"], "decreasing")
+
     def test_farm_gather_uses_newest_occupation_and_rejects_multiple_workers(self):
         farm = dict(entity(45, "farm"), build_points=15, required_points=15, hit_points=480, max_hit_points=480)
         worker, farmer = entity(21), entity(22, target=45)
