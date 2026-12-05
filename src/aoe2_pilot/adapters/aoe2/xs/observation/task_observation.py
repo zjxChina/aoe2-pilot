@@ -1,15 +1,24 @@
 """Provide the lesson's objectives, progress and teaching panel."""
 
 import json
+import re
+import unicodedata
+
+import numpy as np
+from PIL import Image
 
 from ..trials.feudal_goal import opening_tool_instructions
 from ..trials.task_mode import action_options, actions_for_tasks, task_progress, task_training_progress
+from .production_rally import production_rallies
 
 
 TASK_GUIDE = """
-游戏动作以本轮 task_actions 为准。subject 是资源、建筑或科技类型，tasks 列出可能推进的未完成任务。按完工、实际出生和时代变化核对进度，按局势自主选择顺序和人手。
-task_training_progress 若显示已受理订单覆盖剩余出生，可利用这段时间推进其他任务。
-第 3 张图是任务栏与教学提示的局部图，结合主图确认新出现的提示。"""
+第 3 张图放大右上角原版任务栏，教学字幕见主画面。在同一个 JSON 顶层先写 screen_tasks，再提交动作或短批次。
+screen_tasks 按行照录任务原文和数字，例如 [{"text":"任务栏中实际显示的一行","mark":"plain"}]。mark 描述可见标记，绿色文字或划线写 green，打勾写 checked，普通白字且未勾写 plain，看不清标记写 unclear。任务栏遮挡或无法读全时写 screen_tasks:null。同轮查阅后可沿用刚才的读数。
+mark 取本帧画面上的颜色、划线或勾选。screen_green_strikes 是本帧直接读到的绿色划线数，与任务行数相同表示各行均有完成标记。用 task_progress.last_screen_read 回看上次读数，用 tasks 单独核对 XS。库存、在研状态和屏幕完成标记可以同时保留。教学字幕和升级前置供选择做法。
+task_actions 说明哪些动作可能推进已知任务。造房、建设交付点和其他合法准备动作仍可用通用工具提交，顺序、人手和选址由你决定。"""
+
+PANEL_MARKS = {"green": True, "checked": True, "plain": False, "unclear": None}
 
 
 def task_instructions(profile):
@@ -21,25 +30,92 @@ def task_instructions(profile):
                      f"争取官方结算授予{medal}或更高奖牌。")
     scoring = "获奖以游戏结算为准。" if profile.target_medal else "奖牌倒计时供安排节奏参考，获奖以游戏结算为准。"
     return (f"你正在玩《帝国时代 II：决定版》的 {profile.name}。{objective}"
-            "按原版任务栏的项目和勾选推进，使用 XS 数据核对进度。若发现无法对应的任务，在 observe 的 reason 记录它。"
+            "按原版任务栏的项目和勾选推进，使用 XS 数据核对进度。"
             f"{scoring}\n"
-            + profile.guidance + TASK_GUIDE + "\n任务编号对应任务栏项目。\n"
-            + json.dumps({task.key: task.label for task in profile.objectives}, ensure_ascii=False)
+            + TASK_GUIDE + (f"\n可选的教学参考。{profile.guidance}" if profile.guidance else "")
             + opening_tool_instructions())
 
 
 def tutorial_panel(image):
-    """Keep the original task list and central coach subtitle free of map markers."""
+    """Keep task text and completion marks legible at the model's image size."""
     width, height = image.size
-    panel = image.crop((width // 4, height // 12, width, height * 9 // 20))
-    panel.thumbnail((1200, 450))
+    panel = image.crop((width * 2 // 3, height // 12, width, height * 9 // 20))
+    scale = min(2, 900 / panel.width, 540 / panel.height)
+    return panel.resize((round(panel.width * scale), round(panel.height * scale)), Image.Resampling.LANCZOS)
+
+
+def task_green_strikes(image):
+    """Confirm a stack of evenly spaced green strike-throughs on the dark task panel."""
+    width, height = image.size
+    top = height // 9
+    region = image.convert("RGB").crop((width * 5 // 6, top, width, height * 2 // 5))
+    line_width = max(15, width // 45)
+    if region.width < line_width or region.height == 0:
+        return None
+    red, green, blue = np.moveaxis(np.asarray(region, dtype=np.int16), -1, 0)
+    green_ink = (green >= 132) & (green - red >= 70) & (green - blue >= 70)
+    dark_panel = ((red < 130) & (blue < 130)).mean(axis=1) >= 0.60
+    counts = np.pad(green_ink, ((0, 0), (1, 0))).cumsum(axis=1)
+    windows = counts[:, line_width:] - counts[:, :-line_width]
+    rows = np.flatnonzero(dark_panel & (windows.max(axis=1) >= 0.85 * line_width))
+    bands = np.split(rows, np.flatnonzero(np.diff(rows) > 2) + 1)
+    if len(bands) < 3:
+        return None
+    centers = np.array([band.mean() + top for band in bands])
+    spacing = np.diff(centers)
+    pitch = float(np.median(spacing))
+    if (centers[0] > height * 0.165 or not height * 0.010 <= pitch <= height * 0.035
+            or np.max(np.abs(spacing - pitch)) > max(2, pitch / 5)):
+        return None
+    return len(bands)
+
+
+def read_task_panel(profile, answer, game_s, *, green_strikes=None):
+    """Use the model's transcription of the current panel to activate known XS checks."""
+    entries = answer.get("screen_tasks") if isinstance(answer, dict) else None
+    if not isinstance(entries, list) or not entries:
+        return None
+    rows = []
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("text"), str) or not entry["text"].strip():
+            return None
+        mark = entry.get("mark")
+        if mark is None:
+            checked = entry.get("checked")
+            if checked is not None and type(checked) is not bool:
+                return None
+        elif isinstance(mark, str) and mark in PANEL_MARKS:
+            checked = PANEL_MARKS[mark]
+        else:
+            return None
+        text = entry["text"].strip()
+        normalized = "".join(unicodedata.normalize("NFKC", text).split()).strip("+✓✔☑☐□。.!！")
+        row = dict(text=text, checked=checked)
+        if mark is not None:
+            row["mark"] = mark
+        for task in profile.objectives:
+            if task.panel_pattern and (match := re.fullmatch(task.panel_pattern, normalized)):
+                counts = {key: int(value) for key, value in match.groupdict().items() if value is not None}
+                if counts.get("target", 1) > 0:
+                    row.update(objective=task.key, **counts)
+                break
+        rows.append(row)
+    panel = dict(game_s=game_s, rows=rows)
+    if green_strikes == len(rows):
+        for row in rows:
+            row["checked"] = True
+        panel["screen_green_strikes"] = green_strikes
     return panel
 
 
-def task_turn_context(profile, snapshot, samples, *, production, foundations):
-    progress = task_progress(profile, snapshot, samples)
+def task_turn_context(profile, snapshot, samples, *, production, foundations, panel=None, green_strikes=None):
+    progress = task_progress(profile, snapshot, samples, panel=panel or {})
     allowed = actions_for_tasks(profile, progress["remaining_tasks"])
-    goals = dict(task_progress=progress, task_training_progress=task_training_progress(profile, production),
-                 task_actions=action_options(allowed, foundations))
-    lines = "关卡进度和可匹配动作。\n" + json.dumps(goals, ensure_ascii=False) + "\n"
-    return lines, dict(goals, task_labels={task.key: task.label for task in profile.objectives})
+    goals = dict(task_progress=progress, task_training_progress=task_training_progress(profile, production, progress),
+                 task_actions=action_options(allowed, foundations,
+                                             rally_kinds={row["kind"] for row in production_rallies(snapshot)}))
+    if green_strikes is not None:
+        goals["screen_green_strikes"] = green_strikes
+    lines = ("先从第 3 张图写出本帧的 screen_tasks，再选本轮动作。下方是上次任务栏读数及当前 XS 核对。\n"
+             + json.dumps(goals, ensure_ascii=False) + "\n")
+    return lines, goals

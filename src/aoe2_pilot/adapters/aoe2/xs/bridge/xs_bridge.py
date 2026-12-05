@@ -49,12 +49,24 @@ ARMY_MOVE = 14
 CONTINUE_BUILD = 15
 CONTINUE_BUILD_REASSIGN = 16
 QUEUE_GATHER = 17
+SET_RALLY = 18
+WORKER_MOVE = 19
+WORKER_MOVE_REASSIGN = 20
+WORKER_STOP = 21
+QUEUE_WORKER_MOVE = 22
+QUEUE_BUILD = 23
 FOUNDATION_ORDER_ATTEMPTED = 16
 QUEUE_GATHER_ATTEMPTED = 20
+RALLY_SET = 21
+WORKER_MOVE_ATTEMPTED = 24
+WORKER_STOP_ATTEMPTED = 25
+QUEUE_WORKER_MOVE_ATTEMPTED = 26
+QUEUE_BUILD_ATTEMPTED = 27
 MILITARY_UNITS = {"militia": (74, "barracks"), "spearman": (93, "barracks"),
                   "archer": (4, "archery_range"), "knight": (38, "stable")}
 MILITARY_NAMES = {ident: name for name, (ident, _) in MILITARY_UNITS.items()}
 MILITARY_BUILDINGS = {building for _, building in MILITARY_UNITS.values()}
+PRODUCTION_BUILDINGS = MILITARY_BUILDINGS | {"town_center"}
 ECONOMIC_TECHS = {
     "loom": (22, "town_center"),
     "wheelbarrow": (213, "town_center"),
@@ -75,32 +87,37 @@ TECH_STATES = {-2: "invalid", -1: "disabled", 0: "not_ready", 1: "ready",
                2: "researching", 3: "done", 4: "queued"}
 AUTO_SCOUT_ACTION, AUTO_SCOUT_ORDER = 701, 801
 BUILD_ACTION, BUILD_ORDER = 602, 702
+STOP_ACTION, STOP_ORDER = 606, 706
 KINDS = {2: "worker", 3: "wood", 4: "berries", 5: "livestock", 6: "town_center",
          9: "lumber_camp", 10: "mill", 11: "mining_camp", 12: "gold", 13: "stone",
          17: "house", 18: "barracks", 19: "farm", 20: "scout", 22: "hunt", 27: "market", 28: "blacksmith",
          29: "archery_range", 30: "stable"}
 PREDATOR_CLASS = 910
-ACCEPTED_CODES = {1, 2, 4, 7, 9, 13, FOUNDATION_ORDER_ATTEMPTED, QUEUE_GATHER_ATTEMPTED}
+ACCEPTED_CODES = {1, 2, 4, 7, 9, 13, FOUNDATION_ORDER_ATTEMPTED, QUEUE_GATHER_ATTEMPTED, RALLY_SET,
+                  WORKER_MOVE_ATTEMPTED, WORKER_STOP_ATTEMPTED, QUEUE_WORKER_MOVE_ATTEMPTED, QUEUE_BUILD_ATTEMPTED}
 MAX_GATHER_ACTORS = 6
 MAX_MOVE_ACTORS = 4
 COMMAND_VERBS = {
     "gather": 1, "train": 2, "build": 3, "camera": 4, "research_feudal": 8, "scout": SCOUT_MOVE,
     "research_castle": 10, "research": ECONOMIC_RESEARCH, "bring_livestock": HERD_MOVE,
     "train_military": MILITARY_TRAIN, "rally_army": ARMY_MOVE, "continue_build": CONTINUE_BUILD,
+    "set_rally": SET_RALLY, "worker_move": WORKER_MOVE, "stop": WORKER_STOP,
 }
-REASSIGN_VERBS = {"gather": 5, "build": 6, "continue_build": CONTINUE_BUILD_REASSIGN}
+REASSIGN_VERBS = {"gather": 5, "build": 6, "continue_build": CONTINUE_BUILD_REASSIGN,
+                  "worker_move": WORKER_MOVE_REASSIGN}
+QUEUE_VERBS = {"gather": QUEUE_GATHER, "worker_move": QUEUE_WORKER_MOVE, "build": QUEUE_BUILD}
 
 
 def command_verb(action, *, reassign=False, queue=False):
     if queue:
-        if action != "gather" or reassign:
-            raise ValueError("Only gather can be queued after construction, without immediate reassignment")
-        return QUEUE_GATHER
+        if action not in QUEUE_VERBS or reassign:
+            raise ValueError("Queued worker actions cannot reassign immediately")
+        return QUEUE_VERBS[action]
     return REASSIGN_VERBS[action] if reassign and action in REASSIGN_VERBS else COMMAND_VERBS[action]
 
 
 def encode(token, sequence=0, verb=0, target=-1, actors=(), point=None, *, tech_id=None, unit_id=None,
-           foundation_id=None):
+           foundation_id=None, rally_target=None):
     ids = tuple(actors)
     if len(ids) > MAX_GATHER_ACTORS:
         raise ValueError("Up to six actor IDs are accepted in one command")
@@ -117,21 +134,37 @@ def encode(token, sequence=0, verb=0, target=-1, actors=(), point=None, *, tech_
         payload[0] = unit_id
     elif unit_id is not None:
         raise ValueError("Unit type IDs are reserved for military training")
-    if verb == QUEUE_GATHER:
-        if len(ids) != 1 or type(foundation_id) is not int or foundation_id <= 0 or target <= 0:
-            raise ValueError("Queued gather requires one worker, a resource ID and the current foundation ID")
-        payload[1] = foundation_id
+    if verb in QUEUE_VERBS.values():
+        if (len(ids) != 1 or type(foundation_id) is not int or foundation_id < -1 or foundation_id == 0
+                or verb == QUEUE_GATHER and target < 0 or verb == QUEUE_BUILD and (target < 0 or point is None)):
+            raise ValueError("Queued actions require one worker, a valid destination and a checked queue predecessor")
+        payload[3 if verb == QUEUE_BUILD else 1] = foundation_id
     elif foundation_id is not None:
-        raise ValueError("The active foundation ID is reserved for queued gather")
-    if verb in (HERD_MOVE, ARMY_MOVE):
-        if not 1 <= len(ids) <= MAX_MOVE_ACTORS or point is None or target != -1:
+        raise ValueError("The active foundation ID is reserved for queued worker actions")
+    if rally_target is not None and verb != SET_RALLY:
+        raise ValueError("Rally targets are reserved for production rally commands")
+    if verb == SET_RALLY:
+        if (ids or type(target) is not int or target < 0 or (rally_target is None) == (point is None)
+                or rally_target is not None and (type(rally_target) is not int or rally_target < 0)):
+            raise ValueError("A rally requires a production building and exactly one resource ID or point")
+        if rally_target is not None:
+            payload[0] = rally_target
+        else:
+            payload[1:3] = [round(value * 1000) for value in point]
+    elif verb == WORKER_STOP:
+        if not 1 <= len(ids) <= MAX_MOVE_ACTORS or target != -1 or point is not None:
+            raise ValueError("Stop requires only one to four worker IDs")
+    elif verb in (HERD_MOVE, ARMY_MOVE, WORKER_MOVE, WORKER_MOVE_REASSIGN, QUEUE_WORKER_MOVE):
+        if not 1 <= len(ids) <= MAX_MOVE_ACTORS or point is None:
             raise ValueError("Group move requires one to four actor IDs and a point")
+        if target != -1 and (verb != HERD_MOVE or target < 0):
+            raise ValueError("Only livestock moves can name a food drop-off target")
         payload[4:6] = [round(value * 1000) for value in point]
     elif verb in (CONTINUE_BUILD, CONTINUE_BUILD_REASSIGN):
         if not ids or target < 0 or point is not None:
             raise ValueError("Continuing construction requires an existing building ID and one to six worker IDs")
     elif point is not None:
-        if verb not in (3, 4, 6, SCOUT_MOVE) or len(ids) > 1:
+        if verb not in (3, 4, 6, SCOUT_MOVE, QUEUE_BUILD) or len(ids) > 1:
             raise ValueError("Map points are reserved for build, camera and scout commands")
         payload[1:3] = [round(value * 1000) for value in point]
     return PACKET.pack(MAGIC, token, sequence, verb, target, len(ids), *payload, END)
@@ -145,7 +178,8 @@ def encode_command(token, sequence, verb, decision):
     tech_id = ECONOMIC_TECHS[decision["technology"]][0] if action == "research" else None
     unit_id = MILITARY_UNITS[decision["unit"]][0] if action == "train_military" else None
     return encode(token, sequence, verb, decision["target"], decision["actors"], decision.get("point"),
-                  tech_id=tech_id, unit_id=unit_id, foundation_id=decision.get("queue_foundation_id"))
+                  tech_id=tech_id, unit_id=unit_id, foundation_id=decision.get("queue_foundation_id"),
+                  rally_target=decision.get("rally_target"))
 
 
 def receipt_matches(receipt, sequence, verb, target):
@@ -218,6 +252,7 @@ class Snapshot:
     owned_livestock: dict = field(default_factory=dict)
     military: dict = field(default_factory=dict)
     military_options: dict = field(default_factory=dict)
+    rally_points: dict = field(default_factory=dict)
 
     def records(self, kind):
         return {unit: value for unit, value in self.entities.items() if value["kind"] == kind}
@@ -268,12 +303,12 @@ def decode(data, token):
     castle_state = castle_food = castle_gold = castle_seconds = None
     buildable = {}
     economic_techs = {}
-    owned_livestock, military, military_options = {}, {}, {}
+    owned_livestock, military, military_options, rally_points = {}, {}, {}, {}
     for row in records[1:-1]:
         _, _, _, kind, unit, master, action, target, wood, food, x, y, z, extra, _ = row
         if kind == 7:
             receipt = dict(sequence=unit, verb=master, code=action, target=target, game_s=wood, food_before=food)
-            if master in (3, 6, ECONOMIC_RESEARCH, MILITARY_TRAIN):
+            if master in (3, 6, QUEUE_BUILD, ECONOMIC_RESEARCH, MILITARY_TRAIN):
                 receipt["wood_before"] = x // 1000
             if master in (10, ECONOMIC_RESEARCH, MILITARY_TRAIN):
                 receipt["gold_before"] = y // 1000
@@ -329,6 +364,10 @@ def decode(data, token):
             military_options[name] = dict(available=action == 1 and target == 0,
                                           cost=dict(food=food / 1000, wood=wood / 1000,
                                                     gold=y / 1000, stone=z / 1000))
+        elif kind == 35:
+            if unit in rally_points or action not in (0, 1):
+                return None
+            rally_points[unit] = (x / 1000, y / 1000, z / 1000) if action else None
         elif kind in KINDS:
             label = KINDS[kind]
             row_entity = dict(id=unit, kind=label, master=master, action=action, target=target,
@@ -348,7 +387,7 @@ def decode(data, token):
                     head[13], entities, receipt, minerals, age, feudal_state, view_request, VIEW_SCOPES[scope],
                     scout_berries, farm_available, building_wood_costs, villager_food_cost, feudal_food_cost,
                     feudal_research_seconds, castle_state, castle_food, castle_gold, castle_seconds, buildable,
-                    economic_techs, owned_livestock, military, military_options)
+                    economic_techs, owned_livestock, military, military_options, rally_points)
 
 
 def idle(unit):

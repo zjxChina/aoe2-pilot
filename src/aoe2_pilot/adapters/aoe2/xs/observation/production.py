@@ -1,13 +1,16 @@
-"""Estimate unresolved villager orders from receipts and observed births."""
+"""Report villager orders and the population room available for births."""
 
 from bisect import bisect_left
 
 from ..bridge.xs_bridge import LABELS
+from ..trials.build_evidence import unfinished_building
 
 
 TRAINING_QUEUE_GUIDE = (
     "出村前一起看在场村民、已受理待出生的下界、空余人口和食物开销。"
     "待出生只在实际出生后计入任务进度；null 表示缺少队列证据。"
+    "pending_birth_room_shortfall_at_least 是已受理待出生人数下界超出当前空位的数量。"
+    "houses_under_construction 给出住房施工点数，新增空位以完工后的游戏读数为准。"
 )
 
 
@@ -80,7 +83,16 @@ def town_center_production(snapshot, samples, commands):
     counts = [center["accepted_pending_birth_at_least"] for center in production["centers"]]
     known = [count for count in counts if count is not None]
     pending = sum(known) if known or not counts else None
+    room = production["population_room"]
+    houses = [
+        dict(tag=f"{LABELS['house']}{ident}", build_points=house["build_points"],
+             required_points=house["required_points"])
+        for ident, house in sorted(snapshot.records("house").items())
+        if unfinished_building(house)
+    ]
     production.update(accepted_pending_birth_at_least=pending,
+                      pending_birth_room_shortfall_at_least=max(0, pending - room) if pending is not None else None,
+                      houses_under_construction=houses,
                       villagers_with_accepted_orders_at_least=(production["villagers_alive"] + pending
                                                                if pending is not None else None),
                       centers_with_unknown_pending=[center["id"] for center in production["centers"]

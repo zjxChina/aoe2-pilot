@@ -29,6 +29,31 @@ class VillagerQueueTests(unittest.TestCase):
         self.assertEqual(result["centers"][0]["accepted_pending_birth_at_least"], 0)
         self.assertEqual(self.after.created, self.before.created)
 
+    def test_pending_births_use_observed_capacity_while_housing_is_in_progress(self):
+        house = dict(entity(70, "house"), build_points=10, required_points=25)
+        building = replace(self.after, game_s=14, population=19, cap=20,
+                           entities={**self.after.entities, 70: house})
+        orders = [dict(action="train", target=42, code=2, game_s=second) for second in (11, 12, 13)]
+        summary = town_center_production(building, [self.before], orders)
+        self.assertEqual(summary["population_room"], 1)
+        self.assertEqual(summary["accepted_pending_birth_at_least"], 3)
+        self.assertEqual(summary["pending_birth_room_shortfall_at_least"], 2)
+        self.assertEqual(summary["houses_under_construction"], [
+            dict(tag="H70", build_points=10, required_points=25),
+        ])
+        unknown = town_center_production(building, [], orders)
+        self.assertIsNone(unknown["pending_birth_room_shortfall_at_least"])
+
+        finished = replace(building, game_s=15, entities={**building.entities, 70: dict(house, build_points=25)})
+        summary = town_center_production(finished, [self.before], orders)
+        self.assertEqual(summary["houses_under_construction"], [])
+        self.assertEqual(summary["population_room"], 1)
+        self.assertEqual(summary["pending_birth_room_shortfall_at_least"], 2)
+
+        updated = town_center_production(replace(finished, cap=25), [self.before], orders)
+        self.assertEqual(updated["population_room"], 6)
+        self.assertEqual(updated["pending_birth_room_shortfall_at_least"], 0)
+
     @patch("aoe2_pilot.adapters.aoe2.xs.actions.train_queue.same_window", return_value=True)
     @patch("aoe2_pilot.adapters.aoe2.xs.actions.train_queue.villager_queue_point", side_effect=[(16, 64), None])
     @patch("aoe2_pilot.adapters.aoe2.xs.actions.train_queue.guarded_input")

@@ -19,9 +19,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
+import ntpath
 from typing import Mapping, Protocol, runtime_checkable
 
 MAX_CLIENT_PIXELS = 8192 * 4320
+GA_ROOT = 2
 
 
 def has_visible_color(pixels: bytes) -> bool:
@@ -155,8 +157,8 @@ class ClientCaptureSession(Protocol):
 class WindowBackend(Protocol):
     """The narrow Win32 surface the capture service needs."""
 
-    def list_windows(self) -> tuple[WindowInfo, ...]:
-        """Enumerate top-level windows with their current client geometry."""
+    def list_windows(self, spec: WindowSpec) -> tuple[WindowInfo, ...]:
+        """Read client geometry for the requested top-level window or title."""
 
     def open_client_dc(self, handle: int) -> ClientCaptureSession:
         """Open a read-only client-area DC session for one window handle."""
@@ -186,8 +188,9 @@ class WindowCapture:
         timeout = max(0.0, float(foreground_timeout_seconds))
         deadline = self.clock.monotonic() + timeout
         while True:
-            windows = tuple(self.backend.list_windows())
-            matches = [window for window in windows if spec.matches(window)]
+            matches = [
+                window for window in self.backend.list_windows(spec) if spec.matches(window)
+            ]
             if not matches:
                 raise CaptureError(
                     "window_not_found", f"no window matches {spec.describe()}"
@@ -278,13 +281,14 @@ class WindowCapture:
 
         after = self.resolve(WindowSpec(handle=before.handle))
         if (
-            after.client_origin != before.client_origin
+            after.process_id != before.process_id
+            or after.client_origin != before.client_origin
             or after.client_size != before.client_size
             or after.title != before.title
         ):
             raise CaptureError(
                 "window_changed",
-                "window title, position or client size changed during capture",
+                "window process, title, position or client size changed during capture",
             )
         return CapturedWindow(
             window=after,
@@ -300,20 +304,32 @@ def _process_basename(process_id: int) -> str:
     if not process_id:
         return ""
     try:
+        import ctypes
+        from ctypes import wintypes
         import win32api
         import win32con
-        import win32process
 
+        query_image = ctypes.windll.kernel32.QueryFullProcessImageNameW
+        query_image.argtypes = (
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        )
+        query_image.restype = wintypes.BOOL
+        path = ctypes.create_unicode_buffer(32768)
+        length = wintypes.DWORD(len(path))
         handle = win32api.OpenProcess(
             win32con.PROCESS_QUERY_LIMITED_INFORMATION, False, process_id
         )
         try:
-            path = win32process.GetModuleFileNameEx(handle, 0)
+            if not query_image(int(handle), 0, path, ctypes.byref(length)):
+                return ""
         finally:
             win32api.CloseHandle(handle)
     except Exception:
         return ""
-    return str(path).replace("/", "\\").rsplit("\\", 1)[-1].lower()
+    return ntpath.basename(path.value).lower()
 
 
 class _Win32ClientSession:
@@ -388,25 +404,43 @@ class _Win32ClientSession:
 class Win32CaptureBackend:
     """Real backend; imports ``pywin32`` lazily inside each call."""
 
-    def list_windows(self) -> tuple[WindowInfo, ...]:
+    def list_windows(self, spec: WindowSpec | None = None) -> tuple[WindowInfo, ...]:
         import win32gui
         import win32process
 
+        requested_handle = spec.handle if spec else None
+        requested_title = spec.title if spec else None
+        handles = []
+        if requested_handle is not None:
+            handles.append(requested_handle)
+        else:
+            def visit(handle, _extra):
+                handles.append(handle)
+                return True
+
+            win32gui.EnumWindows(visit, None)
+
         foreground = win32gui.GetForegroundWindow()
         rows: list[WindowInfo] = []
-
-        def visit(handle, _extra):
-            title = win32gui.GetWindowText(handle)
-            if not title:
-                return True
+        for handle in handles:
             try:
+                if requested_handle is not None and (
+                    not win32gui.IsWindow(handle)
+                    or win32gui.GetAncestor(handle, GA_ROOT) != handle
+                ):
+                    continue
+                title = win32gui.GetWindowText(handle)
+                if not title or (requested_title is not None and title != requested_title):
+                    continue
                 left, top, right, bottom = win32gui.GetClientRect(handle)
                 origin = win32gui.ClientToScreen(handle, (0, 0))
+                visible = bool(win32gui.IsWindowVisible(handle))
+                minimized = bool(win32gui.IsIconic(handle))
             except Exception:
-                return True
+                continue
             size = (int(right - left), int(bottom - top))
             if any(dimension < 0 for dimension in size):
-                return True
+                continue
             try:
                 _, process_id = win32process.GetWindowThreadProcessId(handle)
             except Exception:
@@ -415,8 +449,8 @@ class Win32CaptureBackend:
                 WindowInfo(
                     handle=handle,
                     title=title,
-                    visible=bool(win32gui.IsWindowVisible(handle)),
-                    minimized=bool(win32gui.IsIconic(handle)),
+                    visible=visible,
+                    minimized=minimized,
                     foreground=handle == foreground,
                     client_origin=(int(origin[0]), int(origin[1])),
                     client_size=size,
@@ -424,9 +458,6 @@ class Win32CaptureBackend:
                     process_id=int(process_id or 0),
                 )
             )
-            return True
-
-        win32gui.EnumWindows(visit, None)
         return tuple(rows)
 
     def open_client_dc(self, handle: int) -> ClientCaptureSession:

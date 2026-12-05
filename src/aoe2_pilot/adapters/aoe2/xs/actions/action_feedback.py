@@ -4,11 +4,11 @@ from ..bridge.xs_bridge import ACCEPTED_CODES
 
 TRACKED_ACTIONS = ("train", "cancel_villager", "gather", "assign_farm", "build", "continue_build",
                    "research_feudal", "research_castle", "research", "camera",
-                   "train_military", "bring_livestock", "rally_army")
+                   "train_military", "move", "worker_move", "stop", "bring_livestock", "rally_army", "set_rally", "production")
 ACTION_PARAMETERS = ("actors", "actor", "resource", "resource_id", "building", "point", "site", "direction",
                      "reassign", "training_intent", "additional_market_purpose", "unbound_purpose",
                      "technology", "research_cost", "depends_on", "queue", "queue_after", "queue_foundation_id",
-                     "unit", "training_cost")
+                     "unit", "training_cost", "rally_target", "production_kind", "operation", "item", "production_order")
 
 
 class ActionCheckError(ValueError):
@@ -31,15 +31,17 @@ def action_outcome(record):
     receipt = record.get("receipt_status", "accepted" if code is None or code in ACCEPTED_CODES else "rejected")
     status = delivery if delivery in ("not_sent", "not_attempted") else receipt
     reason = record.get("reason_code")
-    if status == "accepted" and (record.get("status") == "partial" or unsent_actors(record)):
+    if status == "accepted" and unsent_actors(record):
         status, reason = "partial", "gather_partial"
+    elif status == "accepted" and record.get("status") == "partial":
+        status = "partial"
     return dict(status=status, delivery=delivery, receipt_status=receipt, reason_code=reason)
 
 
 def action_feedback_entry(turn, frame_id, observed, request, facts_for_action, *, current, stage,
                           reason_code, message, decision=None, delivery="not_sent", receipt_status="not_applicable",
                           receipt_code=None, receipt_game_s=None, sequence=None, awaiting_evidence=None,
-                          observed_effect=None, details=None, action_id=None):
+                          observed_effect=None, details=None, action_id=None, status=None):
     resolved = decision or {}
     result = dict(turn=turn, frame=frame_id, observation_game_s=observed.game_s if observed is not None else None,
                   view_request=observed.view_request if observed is not None else None,
@@ -64,6 +66,8 @@ def action_feedback_entry(turn, frame_id, observed, request, facts_for_action, *
         result["action_id"] = action_id
     if details is not None:
         result["details"] = details
+    if status is not None:
+        result["status"] = status
     return result
 
 

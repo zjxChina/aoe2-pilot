@@ -1,13 +1,58 @@
 """Recognize the same game events for a short wait or a saved review."""
 
-from ..actions.action_protocol import entity_reference
-from ..bridge.xs_bridge import FEUDAL_BUILDINGS, SOURCES
+from math import dist
+
+from ..actions.action_protocol import entity_reference, map_point
+from ..actions.unit_orders import ARRIVAL_RADIUS, worker_stop_result
+from ..bridge.xs_bridge import FEUDAL_BUILDINGS, SOURCES, STOCK_BY_SOURCE
 from ..trials.build_evidence import available_dropoff, complete, iter_deposits
 from .resource_ledger import carried_drops, confirmed_income_amount, stocks
+from .unit_birth import birth_evidence, producer_kind
 from .work_area import reconciled_delivery_intervals
 
 
 RESEARCH_STATE_FIELDS = {"feudal": "feudal_state", "castle": "castle_state"}
+UNIT_EVENTS = {"unit_arrived", "workers_stopped", "work_started"}
+
+
+def owned_units(snapshot):
+    return (snapshot.records("worker") | snapshot.records("scout") | snapshot.owned_livestock | snapshot.military)
+
+
+def read_actors(raw, available=None):
+    if (not isinstance(raw, list) or not raw or any(type(ident) is not int or ident < 0 for ident in raw)
+            or len(set(raw)) != len(raw) or (available is not None and any(ident not in available for ident in raw))):
+        return None
+    return list(raw)
+
+
+def read_unit_event(event, raw, snapshot):
+    available = None
+    if snapshot is not None:
+        available = owned_units(snapshot) if event == "unit_arrived" else snapshot.records("worker")
+    actors = read_actors(raw.get("actors"), available)
+    if actors is None:
+        return None
+    condition = dict(event=event, actors=actors)
+    if event == "unit_arrived":
+        try:
+            return dict(condition, point=map_point(raw))
+        except ValueError:
+            return None
+    if event == "workers_stopped":
+        return condition
+    target, resource = raw.get("target"), raw.get("resource")
+    if target is None and isinstance(resource, str) and resource in SOURCES:
+        return dict(condition, resource=resource)
+    if resource is not None:
+        return None
+    if snapshot is not None:
+        target = entity_reference(target, snapshot.entities)
+        if snapshot.entities.get(target, {}).get("kind") not in STOCK_BY_SOURCE:
+            return None
+    if type(target) is int and target >= 0:
+        return dict(condition, target=target)
+    return None
 
 
 def read_event_condition(raw, snapshot=None):
@@ -20,12 +65,11 @@ def read_event_condition(raw, snapshot=None):
             return None
         if event == "resource_income":
             return dict(event=event, resource=resource)
-        actors = raw.get("actors")
-        if (not isinstance(actors, list) or not actors or any(type(ident) is not int or ident < 1 for ident in actors)
-                or len(set(actors)) != len(actors)):
-            return None
-        if snapshot is None or all(snapshot.entities.get(ident, {}).get("kind") == "worker" for ident in actors):
-            return dict(event=event, resource=resource, actors=list(actors))
+        actors = read_actors(raw.get("actors"), snapshot.records("worker") if snapshot is not None else None)
+        if actors is not None:
+            return dict(event=event, resource=resource, actors=actors)
+    elif isinstance(event, str) and event in UNIT_EVENTS:
+        return read_unit_event(event, raw, snapshot)
     elif event == "building_finished":
         target = raw.get("target")
         if snapshot is not None:
@@ -40,6 +84,21 @@ def read_event_condition(raw, snapshot=None):
             snapshot is None or getattr(snapshot, RESEARCH_STATE_FIELDS[target]) is not None
         ):
             return dict(event=event, target=target)
+    elif event == "unit_born":
+        unit = raw.get("unit")
+        kind = producer_kind(unit) if isinstance(unit, str) else None
+        if kind is None:
+            return None
+        target = raw.get("target")
+        condition = dict(event=event, unit=unit)
+        if target is None:
+            return condition
+        if snapshot is not None:
+            target = entity_reference(target, snapshot.entities)
+            if snapshot.entities.get(target, {}).get("kind") != kind:
+                return None
+        if type(target) is int and target >= 0:
+            return dict(condition, target=target)
     return None
 
 
@@ -66,9 +125,62 @@ def worker_deliveries(history, resource, actors):
     return dict(delivery_game_s=delivered, unconfirmed_actors=sorted(set(actors) - delivered.keys()))
 
 
+def harvest_evidence(condition, history):
+    """A resource target alone can describe a worker walking there."""
+    actors = condition["actors"]
+    targets = ({condition["target"]} if "target" in condition else
+               {sample.entities.get(actor, {}).get("target") for sample in history for actor in actors})
+    known = {}
+    seen = {}
+    for before, after in zip(history, history[1:]):
+        for sample in (before, after):
+            known.update((ident, STOCK_BY_SOURCE[kind]) for ident in targets & sample.entities.keys()
+                         if (kind := sample.entities[ident]["kind"]) in STOCK_BY_SOURCE)
+        if not 0 < after.game_s - before.game_s <= 2:
+            continue
+        for actor in actors:
+            earlier = before.entities.get(actor, {})
+            worker = after.entities.get(actor, {})
+            if actor in seen or earlier.get("kind") != "worker" or worker.get("kind") != "worker":
+                continue
+            target = worker["target"]
+            resource = known.get(target)
+            if (resource is None or target != earlier["target"] or condition.get("target", target) != target
+                    or condition.get("resource", resource) != resource):
+                continue
+            gain = worker.get(resource, 0) - earlier.get(resource, 0)
+            if gain > 0:
+                seen[actor] = dict(game_s=after.game_s, target=target, resource=resource, carried_gain=gain)
+        if len(seen) == len(actors):
+            return dict(condition, game_s=after.game_s, harvest=seen)
+    return None
+
+
+def unit_event_evidence(condition, history):
+    event = condition["event"]
+    if event == "work_started":
+        return harvest_evidence(condition, history)
+    actors = condition["actors"]
+    for sample in history:
+        if event == "workers_stopped":
+            if worker_stop_result(condition, sample)["state"] == "stopped":
+                return dict(condition, game_s=sample.game_s, stopped_ids=actors)
+        else:
+            units = owned_units(sample)
+            tiles = {actor: list(units[actor]["position"][:2]) for actor in actors if actor in units}
+            if len(tiles) == len(actors) and all(dist(point, condition["point"]) <= ARRIVAL_RADIUS
+                                                for point in tiles.values()):
+                return dict(condition, game_s=sample.game_s, tiles=tiles, arrival_radius_tiles=ARRIVAL_RADIUS)
+    return None
+
+
 def event_evidence(condition, history):
     """Return the first evidence for the condition, even if a later sample has changed."""
     event = condition["event"]
+    if event == "unit_born":
+        return birth_evidence(condition, history)
+    if event in UNIT_EVENTS:
+        return unit_event_evidence(condition, history)
     if event == "building_finished":
         for sample in history:
             unit = sample.entities.get(condition["target"], {})

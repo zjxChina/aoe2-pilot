@@ -342,7 +342,8 @@ class WgcCaptureService:
         after = self.resolver.resolve(WindowSpec(handle=before.handle))
         after_geometry = self._measure_geometry(after)
         if (
-            after.client_origin != before.client_origin
+            after.process_id != before.process_id
+            or after.client_origin != before.client_origin
             or after.client_size != before.client_size
             or after.title != before.title
             or after_geometry.frame_bounds != geometry.frame_bounds
@@ -350,7 +351,7 @@ class WgcCaptureService:
         ):
             raise CaptureError(
                 "window_changed",
-                "window title, position, client size or frame bounds changed "
+                "window process, title, position, client size or frame bounds changed "
                 "during capture",
             )
 

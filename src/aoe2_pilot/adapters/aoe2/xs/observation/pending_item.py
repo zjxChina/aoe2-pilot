@@ -4,8 +4,8 @@ import re
 import unicodedata
 from math import dist
 
-from ..actions.action_protocol import action_id
-from ..bridge.xs_bridge import FEUDAL_BUILDINGS, LABELS, SOURCES, available_worker
+from ..actions.action_protocol import action_id, entity_reference
+from ..bridge.xs_bridge import FEUDAL_BUILDINGS, LABELS, SOURCES, STOCK_BY_SOURCE, available_worker
 from .game_observation import resource_search_evidence, valid_search_kind
 from .observed_event import event_history
 from .resource_report import referenced_site
@@ -36,7 +36,7 @@ def pending_sites(context):
     return [site for row in context.allocation["resource_report"].values() for site in row["sites"]] + context.survey_sites
 
 
-def update_pending_items(answer, items, sites, turn, *, worker_ids=None, game_s=None, snapshot=None):
+def update_pending_items(answer, items, sites, turn, *, worker_ids=None, game_s=None, snapshot=None, commands=()):
     """Apply explicit changes in order and return a result for every proposed change."""
     updates = answer.get("pending_items")
     if "pending_items" not in answer:
@@ -67,10 +67,15 @@ def update_pending_items(answer, items, sites, turn, *, worker_ids=None, game_s=
                             and isinstance(top_reason, str) and bool(top_reason.strip()))
         if inherited_reason:
             request = dict(request, reason=top_reason)
+        work = request.get("temporary_work")
+        bind_on_receipt = isinstance(work, dict) and "actors" not in work and "action_id" not in work
+        if bind_on_receipt and request.get("status") == "active" and "action_step" not in request:
+            if (step := temporary_gather_step(answer, work.get("resource"), snapshot)) is not None:
+                request = dict(request, action_step=step)
         step = request.get("action_step")
         proposal = action_at_step(answer, step)
         item, problem = parse_pending_item(request, previous, sites, worker_ids=worker_ids, game_s=game_s,
-                                           snapshot=snapshot, proposal=proposal)
+                                           snapshot=snapshot, proposal=proposal, commands=commands)
         if item is None:
             feedback.append(dict(index=index, id=ident, status="invalid" if problem else "unchanged",
                                  reason=f"{path}.{problem}，修改尚未保存。" if problem else "原事项已保留。"))
@@ -91,7 +96,13 @@ def update_pending_items(answer, items, sites, turn, *, worker_ids=None, game_s=
             del result[ident]
         else:
             if step is not None:
-                item = dict(item, last_action=proposed_action_link(proposal, turn, step))
+                link = proposed_action_link(proposal, turn, step)
+                item = dict(item, last_action=link)
+                if bind_on_receipt:
+                    proposed = item.pop("temporary_work")
+                    link["temporary_work_request"] = {key: proposed[key] for key in ("resource", "review_resource")}
+                    if previous and "temporary_work" in previous:
+                        item["temporary_work"] = previous["temporary_work"]
             result[ident] = item
         feedback.append(dict(index=index, id=ident, status="applied", item=item,
                              **({"action_step": request["action_step"]} if "action_step" in request else {}),
@@ -121,6 +132,24 @@ def action_at_step(answer, step):
     return None
 
 
+def temporary_gather_step(answer, resource, snapshot):
+    """Use an implicit link only when exactly one immediate gather could match."""
+    actions = answer.get("actions") if answer.get("action") == "batch" else [answer]
+    if not isinstance(actions, list) or not isinstance(resource, str) or resource not in SOURCES:
+        return None
+    matches = []
+    for step, action in enumerate(actions, 1):
+        if not isinstance(action, dict) or action.get("action") != "gather" or action.get("queue"):
+            continue
+        kind = action.get("resource")
+        if kind is None and snapshot is not None:
+            target = entity_reference(action.get("target"), snapshot.entities)
+            kind = snapshot.entities.get(target, {}).get("kind")
+        if kind is None or isinstance(kind, str) and STOCK_BY_SOURCE.get(kind, kind) == resource:
+            matches.append(step)
+    return matches[0] if len(matches) == 1 else None
+
+
 def proposed_action_link(proposal, turn, step):
     link = dict(action_id=action_id(turn, step), status="unknown")
     if proposal and isinstance(name := proposal.get("action"), str):
@@ -138,7 +167,40 @@ def update_pending_item(answer, previous, sites=(), *, worker_ids=None):
     return item
 
 
-def parse_pending_item(request, previous, sites, *, worker_ids=None, game_s=None, snapshot=None, proposal=None):
+def parse_temporary_work(work, previous, worker_ids, proposal, commands):
+    if not isinstance(work, dict):
+        return None, "temporary_work 需为对象或 null"
+    actors, resource, review_resource = (work.get(key) for key in ("actors", "resource", "review_resource"))
+    reference = work.get("action_id")
+    if "action_id" in work:
+        if not isinstance(reference, str) or not reference.strip():
+            return None, "temporary_work.action_id 需填写已受理的采集动作编号"
+        order = next((order for order in reversed(commands) if order.get("action_id") == reference
+                      and order["action"] == "gather" and not order.get("queue")), None)
+        if order is None or (destination := STOCK_BY_SOURCE.get(order.get("resource"))) is None:
+            return None, "temporary_work.action_id 未找到已受理的即时采集动作"
+        if (actors is not None and actors != order["actors"]) or (resource is not None and resource != destination):
+            return None, "temporary_work 的人选或资源与引用动作不一致"
+        # A historical order supplies the actual recipients, even if someone is now unavailable.
+        actors, resource = order["actors"], destination
+    elif "actors" not in work:
+        if not proposal or proposal.get("action") != "gather" or proposal.get("queue"):
+            return None, "temporary_work 需填写 actors、已受理的 action_id，或用 action_step 指向本轮即时采集"
+        actors = proposal.get("actors")
+    allowed = None if reference is not None else worker_ids
+    if not actors or not valid_actors(actors, allowed, (previous or {}).get("actors", ())):
+        return None, "temporary_work.actors 需提供有效且不重复的人选"
+    for field, value in (("resource", resource), ("review_resource", review_resource)):
+        if not isinstance(value, str) or value not in SOURCES:
+            return None, f"temporary_work.{field} 需为有效资源类型"
+    parsed = dict(actors=list(actors), resource=resource, review_resource=review_resource)
+    if reference is not None:
+        parsed["action_id"] = reference
+    return parsed, None
+
+
+def parse_pending_item(request, previous, sites, *, worker_ids=None, game_s=None, snapshot=None, proposal=None,
+                       commands=()):
     status = request.get("status")
     if status not in (*OPEN_STATUSES, *CLOSED_STATUSES):
         return None, "status 需使用 active、deferred、completed 或 closed"
@@ -187,21 +249,14 @@ def parse_pending_item(request, previous, sites, *, worker_ids=None, game_s=None
             return None, "search_for 需为 food、berries、livestock、hunt、wood、gold、stone 或 null"
         item["search_for"] = search
     old_work = (current or {}).get("temporary_work")
-    work = request.get("temporary_work", old_work)
-    if work is not None:
-        if not isinstance(work, dict):
-            return None, "temporary_work 需为对象或 null"
-        actors, resource, review_resource = (work.get(key) for key in ("actors", "resource", "review_resource"))
-        if "actors" not in work:
-            if not proposal or proposal.get("action") != "gather":
-                return None, "temporary_work 需填写 actors，或用 action_step 引用本轮采集动作"
-            actors = proposal.get("actors")
-        if not actors or not valid_actors(actors, worker_ids, (old_work or {}).get("actors", ())):
-            return None, "temporary_work.actors 需提供有效且不重复的人选"
-        for field, value in (("resource", resource), ("review_resource", review_resource)):
-            if not isinstance(value, str) or value not in SOURCES:
-                return None, f"temporary_work.{field} 需为有效资源类型"
-        item["temporary_work"] = dict(actors=list(actors), resource=resource, review_resource=review_resource)
+    if "temporary_work" not in request:
+        if old_work is not None:
+            item["temporary_work"] = old_work
+    elif request["temporary_work"] is not None:
+        work, problem = parse_temporary_work(request["temporary_work"], old_work, worker_ids, proposal, commands)
+        if problem:
+            return None, problem
+        item["temporary_work"] = work
     old_intent = (current or {}).get("staffing_intent")
     staffing = request.get("staffing_intent", old_intent)
     if staffing is not None:
@@ -267,7 +322,7 @@ def review_pending_items(items, facts, turn, *, snapshot=None, samples=()):
     return updated, reviews
 
 
-def settle_pending_actions(items, outcomes):
+def settle_pending_actions(items, outcomes, *, commands=()):
     """Update the exact linked action and leave the model's item open."""
     updated = items
     for ident, item in items.items():
@@ -275,7 +330,17 @@ def settle_pending_actions(items, outcomes):
         if link and (outcome := outcomes.get(link["action_id"])):
             if updated is items:
                 updated = dict(items)
-            updated[ident] = dict(item, last_action=dict(link, **outcome))
+            link = dict(link, **outcome)
+            updated_item = updated[ident] = dict(item, last_action=link)
+            if outcome["status"] == "unknown":
+                continue
+            request = link.pop("temporary_work_request", None)
+            if request and outcome.get("receipt_status") == "accepted":
+                work, problem = parse_temporary_work(dict(request, action_id=link["action_id"]), None, None, None, commands)
+                if work is not None:
+                    updated_item["temporary_work"] = work
+                else:
+                    link["temporary_work_error"] = problem
     return updated
 
 
@@ -377,9 +442,12 @@ def temporary_work_review(item, site, snapshot, allocation, worker_states, *, du
     if due and resource == "food":
         staffing = allocation["staffing"]
         farm = staffing.get("farm_jobs", {}).get("new_farm", {})
+        options = farm_build_options(staffing)
+        cost = options.get("farm_wood_cost")
         review["food_options"] = dict(
             open_farms=[tag for tag in staffing.get("open_farm_ids", ()) if tag in offered],
-            **farm_build_options(staffing),
+            **options, wood_stock=snapshot.wood,
+            wood_after_one_farm=snapshot.wood - cost if cost is not None and snapshot.wood >= cost else None,
             farm_sites_to_recheck=farm.get("sites_to_recheck", []),
             pending_births_at_least=staffing.get("pending_births_at_least"),
             centers_with_unknown_pending_births=staffing.get("centers_with_unknown_pending_births", []),

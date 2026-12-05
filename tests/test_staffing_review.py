@@ -12,7 +12,7 @@ from PIL import Image
 from aoe2_pilot.adapters.aoe2.xs.observation.pending_item import pending_item_view, update_pending_items
 from aoe2_pilot.adapters.aoe2.xs.observation.staffing_balance import staffing_balance_context
 from aoe2_pilot.adapters.aoe2.xs.observation.staffing_review import StaffingReview
-from aoe2_pilot.adapters.aoe2.xs.observation.task_observation import task_instructions
+from aoe2_pilot.adapters.aoe2.xs.observation.task_observation import read_task_panel, task_instructions
 from aoe2_pilot.adapters.aoe2.xs.observation.turn_observation import (
     describe_feudal_turn, observe_turn, prepare_opening_prompt,
 )
@@ -85,12 +85,15 @@ class StaffingReviewTests(unittest.TestCase):
         view = observe_turn(snapshot, Image.new("RGB", (1200, 675)), samples, (), (),
                             feudal_trial=True, map_actions=True)
         context = describe_feudal_turn(view, samples, (), (), {}, None, post_feudal=False)
+        panel = read_task_panel(EARLY_ECONOMY, dict(screen_tasks=[dict(text="已囤积 50/500 食物。", checked=False)]),
+                                snapshot.game_s)
         with TemporaryDirectory() as tmp:
             def prepare(profile):
                 return prepare_opening_prompt(
                     view, context, {}, (), None, action_failures=(), auto_scout_result=None, resource_views=(),
                     pending_site_review=None, last_model_choice=None,
                     post_feudal=False, log=Path(tmp) / "actions.jsonl", turn=1, samples=samples, task_profile=profile,
+                    task_panel=panel if profile is not None else None,
                 )
 
             normal, normal_views, normal_cards = prepare(None)

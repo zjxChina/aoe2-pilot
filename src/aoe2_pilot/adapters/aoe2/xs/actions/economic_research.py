@@ -5,9 +5,6 @@ from ..trials.build_evidence import complete
 from .action_feedback import ActionCheckError
 
 
-QUEUE_ACTIONS = {"train", "train_military", "research_feudal", "research_castle", "research"}
-
-
 def research_state(snapshot, technology):
     return TECH_STATES.get(snapshot.economic_techs.get(technology, {}).get("state"), "unknown")
 

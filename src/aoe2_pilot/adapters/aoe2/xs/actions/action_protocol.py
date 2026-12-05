@@ -12,8 +12,10 @@ from .economic_research import research_building
 
 WORK_ACTIONS_GUIDE = """
 派工用 {"action":"gather","actors":[村民数字ID],"target":本轮资源编号,"reason":"依据"}。从本轮 current_targets 选可派工目标。resource 可省略，也可填与目标匹配的资源大类或具体类型。调动正在工作的村民时填 reassign:true。单条采集命令最多发送六人。提交超过六人时可拆成多条，或用 reassign:true 显式整组改派，由回执列出尚未发送的人选。
+也可用 {"action":"gather","actors":[村民数字ID],"site":本轮资源区或工作区编号}，由工具在同一区选具体采集对象。site 与 target 两项选一。工作区内有多种食物时用 resource 指定具体类型，例如 berries。没有可派工编号时可用结果里的回看或补视野动作。
 编号失效时，若 action_summary 有 camera_action，可回查旧地点。last_seen_resource 是上次读数，回查后用新观察提供的编号派工。
 派村民耕田也用 gather，从 farm_targets 选空田，每块田只派一人。造新田用 {"action":"build","building":"farm","actors":[村民数字ID],"site":交粮点编号}，从 farm_jobs 的 new_farm.dropoff_sites 选已完工的城镇中心或磨坊。手选田位时给 point:[地图X,地图Y] 并省略 site。farm_jobs 的 open_farms_to_recheck 和 new_farm.sites_to_recheck 提供回看动作，切回后按新画面核对。
+同一交粮点连续开田时，在这条 build 的 actors 填你选的多个村民。每人一块，逐块使用本轮剩余执行名额。farm_build_results 列出每个人的落点和受理、拒绝或未发送状态。
 staffing_review 汇总岗位中断、近期调动、资源缺口和可补的岗位。结合当前在岗人手、来源和近期收支决定怎么分工。"""
 
 
@@ -128,14 +130,15 @@ def build_intent(answer, *, feudal):
 
 
 def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_sites=(), camera_steps=None,
-                   farm_targets=(), farm_states=None, castle=False):
+                   farm_targets=(), farm_states=None, castle=False, site_preview=False):
     action = require_decision_action(answer)
     queued = answer.get("queue") is True
     if queued:
         actors = answer.get("actors")
-        if (not feudal or action != "gather" or not isinstance(actors, list) or len(actors) != 1
+        if (not feudal or action not in ("gather", "build") or not isinstance(actors, list) or len(actors) != 1
                 or answer.get("reassign") is True):
-            raise ActionCheckError("invalid_queue_gather", "追加采集须使用 gather，只给一名施工村民，并省略 reassign。")
+            code = "invalid_queue_gather" if action == "gather" else "invalid_worker_queue"
+            raise ActionCheckError(code, "追加动作须指定一名村民并省略 reassign。")
     if action == "observe":
         return dict(action=action)
     if map_actions and action == "camera" and "direction" in answer:
@@ -178,7 +181,8 @@ def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_s
         actors = answer.get("actors")
         raw_anchor = answer.get("resource_id")
         anchor = entity_reference(raw_anchor, targets) if feudal else raw_anchor
-        if not isinstance(actors, list) or len(actors) != 1 or type(actors[0]) is not int:
+        preview_without_worker = site_preview and actors is None
+        if not preview_without_worker and (not isinstance(actors, list) or len(actors) != 1 or type(actors[0]) is not int):
             raise ValueError("Construction requires exactly one worker ID")
         resource = targets.get(anchor, {}).get("kind") if type(anchor) is int else None
         anchor_optional = feudal and raw_anchor is None
@@ -189,11 +193,12 @@ def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_s
                     raise ValueError(f"本帧没有 {building} 对应的可用资源 ID。可换视野找资源，或改做其他操作。")
                 raise ValueError(f"{building} 的 resource_id 应使用当前同类目标之一：{matching_ids}")
             raise ValueError("Choose a currently listed resource of the appropriate kind")
-        actor = targets.get(actors[0])
-        if not actor or actor["kind"] != "worker":
+        actor = None if preview_without_worker else targets.get(actors[0])
+        if not preview_without_worker and (not actor or actor["kind"] != "worker"):
             raise ValueError("请指定当前列出的己方村民 ID")
-        order = dict(intent, point=point, actors=actors, resource_id=anchor if resource else None, resource=resource,
-                     reassign=answer.get("reassign", not idle(actor)) is True,
+        order = dict(intent, point=point, actors=actors or [], resource_id=anchor if resource else None, resource=resource,
+                     reassign=not queued and answer.get("reassign", actor is not None and not idle(actor)) is True,
+                     **({"queue": True} if queued else {}),
                      **({"allow_long_travel": True} if answer.get("allow_long_travel") is True else {}))
         if building == "market" and "additional_market_purpose" in answer:
             purpose = answer["additional_market_purpose"]

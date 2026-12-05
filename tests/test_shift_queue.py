@@ -8,13 +8,16 @@ from aoe2_pilot.adapters.aoe2.xs.actions.action_feedback import ActionCheckError
 from aoe2_pilot.adapters.aoe2.xs.actions.action_preflight import check_batch_conflicts, validate_action
 from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
 from aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch import acknowledged_command
+from aoe2_pilot.adapters.aoe2.xs.actions.unit_orders import parse_unit_order, worker_stop_result
 from aoe2_pilot.adapters.aoe2.xs.bridge.xs_bridge import (
-    END, MAGIC, PACKET, QUEUE_GATHER, QUEUE_GATHER_ATTEMPTED, encode_command,
+    END, MAGIC, PACKET, QUEUE_BUILD, QUEUE_GATHER, QUEUE_GATHER_ATTEMPTED, QUEUE_WORKER_MOVE,
+    WORKER_MOVE, WORKER_MOVE_REASSIGN, WORKER_STOP, encode_command,
 )
 from aoe2_pilot.adapters.aoe2.xs.observation.action_evidence import action_facts, action_records, observed_action_feedback
 from aoe2_pilot.adapters.aoe2.xs.observation.staffing_review import accepted_dispatches
 from aoe2_pilot.adapters.aoe2.xs.observation.task_observation import task_instructions
-from aoe2_pilot.adapters.aoe2.xs.observation.work_continuity import queued_gather_requests
+from aoe2_pilot.adapters.aoe2.xs.observation.work_continuity import queued_gather_requests, recent_worker_queue_requests
+from aoe2_pilot.adapters.aoe2.xs.trials.placement_feedback import placement_history
 from aoe2_pilot.adapters.aoe2.xs.runtime.action_batch import StepResult, decision_actions, run_batch
 from aoe2_pilot.adapters.aoe2.xs.trials.feudal_goal import opening_instructions
 from aoe2_pilot.adapters.aoe2.xs.trials.task_profiles import TASK_PROFILES
@@ -39,7 +42,7 @@ class ShiftQueueTests(TestCase):
         collector.request_view.return_value = current
         build = check_batch_conflicts(self.decision, [self.build], depends_on=["8.1"])
         result = validate_action(self.decision, SimpleNamespace(snapshot=self.observed), collector,
-                                 time.monotonic() + 5, queued_build=build)
+                                 time.monotonic() + 5, queue_predecessor=build)
         self.assertEqual(collector.request_view.call_args.kwargs["target"], 20)
         return result
 
@@ -131,3 +134,66 @@ class ShiftQueueTests(TestCase):
         self.assertEqual(queued_gather_requests(work, orders), [])
         replaced = dict(action="gather", target=21, actors=[11], game_s=53)
         self.assertEqual(queued_gather_requests(current, [*orders, replaced]), [])
+
+    def test_worker_move_then_queued_house_then_gather_preserves_the_chain(self):
+        center = entity(10, "town_center", position=(23, 24, 0))
+        worker = entity(11, position=(23, 22, 0))
+        tree = entity(20, "wood", position=(32, 22, 0), wood=90)
+        observed = replace(sample(50, center, worker, tree), camera=(26, 23, 0), view_scope="full")
+        moving = dict(worker, action=610, order=710)
+        current = replace(observed, game_s=51, entities={10: center, 11: moving, 20: tree})
+        view = SimpleNamespace(snapshot=observed, capture_size=(1616, 909))
+        collector = Mock()
+        collector.samples.return_value = [observed, replace(observed, game_s=51)]
+        collector.request_view.return_value = current
+        move = parse_unit_order(dict(action="move", point=[29, 22], actors=[11]), observed)
+        self.assertEqual(validate_action(move, view, collector, time.monotonic() + 2)[0], WORKER_MOVE)
+        self.assertEqual(PACKET.unpack(encode_command(42, 1, WORKER_MOVE, move))[3:12],
+                         (WORKER_MOVE, -1, 1, 11, -1, -1, -1, 29000, 22000))
+        collector.samples.return_value = [observed, current]
+        first = dict(move, game_s=51, action_id="8.1", sequence=1)
+        build = parse_decision(dict(action="build", building="house", actors=[11], point=[31, 22], queue=True),
+                               observed.entities, feudal=True, map_actions=True)
+        prior = check_batch_conflicts(build, [first], depends_on=["8.1"])
+        self.assertEqual(validate_action(build, view, collector, time.monotonic() + 2, queue_predecessor=prior)[0], QUEUE_BUILD)
+        self.assertEqual(PACKET.unpack(encode_command(42, 2, QUEUE_BUILD, build))[3:12],
+                         (QUEUE_BUILD, 70, 1, 11, 31000, 22000, -1, -1, -1))
+        second = dict(build, game_s=51, action_id="8.2", sequence=2)
+        gather = parse_decision(dict(action="gather", actors=[11], target="W20", queue=True), observed.entities,
+                                feudal=True, map_actions=True)
+        prior = check_batch_conflicts(gather, [first, second], depends_on=["8.2"])
+        self.assertEqual(validate_action(gather, view, collector, time.monotonic() + 2, queue_predecessor=prior)[0], QUEUE_GATHER)
+        self.assertEqual(PACKET.unpack(encode_command(42, 3, QUEUE_GATHER, gather))[3:12],
+                         (QUEUE_GATHER, 20, 1, 11, -1, -1, -1, -1, -1))
+        self.assertEqual((second["queue_after"], gather["queue_after"]), ("8.1", "8.2"))
+
+        still_moving = replace(current, game_s=75)
+        self.assertEqual(placement_history(still_moving, [observed, current], [first, second])[0]["state"], "sent_pending")
+        stop = parse_unit_order(dict(action="stop", actors=[11]), still_moving)
+        self.assertEqual(validate_action(stop, view, collector, time.monotonic() + 2)[0], WORKER_STOP)
+        self.assertEqual(worker_stop_result(stop, still_moving)["state"], "stop_unconfirmed")
+        stopped = replace(still_moving, game_s=76, entities={10: center, 11: worker, 20: tree})
+        self.assertEqual(worker_stop_result(stop, stopped)["stopped_ids"], [11])
+        latest = dict(stop, game_s=75, sequence=4)
+        self.assertEqual(recent_worker_queue_requests(stopped, [first, second, latest]), [])
+        self.assertEqual(placement_history(stopped, [observed, current], [first, second, latest])[0]["state"], "no_foundation_seen")
+
+    def test_worker_move_requires_reassign_or_shift_for_a_busy_villager(self):
+        collector = Mock()
+        collector.samples.return_value = [self.current]
+        snapshot = replace(self.current, camera=(42, 40, 0))
+        later = replace(snapshot, game_s=53)
+        collector.samples.return_value = [later]
+        view = SimpleNamespace(snapshot=snapshot, capture_size=(1616, 909))
+        request = dict(action="move", actors=[11], point=[45, 40])
+        with self.assertRaises(ActionCheckError) as busy:
+            validate_action(parse_unit_order(request, snapshot), view, collector, time.monotonic() + 2)
+        self.assertEqual(busy.exception.reason_code, "worker_unavailable")
+        immediate = parse_unit_order(dict(request, reassign=True), snapshot)
+        self.assertEqual(validate_action(immediate, view, collector, time.monotonic() + 2)[0], WORKER_MOVE_REASSIGN)
+        queued = parse_unit_order(dict(request, queue=True), snapshot)
+        predecessor = check_batch_conflicts(queued, [self.build], depends_on=["8.1"])
+        self.assertEqual(validate_action(queued, view, collector, time.monotonic() + 2, queue_predecessor=predecessor)[0],
+                         QUEUE_WORKER_MOVE)
+        self.assertEqual(PACKET.unpack(encode_command(42, 3, QUEUE_WORKER_MOVE, queued))[6:12],
+                         (11, 30, -1, -1, 45000, 40000))

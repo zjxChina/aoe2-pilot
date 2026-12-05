@@ -104,6 +104,22 @@ class KnowledgeDecisionTests(unittest.TestCase):
         self.assertIn("未找到所选资料", model.ask.call_args.kwargs["prompt"])
         self.assertIsNone(self.consultation.plan)
 
+    def test_site_lookup_returns_current_facts_before_game_action(self):
+        query = dict(action="inspect_site", site="berries-21")
+        gather = dict(action="gather", actors=[11], site="berries-21")
+        model = Mock()
+        model.ask.side_effect = [query, gather]
+        report = dict(status="observed", observed_game_s=23, sites=[dict(site="berries-21", current_remaining=75)])
+        inspect_site = Mock(return_value=report)
+        self.assertEqual(self.ask(model, queries={"inspect_site": inspect_site}), gather)
+        inspect_site.assert_called_once_with(query)
+        first, second = [call.kwargs["prompt"] for call in model.ask.call_args_list]
+        self.assertNotIn("current_remaining", first)
+        self.assertIn('"current_remaining":75', second)
+        self.assertEqual(self.events[0]["event"], "site_lookup")
+        self.assertEqual(self.events[0]["result"], report)
+        self.assertIsNone(self.consultation.plan)
+
     def test_lookup_and_timeout_count_against_the_request_limit(self):
         model = Mock()
         model.ask.side_effect = [ModelError("model_timeout"), self.lookup]
@@ -141,8 +157,8 @@ class KnowledgeDecisionTests(unittest.TestCase):
         calls = [call.kwargs for call in model.ask.call_args_list]
         system = calls[0]["system_prompt"]
         self.assertTrue(all(call["system_prompt"] == system for call in calls))
-        self.assertIn('"action":"research_feudal"', system)
-        self.assertIn('"action":"research_castle"', system)
+        self.assertIn('"action":"production","operation":"research","item":"feudal"', system)
+        self.assertIn('"action":"production","operation":"research","item":"castle"', system)
         self.assertEqual(system.count(self.knowledge["economy-allocation"]), 1)
         self.assertTrue(all(self.knowledge["economy-allocation"] not in call["prompt"] for call in calls))
         self.assertNotIn(self.knowledge["wood-income"], calls[1]["prompt"])

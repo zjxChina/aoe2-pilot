@@ -1,6 +1,6 @@
 """Describe current jobs and the work affected by an accepted reassignment."""
 
-from ..bridge.xs_bridge import LABELS, STOCK_BY_SOURCE
+from ..bridge.xs_bridge import LABELS, STOCK_BY_SOURCE, idle
 from ..trials.build_evidence import construction_workers
 from .farm_work import farm_assignments
 from .observed_event import event_history, worker_deliveries
@@ -11,13 +11,14 @@ def reassignment_review(decision, current, observed, samples):
     """Project changes using only the actors actually in the outgoing packet."""
     action = decision["action"]
     construction = action in ("build", "continue_build")
+    moves_worker = action in ("worker_move", "stop")
     builds_farm = action == "build" and decision.get("building") == "farm"
-    if decision.get("queue") or (action != "gather" and not construction):
+    if decision.get("queue") or (action != "gather" and not construction and not moves_worker):
         return None
     target = None if construction else decision["target"]
     destination = None if construction else decision.get("resource")
     target_farm = destination == "farm"
-    reassign = decision.get("reassign", False)
+    reassign = decision.get("reassign", False) or action == "stop"
     if not (construction or target_farm or reassign):
         return None
     actors = set(decision["actors"])
@@ -51,12 +52,35 @@ def queued_gather_requests(snapshot, commands):
     for order in reversed(commands):
         for actor in order.get("actors", ()):
             foundation = working.pop(actor, None)
-            if order.get("queue") and foundation is not None and foundation == order["queue_foundation_id"]:
+            if (order["action"] == "gather" and order.get("queue") and foundation is not None
+                    and foundation == order["queue_foundation_id"]):
                 result.append(dict(actor=actor, target=order["target"], resource=order["resource"], action_id=order["action_id"],
                                    queue_after=order["queue_after"], foundation_id=foundation))
         if not working:
             break
     return result
+
+
+def recent_worker_queue_requests(snapshot, commands):
+    workers = snapshot.records("worker")
+    closed = set()
+    requests = []
+    for order in reversed(commands):
+        if order["action"] not in ("gather", "worker_move", "build", "continue_build", "stop"):
+            continue
+        for actor in order.get("actors", ()):
+            if actor not in workers or actor in closed:
+                continue
+            if not order.get("queue"):
+                closed.add(actor)
+                continue
+            if idle(workers[actor]) and snapshot.game_s - order["game_s"] >= 18:
+                continue
+            # The XS reply only proves submission to the engine. The live queue is not exposed here.
+            entry = {key: order[key] for key in ("action_id", "action", "target", "site", "point", "queue_after", "building")
+                     if key in order and order[key] != -1}
+            requests.append(dict(entry, actor=actor, requested_game_s=order["game_s"]))
+    return list(reversed(requests))
 
 
 def build_work_reassignment(order, samples):
@@ -77,6 +101,27 @@ def accepted_reassignment(review, commands, turn):
     earlier_delta = sum((row.get("work_reassignment") or {}).get("expected_vacancy_delta", 0)
                         for row in reversed(commands) if row.get("turn") == turn)
     return dict(review, batch_accepted_expected_vacancy_delta=earlier_delta + review["expected_vacancy_delta"])
+
+
+def recent_resource_reassignments(commands, resources, *, linked=(), limit=3):
+    """Offer accepted transfers the model can explicitly link to a later review."""
+    result = []
+    for order in reversed(commands):
+        ident = order.get("action_id")
+        if order["action"] != "gather" or order.get("queue") or not ident or ident in linked:
+            continue
+        if (destination := STOCK_BY_SOURCE.get(order.get("resource"))) is None:
+            continue
+        present = resources[destination]["worker_ids"]
+        actors = order["actors"]
+        prior = {job["worker"]: job["resource"] for job in (order.get("work_reassignment") or {}).get("previous_jobs", ())
+                 if job["worker"] in actors and job.get("resource") not in (None, destination)}
+        if prior and (at_destination := [actor for actor in actors if actor in present]):
+            result.append(dict(action_id=ident, game_s=order["game_s"], actors=actors, from_resources=prior,
+                               resource=destination, currently_assigned=at_destination))
+            if len(result) == limit:
+                break
+    return result
 
 
 def observed_reassignment(review, farms, *, food_workers=None):

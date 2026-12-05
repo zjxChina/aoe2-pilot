@@ -7,23 +7,28 @@ from .action_feedback import ActionCheckError
 from .build_site import EXTRA_OCCUPANCY_BUILDINGS
 from .building_space import footprint_bounds
 from .command_dispatch import command_from, resource_to_recheck
-from .economic_research import QUEUE_ACTIONS
 from .map_action_checks import map_command, recheck_build_binding
+from .production_orders import QUEUE_ACTIONS
+from .rally import validate_rally
 from .unit_orders import UNIT_ACTIONS, validate_unit_order
+from .worker_queue import QUEUE_PREDECESSORS
 from ..bridge.xs_bridge import VIEW_RESPONSE_TIMEOUT
 from ..observation.game_observation import owned_building_status
 
 
 def check_batch_conflicts(decision, sent, *, depends_on=()):
     actors = set(decision["actors"])
-    queued_build = None
+    predecessor = None
     if decision.get("queue"):
-        queued_build = next((order for order in sent if order.get("action_id") in depends_on
-                             and order["action"] == "build" and order["actors"] == decision["actors"]), None)
-        if queued_build is None:
-            raise ActionCheckError("queue_build_required", "追加采集须关联本批已受理、由同一名村民执行的一项建造。")
+        related = [order for order in sent if actors.issubset(order["actors"])]
+        predecessor = next((order for order in reversed(related) if order["action"] in QUEUE_PREDECESSORS
+                            and (order.get("action_id") in depends_on or order.get("farm_group_id") in depends_on)), None)
+        if predecessor is None:
+            raise ActionCheckError("queue_build_required", "追加动作须关联同一村民在本批已受理的移动、建造或采集。")
+        if predecessor is not related[-1]:
+            raise ActionCheckError("batch_actor_conflict", "请把追加动作接在这名村民本批最近一项动作之后。")
     for prior in sent:
-        if prior is not queued_build and actors.intersection(prior["actors"]):
+        if predecessor is None and actors.intersection(prior["actors"]):
             raise ActionCheckError("batch_actor_conflict", "该村民已在本批收到另一条命令。请用新观察决定是否改派。")
         if (decision["action"] == prior["action"] == "scout" and decision["target"] == prior["target"]):
             raise ActionCheckError("batch_actor_conflict", "该斥候已在本批收到移动命令。")
@@ -33,6 +38,8 @@ def check_batch_conflicts(decision, sent, *, depends_on=()):
         if (decision["action"] in QUEUE_ACTIONS and prior["action"] in QUEUE_ACTIONS
                 and decision["target"] == prior["target"]):
             raise ActionCheckError("batch_queue_conflict", "这座建筑本批已收到队列命令，请根据新队列决定下一步。")
+        if decision["action"] == prior["action"] == "set_rally" and decision["target"] == prior["target"]:
+            raise ActionCheckError("batch_rally_conflict", "这座建筑本批已收到集结点设置，请按新观察决定是否更改。")
         if decision["action"] == prior["action"] == "build":
             left, top, right, bottom = footprint_bounds(decision["point"], decision["building"])
             x1, y1, x2, y2 = footprint_bounds(prior["point"], prior["building"])
@@ -41,7 +48,7 @@ def check_batch_conflicts(decision, sent, *, depends_on=()):
                                        f"拟建坐标 {decision['point']} 与本批已接受的建筑坐标 {prior['point']} 占地重叠。",
                                        details={"conflicting_build": {"building": prior["building"],
                                                                       "point": prior["point"]}})
-    return queued_build
+    return predecessor
 
 
 def require_current_view(observed, current):
@@ -66,7 +73,7 @@ def require_market_review(decision, snapshot, placements):
                                stage="review", details=dict(existing_markets=markets, market_trade_supported=False))
 
 
-def validate_action(decision, view, collector, deadline, *, placements=(), queued_build=None):
+def validate_action(decision, view, collector, deadline, *, placements=(), queue_predecessor=None):
     observed = view.snapshot
     current = collector.samples()[-1]
     require_current_view(observed, current)
@@ -93,19 +100,30 @@ def validate_action(decision, view, collector, deadline, *, placements=(), queue
             raise ActionCheckError("action_view_timeout", "未取得该动作需要的 XS 观察。") from exc
         if current.game_s <= observed.game_s:
             raise ActionCheckError("game_clock_stalled", "游戏时钟未推进，请求未发送。")
+    verb = check_action_snapshot(decision, view, current, samples=collector.samples(), placements=placements,
+                                 queue_predecessor=queue_predecessor)
+    return verb, current
+
+
+def check_action_snapshot(decision, view, current, *, samples=(), placements=(), queue_predecessor=None):
+    """Run action checks against supplied observations without requesting or sending anything."""
+    observed = view.snapshot
     require_current_view(observed, current)
     require_market_review(decision, current, placements)
     if decision["action"] in UNIT_ACTIONS:
-        validate = partial(validate_unit_order, decision, observed, size=view.capture_size)
+        validate = partial(validate_unit_order, decision, observed, size=view.capture_size, placements=placements,
+                           queue_predecessor=queue_predecessor)
+    elif decision["action"] == "set_rally":
+        validate = partial(validate_rally, decision, observed, size=view.capture_size)
     elif decision["action"] in ("build", "camera", "scout"):
-        validate = partial(map_command, decision, observed, size=view.capture_size, samples=collector.samples(),
-                           placements=placements)
+        validate = partial(map_command, decision, observed, size=view.capture_size, samples=samples,
+                           placements=placements, queue_predecessor=queue_predecessor)
     else:
-        validate = partial(command_from, decision, observed, queued_build=queued_build)
+        validate = partial(command_from, decision, observed, queue_predecessor=queue_predecessor)
     try:
-        if bound:
+        if decision["action"] == "build" and "source_ids" in decision.get("site_grounding", {}):
             recheck_build_binding(decision, current, view.capture_size)
-        return validate(current), current
+        return validate(current)
     except ActionCheckError as exc:
         exc.snapshot = current
         raise

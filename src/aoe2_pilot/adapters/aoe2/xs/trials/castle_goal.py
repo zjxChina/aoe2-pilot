@@ -7,7 +7,7 @@ from .build_evidence import complete
 
 CASTLE_GOAL = "你是《帝国时代 II：决定版》的蓝方玩家。唯一目标：升到城堡时代。分工、建设和升级时机由你根据局势决定。"
 CASTLE_TOOL = (
-    '\n{"action":"research_castle","target":城镇中心编号,"reason":"依据"}。'
+    '\n{"action":"production","operation":"research","item":"castle","target":城镇中心编号,"reason":"依据"}。'
     '从本轮 town_center_production.centers 选择目标，在 castle_research_available 为 true 时可尝试。'
     'research_conditions 提供本局费用及常规前置进度，能否研发以游戏状态为准。'
     'build 还支持 market（市场，4×4格）、blacksmith（铁匠铺，3×3格）、'

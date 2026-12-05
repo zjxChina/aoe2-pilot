@@ -4,7 +4,7 @@ from math import dist, floor
 
 from .build_evidence import complete, dropoff_delivery
 from ..actions.building_space import FOOTPRINT_WIDTHS, footprint_obstacles
-from ..bridge.xs_bridge import BUILDINGS, constructing
+from ..bridge.xs_bridge import BUILDINGS, constructing, idle
 
 
 PLACEMENT_WAIT_GAME_S = 18
@@ -29,7 +29,13 @@ def before_placement(sample, order):
     return sequence is not None and observed_sequence is not None and observed_sequence < sequence
 
 
-def placement_record(snapshot, history, kind, site, attempts):
+def last_immediate_worker_orders(commands, game_s):
+    worker_actions = {"build", "continue_build", "gather", "worker_move", "stop"}
+    return {actor: order for order in commands if order["action"] in worker_actions and not order.get("queue")
+            and order["game_s"] <= game_s for actor in order.get("actors", ())}
+
+
+def placement_record(snapshot, history, kind, site, attempts, immediate_orders=None):
     latest = attempts[-1]
     prior_ids = set()
     new_structure = None
@@ -51,7 +57,11 @@ def placement_record(snapshot, history, kind, site, attempts):
 
     waited = snapshot.game_s - latest["game_s"]
     matured = sum(snapshot.game_s - order["game_s"] >= PLACEMENT_WAIT_GAME_S for order in attempts)
-    latest_actor = snapshot.records("worker").get(latest["actors"][0], {})
+    actor = latest["actors"][0]
+    latest_actor = snapshot.records("worker").get(actor, {})
+    immediate = (immediate_orders or {}).get(actor, {})
+    replaced = (immediate.get("game_s", -1), immediate.get("sequence", -1)) > (latest["game_s"], latest.get("sequence", -1))
+    queue_waiting = latest.get("queue") and latest_actor and not replaced and not idle(latest_actor)
     builder_busy = constructing(latest_actor)
     other_structure = None
     if builder_busy:
@@ -63,7 +73,7 @@ def placement_record(snapshot, history, kind, site, attempts):
             builder_busy = False
     if new_structure:
         state = "completed" if complete(new_structure) else "foundation_seen"
-    elif waited >= PLACEMENT_WAIT_GAME_S and not builder_busy:
+    elif waited >= PLACEMENT_WAIT_GAME_S and not builder_busy and not queue_waiting:
         state = "no_foundation_seen"
     else:
         state = "sent_pending"
@@ -71,6 +81,8 @@ def placement_record(snapshot, history, kind, site, attempts):
     record = dict(building=kind, point=latest["point"], tile=site, attempts=len(attempts),
                   last_sent_game_s=latest["game_s"], checked_attempts=matured, state=state)
     record.update({key: latest[key] for key in ("action_id", "sequence") if key in latest})
+    if latest.get("queue"):
+        record.update(queue_after=latest.get("queue_after"), queue_waiting=bool(queue_waiting and not new_structure))
     if kind in BUILDINGS and (source_ids := service_sources(latest)):
         record["service_source_ids"] = source_ids
     if latest.get("resource_position") is not None:
@@ -101,7 +113,7 @@ def pending_duplicate(snapshot, samples, commands, decision):
     if not attempts or attempts[-1]["actors"] != decision["actors"]:
         return None
     history = [sample for sample in samples if sample.game_s < snapshot.game_s] + [snapshot]
-    record = placement_record(snapshot, history, kind, site, attempts)
+    record = placement_record(snapshot, history, kind, site, attempts, last_immediate_worker_orders(commands, snapshot.game_s))
     return record if record["state"] == "sent_pending" else None
 
 
@@ -112,7 +124,8 @@ def placement_history(snapshot, samples, commands):
             sites.setdefault((order["building"], tile(order["point"])), []).append(order)
 
     history = [sample for sample in samples if sample.game_s < snapshot.game_s] + [snapshot]
-    return [placement_record(snapshot, history, kind, site, attempts)
+    immediate = last_immediate_worker_orders(commands, snapshot.game_s)
+    return [placement_record(snapshot, history, kind, site, attempts, immediate)
             for (kind, site), attempts in sites.items()]
 
 

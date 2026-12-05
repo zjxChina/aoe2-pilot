@@ -18,7 +18,7 @@ from ..observation.production import TRAINING_QUEUE_GUIDE, pending_villager_birt
 from ..observation.prompt_context import (
     DROPOFF_COMPARISON_GUIDE, GAME_ACTIONS_GUIDE, OBSERVATION_GUIDE, action_summary_for_prompt, objects_for_prompt,
 )
-from ..observation.resource_report import dropoff_prompt_view
+from ..observation.resource_report import dropoff_prompt_view, resource_report_for_prompt
 from ..observation.site_review import SITE_REVIEW_PROTOCOL, site_review_feedback
 
 
@@ -30,7 +30,7 @@ REJECTIONS = {
 GOAL = """你是游戏 Agent，操作《帝国时代 II：决定版》蓝方。唯一目标：升到封建时代。根据画面和游戏反馈，自行决定经济、建设、分工以及何时升级。
 城镇中心研发封建时代的费用见 costs。研发能否下令以游戏报告的状态和实际库存为准。completed 和 under_construction 记录建筑进度。"""
 ECONOMY_GOAL = "你是游戏 Agent，操作《帝国时代 II：决定版》蓝方。继续发展基地，让村民持续工作、资源持续入库，为下一阶段发展做准备。"
-RESEARCH_TOOL = ('\n{"action":"research_feudal","target":城镇中心编号,"reason":"依据"}。target 从本轮 town_center_production.centers 取 tag 或 id。'
+RESEARCH_TOOL = ('\n{"action":"production","operation":"research","item":"feudal","target":城镇中心编号,"reason":"依据"}。'
                  'research_available 为 true 时才可尝试，游戏正常扣费和计时。'
                  'research_conditions 中的 building_progress 是常规前置参考，关卡的完成条件见本关任务。')
 
@@ -298,6 +298,8 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
         economy["research_conditions"]["building_progress"] = building_progress
     economy.update({key: value for key, value in (allocation or {}).items()
                     if key not in ("work_areas", "staffing", "comparison")})
+    if report := economy.get("resource_report"):
+        economy["resource_report"] = resource_report_for_prompt(report)
     if workforce is not None:
         context["workforce"] = {key: workforce[key] for key in ("total", "idle_ids", "stalled_ids", "other_or_unknown")}
     if auto_scout_result is not None:
@@ -433,10 +435,12 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
                            + json.dumps(camera_action, ensure_ascii=False))
     review = (food_transition or {}).get("scout_berry_review")
     if review and review["state"] == "no_current_target":
-        decision_focus += (f"\n镜头已到达浆果回查点 {review['site']}，这一帧该处没有可派工的浆果 ID。"
+        when = "镜头已到达浆果回查点" if review.get("currently_centered", True) else "上次回查浆果点"
+        decision_focus += (f"\n{when} {review['site']} 时，该处没有可派工的浆果 ID。"
                            "再次选择同一位置不会扩大视野。可继续查看其他资源区或用 farm_jobs 的回看动作核对田区。")
         if scout_action := review.get("scout_action"):
-            decision_focus += "可派斥候向这里补视野。" + json.dumps(scout_action, ensure_ascii=False)
+            note = "可派斥候先向该处靠近。" if review.get("scout_waypoint") else "可派斥候向这里补视野。"
+            decision_focus += note + json.dumps(scout_action, ensure_ascii=False)
         elif review.get("scout_state") == "recently_dispatched":
             decision_focus += "斥候刚收到向这里探路的命令，视野还待更新。"
     if mining_survey:

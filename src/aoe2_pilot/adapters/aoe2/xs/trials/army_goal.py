@@ -4,6 +4,7 @@ from collections import defaultdict, deque
 
 from .castle_goal import evaluate_castle
 from ..actions.unit_orders import group_movement
+from ..observation.production_rally import rally_evidence
 
 
 FIRST_ARMY_SIZE = 3
@@ -18,11 +19,10 @@ FAST_CASTLE_ARMY_GOAL = (
     "到同一片空地集结。你自行决定分工、建设、升级时机、兵种和集结位置。"
 )
 ARMY_TOOLS = (
-    '\n{"action":"train_military","target":军事建筑编号,"unit":"兵种名称","reason":"依据"}。'
+    '\n{"action":"production","operation":"train","item":"兵种名称","target":军事建筑编号,"reason":"依据"}。'
     '从 military.training 选择 available 为 true 的兵种和对应 targets，每次训练一个单位。'
     'military.buildable 来自本局游戏，可在升本前或研发期间按当前时代建造已经开放的军事建筑。'
-    '\n{"action":"rally_army","actors":[军事单位编号],"point":[地图X,地图Y],"reason":"依据"}。'
-    '从 military.units 选已经出生的 1 到 4 个己方单位，指定画面内集结空地。'
+    '要集结时用 move 指定已经出生的 1 到 4 个己方单位，或用 set_rally 为训练建筑预设集结点。'
     'army_progress 的 stage 表示当前目标阶段。它单独列出集结和升城堡的结果，以及本阶段可计入的现成兵员和已受理待确认出生数量。'
 )
 
@@ -89,6 +89,15 @@ def evaluate_army(samples, commands, *, after_castle=True):
                 continue
             for actor in group_movement(order, current)["arrived_ids"]:
                 if actor in trained and latest_moves.get(actor) == order["sequence"]:
+                    groups.setdefault(tuple(order["point"]), []).append(actor)
+        for order in commands:
+            if (order["action"] != "set_rally" or order["production_kind"] == "town_center"
+                    or order["game_s"] >= current.game_s):
+                continue
+            effect = rally_evidence(order, current, samples, commands)
+            for birth in effect.get("new_units_at_rally", ()):
+                actor = birth["id"]
+                if actor in trained and actor not in latest_moves:
                     groups.setdefault(tuple(order["point"]), []).append(actor)
     point, army = max(groups.items(), default=(None, []), key=lambda item: len(item[1]))
     verified = castle["verified"] and len(army) >= FIRST_ARMY_SIZE

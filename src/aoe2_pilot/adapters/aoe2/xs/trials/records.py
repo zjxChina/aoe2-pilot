@@ -71,7 +71,7 @@ def trial_records(output):
     for line in (output / "telemetry.jsonl").read_text(encoding="utf-8").splitlines():
         record = json.loads(line)
         record["entities"] = {int(ident): entity for ident, entity in record["entities"].items()}
-        for key in ("scout_berries", "owned_livestock", "military"):
+        for key in ("scout_berries", "owned_livestock", "military", "rally_points"):
             record[key] = {int(ident): entity for ident, entity in record.get(key, {}).items()}
         samples.append(Snapshot(**record))
     events = [json.loads(line) for line in (output / "actions.jsonl").read_text(encoding="utf-8").splitlines()]
@@ -102,6 +102,10 @@ def staffing_review_history(events):
         if row.get("event") == "staffing_review_delivered":
             delivered.extend(row["notice_ids"])
     return None, ()
+
+
+def last_task_panel(events):
+    return next((row["panel"] for row in reversed(events) if row.get("event") == "task_panel_read"), {})
 
 
 def legacy_food_item(events):
@@ -140,8 +144,10 @@ def pending_items_history(events):
     feedback = list(checkpoint.get("feedback", ()))
     version = checkpoint.get("schema_version", 1)
     if version >= 2:
-        outcomes = pending_journal_outcomes(events[index + 1:])
-        items = settle_pending_actions(items, outcomes)
+        subsequent = events[index + 1:]
+        gather_events = [row for row in subsequent if (row.get("command") or {}).get("action") == "gather"]
+        items = settle_pending_actions(items, pending_journal_outcomes(subsequent),
+                                       commands=recorded_commands(gather_events))
     else:
         if (item := checkpoint.get("item")) and item["status"] in OPEN_STATUSES:
             items[f"P{checkpoint['turn']}-1"] = item
@@ -344,7 +350,7 @@ def resume_history(args):
     return (token, confirmed, history, next_turn, commands, last_model_choice,
             auto_scout_result, resource_views, site_review_history(events), previous_work_areas, knowledge_plan,
             action_feedback, decision_reasons, pending_items, pending_feedback,
-            staffing_review_history(events), uses_castle_recruitment(recorded, events),
+            staffing_review_history(events), uses_castle_recruitment(recorded, events), last_task_panel(events),
             unconfirmed_cancellation(events, commands))
 
 
@@ -361,7 +367,10 @@ def audit(output, build_dropoffs=False, feudal=False, *, castle=False, first_arm
         if profile is None:
             raise ValueError("The run report does not identify a supported task scene")
         outcome = next((row["result"] for row in reversed(events) if row.get("event") == "task_result_observed"), None)
-        evidence = evaluate_tasks(profile, samples, commands, scenario_result=outcome)
+        panel = last_task_panel(events)
+        recorded_progress = recorded.get("evidence", {}).get("task_progress") or {}
+        screen_mode = panel or recorded_progress.get("source") == "screen_with_xs"
+        evidence = evaluate_tasks(profile, samples, commands, scenario_result=outcome, panel=panel if screen_mode else None)
     elif first_army:
         from .army_goal import evaluate_army
 

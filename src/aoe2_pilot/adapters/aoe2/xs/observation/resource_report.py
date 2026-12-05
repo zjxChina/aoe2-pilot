@@ -19,13 +19,21 @@ def referenced_site(sites, reference):
     """Resolve a current site name or a unique alias for the same resource group."""
     if not isinstance(reference, str):
         return None
+    prefix, separator, suffix = reference.rpartition("-")
+    source_id = int(suffix) if separator and suffix.isascii() and suffix.isdecimal() and len(suffix) <= 11 else None
     aliases = {}
     for row in sites:
         if row["site"] == reference:
             return row
-        if reference in row.get("aliases", ()):
+        same_source = prefix == row["site"].rpartition("-")[0] and source_id in row.get("source_ids", ())
+        if reference in row.get("aliases", ()) or same_source:
             aliases[row["site"]] = row
     return next(iter(aliases.values())) if len(aliases) == 1 else None
+
+
+def resource_report_for_prompt(report):
+    return {stock: dict(row, sites=[{key: value for key, value in site.items() if key != "source_ids"}
+                                    for site in row["sites"]]) for stock, row in report.items()}
 
 
 def mining_survey_feedback(view, report, commands):
@@ -327,7 +335,8 @@ def observed_sites(snapshot, kind, last_seen, current_targets, camera_steps, ful
         reachable = all(abs(a - b) <= CAMERA_REACH_TILES for a, b in zip(point, snapshot.camera))
         can_recheck = reachable or bool(camera_steps)
         times = [last_seen[ident][0] for ident in group]
-        site = dict(site=tag, tile=list(point), resource_kind=kind, camera_reachable=reachable, known_resources=len(group),
+        site = dict(site=tag, tile=list(point), resource_kind=kind, camera_reachable=reachable,
+                    source_ids=sorted(group), known_resources=len(group),
                     last_seen_remaining=sum(objects[ident][quantity] for ident in group),
                     sighting_game_s=[min(times), max(times)], current_target_count=len(visible),
                     current_remaining=sum(snapshot.entities[ident][quantity] for ident in visible) if visible else None)

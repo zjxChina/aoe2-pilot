@@ -113,6 +113,18 @@ class PendingReviewTests(TestCase):
                                                  reason_code="build_attempted"))
         self.assertEqual((saved["status"], saved["review_due_since"]), ("active", 29))
 
+    def test_resume_recovers_temporary_workers_from_receipt_after_the_item_checkpoint(self):
+        link = dict(action_id="32.2", action="gather", status="unknown",
+                    temporary_work_request=dict(resource="wood", review_resource="food"))
+        item = dict(status="active", purpose="接续采食", next_step="回看田区", last_action=link)
+        checkpoint = dict(event="pending_items", schema_version=PENDING_ITEMS_SCHEMA, items={"todo-27-2": item})
+        command = dict(action_id="32.2", action="gather", resource="wood", actors=[25, 26])
+        receipt = dict(turn=32, command=command, receipt=dict(sequence=23, code=1))
+        saved = pending_items_history([checkpoint, receipt])[0]["todo-27-2"]
+        self.assertEqual(saved["temporary_work"], dict(action_id="32.2", resource="wood", review_resource="food",
+                                                       actors=[25, 26]))
+        self.assertNotIn("temporary_work_request", saved["last_action"])
+
     def test_legacy_search_enters_pending_list_once_and_closing_it_survives_resume(self):
         old = dict(event="resource_search_intent", intent=dict(resource="berries", since_game_s=13))
         saved, feedback = pending_items_history([old])

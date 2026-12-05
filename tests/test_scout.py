@@ -427,6 +427,13 @@ class ScoutTests(unittest.TestCase):
             reported = resource_report(view, observations, {}, (), evidence, (), {}, {})
             self.assertNotIn("camera_action", reported["food"]["sites"][0])
             self.assertEqual(reported["food"]["sites"][0]["state"], "reviewed_no_current_target")
+        return_order = dict(action="camera", target=10, point=[95, 176], game_s=27)
+        evidence = food_context(offsite, observations, [order, return_order], set())
+        self.assertEqual(evidence["scout_berry_review"], dict(
+            site="S1", tile=[89.5, 164.5], viewed_game_s=26, currently_centered=False,
+            target_ids=[], state="no_current_target"))
+        prompt = feudal_prompt(offsite, [order, return_order], {}, [], None, food_transition=evidence)
+        self.assertIn("上次回查浆果点 S1", prompt)
         sighted_again = replace(offsite, scout_berries={77: sight})
         evidence = food_context(sighted_again, observations, [order], set())
         reported = resource_report(sighted_again, observations, {}, (), evidence, (), {}, {})
@@ -440,6 +447,8 @@ class ScoutTests(unittest.TestCase):
         visible = food_context(revealed, [before, looked], [order], {77, 78})
         self.assertEqual(visible["scout_berry_review"]["state"], "targets_visible")
         self.assertEqual(visible["scout_berry_review"]["target_ids"], [77])
+        self.assertIsNone(food_context(offsite, [*observations, revealed], [order, return_order],
+                                       set())["scout_berry_review"])
         compact = replace(revealed, view_scope="compact")
         self.assertIsNone(food_context(compact, [before, looked], [order], set())["scout_berry_review"])
 

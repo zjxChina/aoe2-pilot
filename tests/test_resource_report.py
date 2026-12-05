@@ -11,10 +11,14 @@ from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
 from aoe2_pilot.adapters.aoe2.xs.actions.build_site import resolve_build_site
 from aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch import command_from
 from aoe2_pilot.adapters.aoe2.xs.actions.map_action_checks import build_site_review, map_command, site_context
-from aoe2_pilot.adapters.aoe2.xs.observation.food_tradeoffs import FOOD_TRADEOFF_HEADING, RESOURCE_REVIEW_HEADING
+from aoe2_pilot.adapters.aoe2.xs.actions.resource_orders import resolve_gather_site
+from aoe2_pilot.adapters.aoe2.xs.observation.food_tradeoffs import (
+    FOOD_TRADEOFF_HEADING, RESOURCE_REVIEW_HEADING, berry_supply_time,
+)
 from aoe2_pilot.adapters.aoe2.xs.observation.game_observation import visible_resource_stats
 from aoe2_pilot.adapters.aoe2.xs.observation.pending_item import review_pending_items
-from aoe2_pilot.adapters.aoe2.xs.observation.resource_report import dropoff_comparisons, observed_sites
+from aoe2_pilot.adapters.aoe2.xs.observation.resource_report import dropoff_comparisons, observed_sites, resource_report_for_prompt
+from aoe2_pilot.adapters.aoe2.xs.observation.resource_sites import inspect_site
 from aoe2_pilot.adapters.aoe2.xs.observation.site_review import site_review_feedback
 from aoe2_pilot.adapters.aoe2.xs.observation.turn_observation import (
     describe_feudal_turn, food_decision_facts, observe_turn, prepare_opening_prompt,
@@ -24,6 +28,54 @@ from xs_fixtures import entity, sample
 
 
 class ResourceReportTests(unittest.TestCase):
+    def test_inspection_and_dispatch_share_the_area_and_keep_hidden_quantities_historical(self):
+        center = entity(10, "town_center", position=(20, 20, 0))
+        worker = entity(11, position=(22, 21, 0))
+        bush = entity(21, "berries", food=90, position=(24, 23, 0))
+        neighbor = entity(22, "berries", food=75, position=(25, 23, 0))
+        first = replace(sample(20, center, worker, bush, neighbor), camera=(24, 23, 0))
+        hidden = replace(sample(21, center, worker), camera=(15, 17, 0))
+        found = replace(sample(22, center, worker, neighbor), camera=(24, 23, 0))
+        image = Image.new("RGB", (1616, 909))
+        request = dict(action="gather", site="berries-21", actors=[11])
+        for snapshot, expected in ((hidden, None), (found, 22)):
+            with self.subTest(game_s=snapshot.game_s):
+                view = observe_turn(snapshot, image, [first], (), (), feudal_trial=True, map_actions=True)
+                context = describe_feudal_turn(view, [first], [], [], {}, None, post_feudal=False)
+                report = inspect_site(dict(site=request["site"]), view, context, [])
+                area, = report["sites"]
+                self.assertEqual(area["last_seen_remaining"], 165)
+                self.assertEqual(area["nearest_completed_dropoffs"][0]["id"], 10)
+                if expected is None:
+                    self.assertEqual(area["current_targets"], [])
+                    self.assertIsNone(area["current_remaining"])
+                    with self.assertRaises(ActionCheckError) as unavailable:
+                        resolve_gather_site(request, view, context, [])
+                    self.assertEqual(unavailable.exception.reason_code, "site_without_gather_target")
+                    recheck = unavailable.exception.details["camera_action"]
+                    self.assertEqual(area["camera_action"], recheck)
+                    self.assertEqual(parse_decision(recheck, view.targets, map_actions=True, feudal=True,
+                                                    survey_sites=context.survey_sites, camera_steps=view.look_options)["point"], [24, 23])
+                else:
+                    self.assertEqual(area["current_remaining"], 75)
+                    self.assertEqual([row["target"] for row in area["current_targets"]], ["B22"])
+                    order = resolve_gather_site(request, view, context, [])
+                    decision = parse_decision(order, view.targets, map_actions=True, feudal=True)
+                    self.assertEqual((decision["target"], decision["actors"], decision["resource"]), (22, [11], "berries"))
+
+    def test_work_area_requires_a_specific_food_type_when_it_has_multiple_jobs(self):
+        workers = (entity(11, target=21, position=(23, 22, 0)), entity(12, target=22, position=(24, 22, 0)))
+        bush = entity(21, "berries", food=90, position=(23, 23, 0))
+        sheep = entity(22, "livestock", food=25, position=(25, 23, 0))
+        snapshot = replace(sample(20, *workers, bush, sheep), camera=(24, 23, 0))
+        view = observe_turn(snapshot, Image.new("RGB", (1616, 909)), (), (), (), feudal_trial=True, map_actions=True)
+        context = describe_feudal_turn(view, (), (), (), {}, None, post_feudal=False)
+        request = dict(action="gather", site="F1", actors=[11], reassign=True)
+        with self.assertRaises(ActionCheckError) as mixed:
+            resolve_gather_site(request, view, context, [])
+        self.assertEqual(mixed.exception.reason_code, "mixed_gather_site")
+        self.assertEqual(resolve_gather_site(dict(request, resource="livestock"), view, context, [])["target"], 22)
+
     def test_unstaffed_visible_sites_offer_dropoff_context_for_every_resource(self):
         center = entity(10, "town_center", position=(30, 30, 0))
         worker = entity(11, position=(31, 30, 0))
@@ -74,7 +126,7 @@ class ResourceReportTests(unittest.TestCase):
         order = resolve_build_site(proposal, view.targets, snapshot, size, context.work_areas, resource_report=report)
         review = build_site_review(dict(order, **site_context(order, snapshot, size)), resource_report=report)
         self.assertEqual(review["site_resource"]["source_kinds"], {"livestock": 1})
-        self.assertEqual(review["resource_options"], [dict(berry_site, stock="food")])
+        self.assertEqual(review["resource_options"], [dict(resource_report_for_prompt(report)["food"]["sites"][0], stock="food")])
         feedback = site_review_feedback(review)
         self.assertIn("拟服务区 F1", feedback)
         self.assertIn("实际绑定 家畜 1", feedback)
@@ -97,6 +149,25 @@ class ResourceReportTests(unittest.TestCase):
         self.assertEqual((visible["site"], visible["confirmed_remaining"]), (berry_site["site"], 125))
         self.assertEqual(visible["nearest_dropoff"]["id"], 10)
         self.assertEqual(visible["new_dropoff"]["building"], "mill")
+        food = initial_state["food_tradeoffs"]["food"]
+        amounts = {target["target"]: target["remaining"] for target in food["gather_targets"]}
+        self.assertEqual(amounts, {"F21": 3, "B31": 125})
+        self.assertEqual(food["visible_berry_sites"], [
+            dict(site=berry_site["site"], build_anchor="B31", current_target_count=1,
+                 current_remaining=125, nearest_dropoff=visible["nearest_dropoff"],
+                 estimated_game_s_at_observed_rate=None),
+        ])
+        sheep_delivery, = food["livestock_dropoffs"]
+        self.assertEqual(sheep_delivery, dict(
+            site="F1", assigned_workers=1, current_remaining=3,
+            nearest_completed_dropoffs=[dict(id=10, kind="town_center", nearest_for_sources=1)],
+            median_straight_tiles=2.5,
+        ))
+        for text in (initial_prompt, prompt):
+            lines = text.splitlines()
+            section = json.loads(lines[lines.index(FOOD_TRADEOFF_HEADING) + 1])["food"]
+            self.assertEqual(section["livestock_dropoffs"], food["livestock_dropoffs"])
+            self.assertEqual(section["visible_berry_sites"], food["visible_berry_sites"])
         presented = json.loads(next(line.split("：", 1)[1] for line in initial_prompt.splitlines()
                                     if line.startswith("交付点比较：")))["food"]["visible_sites"]
         self.assertEqual(presented, [dict(site=berry_site["site"], new_dropoff=visible["new_dropoff"])])
@@ -106,6 +177,18 @@ class ResourceReportTests(unittest.TestCase):
         alternative = resolve_build_site(dict(proposal, site=berry_site["site"]), view.targets, snapshot, size,
                                          context.work_areas, resource_report=report)
         self.assertEqual(alternative["site_grounding"]["source_ids"], [31])
+
+    def test_berry_supply_time_uses_matching_current_bushes(self):
+        site = dict(source_ids=[31, 32, 33], current_target_count=2, current_remaining=180)
+        observed = {"B31", "B32"}
+        trends = {
+            "B31": dict(readings=[dict(game_s=10, remaining=100), dict(game_s=20, remaining=90)]),
+            "B32": dict(readings=[dict(game_s=10, remaining=100), dict(game_s=20, remaining=90)]),
+            "B33": dict(readings=[dict(game_s=10, remaining=125)]),
+        }
+        self.assertEqual(berry_supply_time(site, observed, trends, 20), 90)
+        self.assertIsNone(berry_supply_time(site, observed, trends, 30))
+        self.assertIsNone(berry_supply_time(site, {"B31", "B33"}, trends, 20))
 
     def test_reported_food_area_binds_only_its_own_resource_type(self):
         size = (1616, 909)
@@ -150,7 +233,8 @@ class ResourceReportTests(unittest.TestCase):
         camera = (73, 18, 0)
         prior = replace(sample(26, center, worker, sheep, remote_sheep, hunt), camera=camera,
                         scout_berries=berries)
-        current = replace(sample(135, center, worker, sheep), camera=camera, farm_available=False)
+        current = replace(sample(135, center, worker, sheep), camera=camera, farm_available=False,
+                          building_wood_costs={"mill": 90, "lumber_camp": 110})
         size = (1616, 909)
         view = observe_turn(current, Image.new("RGB", size), (prior,), (), (), feudal_trial=True, map_actions=True)
         context = describe_feudal_turn(view, (prior,), (), (), {}, None, post_feudal=False)
@@ -176,7 +260,16 @@ class ResourceReportTests(unittest.TestCase):
                     view, context, {}, (), None, action_failures=(), auto_scout_result=None, resource_views=(),
                     pending_site_review=None, last_model_choice=None,
                     post_feudal=False, log=log, turn=1, task_profile=profile)[0]
-                comparison = next(line for line in prompt.splitlines() if line.startswith("交付点比较："))
+                lines = prompt.splitlines()
+                tradeoffs = json.loads(lines[lines.index(FOOD_TRADEOFF_HEADING) + 1])
+                reminder, = tradeoffs["food"]["berry_rechecks"]
+                self.assertEqual(reminder["camera_action"], dict(action="camera", site="S1"))
+                self.assertIsNone(reminder["last_seen_remaining"])
+                self.assertIsNone(reminder["current_remaining"])
+                sheep, = tradeoffs["food"]["livestock_dropoffs"]
+                self.assertEqual(sheep["nearest_completed_dropoffs"][0]["kind"], "town_center")
+                self.assertEqual(tradeoffs["wood"]["mill_and_lumber_camp"], dict(total_wood=200, wood_shortfall=50))
+                comparison = next(line for line in lines if line.startswith("交付点比较："))
                 comparisons.append(json.loads(comparison.split("：", 1)[1])["food"])
         self.assertEqual(comparisons[0], comparisons[1])
         comparison = comparisons[0]
@@ -276,10 +369,20 @@ class ResourceReportTests(unittest.TestCase):
             with self.assertRaises(ActionCheckError):
                 parse_decision(stale, view.targets, feudal=True, map_actions=True)
 
-            view, _, _, choices = observe(after, [prior, before, ready], plan, 32)
-            self.assertEqual(choices["due_review"]["pending_item_ids"], ["todo-1-1"])
-            self.assertEqual(choices["due_review"]["current_targets"]["food"], ["F22"])
-            self.assertEqual(choices["food"]["gather_targets"], [dict(kind="livestock", target="F22", remaining=100)])
+            view, context, _, choices = observe(after, [prior, before, ready], plan, 32)
+            due = choices["due_review"]
+            food = choices["food"]
+            self.assertEqual(due["pending_item_ids"], ["todo-1-1"])
+            self.assertEqual(due["current_targets"]["food"], ["F22"])
+            self.assertEqual(food["gather_targets"], [dict(kind="livestock", target="F22", remaining=100)])
+            self.assertEqual(food["visible_berry_sites"], [])
+            remembered, = food["berry_rechecks"]
+            self.assertEqual(remembered["last_seen_remaining"], 100)
+            self.assertIsNone(remembered["current_remaining"])
+            self.assertFalse(any(option["kind"] == "berries" for option in due["recheck_actions"]))
+            camera = parse_decision(remembered["camera_action"], view.targets, feudal=True, map_actions=True,
+                                    survey_sites=context.survey_sites, camera_steps=view.look_options)
+            self.assertEqual(camera["point"], [80, 14])
             with self.assertRaises(ActionCheckError):
                 parse_decision(stale, view.targets, feudal=True, map_actions=True)
             gather = parse_decision(dict(stale, target="F22"), view.targets, feudal=True, map_actions=True)

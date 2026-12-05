@@ -11,8 +11,10 @@ from .build_site import farm_view_error, footprint_clear
 from .build_site import build_footprint_conflict, resource_grounding
 from .build_site import layout_for_point, occupied_tiles, overlaps_resource_tiles, recent_resource_obstacles
 from .action_feedback import ActionCheckError
+from .worker_queue import bind_worker_queue
 from ..bridge.xs_bridge import LABELS, RESOURCES, available_worker, command_verb, constructing
 from ..observation.game_observation import RESOURCE_QUANTITY, entity_in_playfield, map_point_visible
+from ..observation.site_review import site_review_key
 from ..observation.work_area import DELIVERY_HISTORY_GAME_S, MIN_FOREST_TREES, WORK_AREA_TILES, connected_trees
 
 
@@ -61,7 +63,7 @@ def check_villager_travel(decision, snapshot, point, *, start=None):
                                details={"worker_travel_tiles": distant})
 
 
-def map_command(decision, observed, current, size, *, samples=(), placements=()):
+def map_command(decision, observed, current, size, *, samples=(), placements=(), queue_predecessor=None):
     if decision["action"] == "scout":
         scout = current.records("scout").get(decision["target"])
         if scout is None:
@@ -101,8 +103,13 @@ def map_command(decision, observed, current, size, *, samples=(), placements=())
         return command_verb("camera")
     actor = decision["actors"][0]
     reassign = decision.get("reassign", False)
-    require_available_worker(actor, observed, current, reassign)
-    check_villager_travel(decision, current, decision["point"])
+    queued = decision.get("queue", False)
+    origin = None
+    if queued:
+        origin = bind_worker_queue(decision, current, queue_predecessor)
+    else:
+        require_available_worker(actor, observed, current, reassign)
+    check_villager_travel(decision, current, decision["point"], start=origin)
     if decision["resource_id"] is not None:
         anchor = current.entities.get(decision["resource_id"])
         if not anchor or anchor["kind"] != decision["resource"]:
@@ -128,7 +135,7 @@ def map_command(decision, observed, current, size, *, samples=(), placements=())
     cost = current.building_cost(decision["building"])
     if current.wood < cost:
         raise ActionCheckError("insufficient_wood", f"木材未达到建造预算，需要 {cost:g}，当前 {current.wood}")
-    return command_verb("build", reassign=reassign)
+    return command_verb("build", reassign=reassign, queue=queued)
 
 
 def local_activity(snapshot, point):
@@ -374,11 +381,11 @@ def resource_options(decision, report):
             if site["state"] not in ("visible", "recheck", "unreviewed"):
                 continue
             if candidate:
-                if candidate in selected:
+                if candidate in selected or selected_ids.intersection(site.get("source_ids", ())):
                     continue
             elif not site.get("camera_action") or dist(site["tile"], anchor) <= WORK_AREA_TILES:
                 continue
-            options.append(dict(site, stock=kind))
+            options.append(dict({key: value for key, value in site.items() if key != "source_ids"}, stock=kind))
     return options
 
 
@@ -542,3 +549,23 @@ def needs_site_review(review, previous, accept_tradeoff):
     if "possible_footprint_overlap" not in review["checks"]:
         return False
     return previous["resource_id"] != review["resource_id"]
+
+
+def assess_build_site(decision, request, snapshot, size, placements, construction, known_reviews, *, resource_report):
+    """Evaluate placement and any existing review without recording a new approval."""
+    previous = known_reviews.get(site_review_key(decision))
+    decision.update(site_context(decision, snapshot, size, placements, previous_review=previous,
+                                 construction=construction))
+    review = build_site_review(decision, resource_report=resource_report)
+    bound = "source_ids" in (decision.get("site_grounding") or {})
+    accepts = request.get("accept_site_tradeoff") is True
+    if review and bound and accepts and previous is None:
+        previous = matching_site_review(review, known_reviews.values())
+    requires_review = bool(review and (review["requires_confirmation"] or (bound and accepts)))
+    blocked = requires_review and needs_site_review(review, previous, accepts)
+    if review and not blocked:
+        decision["site_review_accepted" if requires_review else "site_advice"] = review["checks"]
+    if previous is not None and not blocked:
+        decision["site_review_reference"] = {key: previous[key] for key in ("building", "point", "observed_game_s")
+                                             if key in previous}
+    return review, previous, blocked

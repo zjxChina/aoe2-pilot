@@ -7,11 +7,14 @@ import time
 from aoe2_pilot.adapters.aoe2.xs.actions.action_feedback import ActionCheckError
 from aoe2_pilot.adapters.aoe2.xs.actions.action_preflight import validate_action
 from aoe2_pilot.adapters.aoe2.xs.actions.unit_orders import military_observation, parse_unit_order
-from aoe2_pilot.adapters.aoe2.xs.bridge.xs_bridge import ARMY_MOVE, END, HERD_MOVE, MAGIC, MILITARY_TRAIN, PACKET, ROW, decode, encode
+from aoe2_pilot.adapters.aoe2.xs.bridge.xs_bridge import (
+    ARMY_MOVE, END, HERD_MOVE, MAGIC, MILITARY_TRAIN, PACKET, ROW, SCOUT_MOVE, decode, encode, encode_command,
+)
 from aoe2_pilot.adapters.aoe2.xs.observation.action_evidence import observed_effect
 from aoe2_pilot.adapters.aoe2.xs.trials.army_goal import army_progress, evaluate_army
 from aoe2_pilot.adapters.aoe2.xs.trials.feudal_goal import opening_instructions
 from aoe2_pilot.adapters.aoe2.xs.trials.records import uses_castle_recruitment
+from aoe2_pilot.adapters.aoe2.xs.trials.task_mode import action_options, matched_tasks
 from xs_fixtures import entity, sample
 
 
@@ -23,6 +26,8 @@ class UnitOrderTests(TestCase):
         self.assertEqual(node[3:7], (MILITARY_TRAIN, 51, 0, 4))
         with self.assertRaises(ValueError):
             encode(42, 7, ARMY_MOVE, -1, [20, 21, 22, 23, 24], [5.5, 6])
+        with self.assertRaises(ValueError):
+            encode(42, 7, ARMY_MOVE, 51, [20], [5.5, 6])
 
         def row(*args):
             return ROW.pack(MAGIC, 42, 10, *args, END)
@@ -63,6 +68,81 @@ class UnitOrderTests(TestCase):
         collector.samples.return_value = [later]
         with self.assertRaisesRegex(ActionCheckError, "不再可用"):
             validate_action(decision, view, collector, time.monotonic() + 1)
+
+    def test_herd_destination_grounds_an_offscreen_dropoff_and_keeps_arrival_evidence(self):
+        center = entity(42, "town_center", position=(40, 40, 0))
+        tree = entity(43, "wood", wood=100, position=(42.5, 39.5, 0))
+        herd = {20: dict(id=20, position=(60, 39.5, 0), food=100),
+                21: dict(id=21, position=(62, 39.5, 0), food=100)}
+        observed = replace(sample(10, center, tree), owned_livestock=herd)
+        current = replace(observed, game_s=11, view_scope="compact", entities={42: center})
+        view = SimpleNamespace(snapshot=observed, capture_size=(800, 600))
+        collector = Mock()
+        collector.samples.return_value = [current]
+        decision = parse_unit_order(dict(action="move", actors=[20, 21], target="T42"), observed)
+        verb, _ = validate_action(decision, view, collector, time.monotonic() + 1)
+        self.assertEqual(decision["point"], [42.5, 38.5])
+        self.assertEqual(PACKET.unpack(encode_command(42, 7, verb, decision))[3:12],
+                         (HERD_MOVE, 42, 2, 20, 21, -1, -1, 42500, 38500))
+        self.assertEqual(observed_effect(SimpleNamespace(snapshot=current), None, decision)["state"],
+                         "arrival_unconfirmed")
+        returned = replace(current, game_s=45, owned_livestock={
+            20: dict(herd[20], position=(42.5, 38.5, 0)),
+            21: dict(herd[21], position=(43, 40, 0)),
+        })
+        self.assertEqual(observed_effect(SimpleNamespace(snapshot=returned), None, decision)["arrived_ids"],
+                         [20, 21])
+
+    def test_herd_destination_must_name_a_finished_dropoff_that_is_still_available(self):
+        center = entity(42, "town_center")
+        mill = dict(entity(43, "mill", position=(10, 10, 0)), build_points=35, required_points=35)
+        foundation = dict(mill, id=44, build_points=10)
+        herd = {20: dict(id=20, position=(20, 20, 0), food=100)}
+        observed = replace(sample(10, center, mill, foundation), owned_livestock=herd)
+        request = dict(action="bring_livestock", actors=[20], target="M43")
+        with self.assertRaises(ActionCheckError) as blocked:
+            parse_unit_order(dict(request, target="M44"), observed)
+        self.assertEqual(blocked.exception.reason_code, "livestock_dropoff_unavailable")
+        with self.assertRaises(ActionCheckError) as ambiguous:
+            parse_unit_order(dict(request, point=[6, 6]), observed)
+        self.assertEqual(ambiguous.exception.reason_code, "ambiguous_livestock_destination")
+        decision = parse_unit_order(request, observed)
+        current = replace(observed, game_s=11, entities={42: center, 44: foundation})
+        collector = Mock()
+        collector.samples.return_value = [current]
+        view = SimpleNamespace(snapshot=observed, capture_size=(800, 600))
+        with self.assertRaises(ActionCheckError) as stale:
+            validate_action(decision, view, collector, time.monotonic() + 1)
+        self.assertEqual(stale.exception.reason_code, "livestock_dropoff_unavailable")
+
+    def test_common_move_uses_the_existing_scout_army_and_objective_paths(self):
+        scout = entity(42, "scout")
+        soldier = dict(id=43, unit="militia", position=(4, 5, 0))
+        observed = replace(sample(10, scout), military={43: soldier})
+        current = replace(observed, game_s=11)
+        view = SimpleNamespace(snapshot=observed, capture_size=(800, 600))
+        collector = Mock()
+        collector.samples.return_value = [current]
+        allowed = {("scout", None): ["scouting"], ("bring_livestock", None): ["food"],
+                   ("rally_army", None): ["army"]}
+        self.assertEqual(action_options(allowed), [
+            dict(action="move", subject="scout", tasks=["scouting"]),
+            dict(action="move", subject="livestock", tasks=["food"]),
+            dict(action="move", subject="military", tasks=["army"]),
+        ])
+        for actor, action, expected_verb, goal in (
+            (42, "scout", SCOUT_MOVE, "scouting"), (43, "rally_army", ARMY_MOVE, "army"),
+        ):
+            with self.subTest(actor=actor):
+                request = dict(action="move", actors=[actor], point=[5, 6])
+                decision = parse_unit_order(request, observed)
+                self.assertEqual(decision["action"], action)
+                self.assertEqual(matched_tasks(allowed, decision), [goal])
+                verb, _ = validate_action(decision, view, collector, time.monotonic() + 1)
+                self.assertEqual(verb, expected_verb)
+        with self.assertRaises(ActionCheckError) as mixed:
+            parse_unit_order(dict(action="move", actors=[42, 43], point=[5, 6]), observed)
+        self.assertEqual(mixed.exception.reason_code, "invalid_group")
 
     def test_live_age_availability_and_building_completion_control_orders(self):
         barracks = dict(entity(30, "barracks"), build_points=50, required_points=50)
@@ -120,9 +200,9 @@ class UnitOrderTests(TestCase):
         self.assertEqual(army_progress(dispersed, arrival)["other_trained_unit_ids"], [21])
         prompt = opening_instructions(castle_trial=True, army_trial=True)
         self.assertIn("先尽快升到城堡时代", prompt)
-        self.assertIn('"action":"bring_livestock"', prompt)
-        self.assertIn('"action":"train_military"', prompt)
-        self.assertIn('"action":"rally_army"', prompt)
+        self.assertIn('"action":"move","actors":[家畜数字ID]', prompt)
+        self.assertIn('"action":"production","operation":"train","item":"兵种名称"', prompt)
+        self.assertIn("要集结时用 move", prompt)
 
     def test_castle_army_counts_only_post_castle_orders_even_when_earlier_units_spawn_late(self):
         initial = replace(sample(1), age=1, castle_state=1)

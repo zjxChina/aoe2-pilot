@@ -20,7 +20,7 @@ def read_wait_conditions(raw, observed):
     for row in raw:
         condition = read_check(row, snapshot=observed)
         if condition is None:
-            raise ActionCheckError("invalid_wait_condition", "请使用入库、已有建筑完工、研发变化、指定村民交付或资源库存比较。")
+            raise ActionCheckError("invalid_wait_condition", "请使用入库、建筑完工、单位出生或到位、研发变化、村民停止、开采或交付、资源库存比较。")
         if "metric" in condition and condition["metric"] not in STOCK_METRICS:
             raise ActionCheckError("invalid_wait_condition", "短等待支持四种资源的库存比较。此指标可在待办的 review_if 中核对。")
         conditions.append(condition)

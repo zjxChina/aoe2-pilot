@@ -1,0 +1,48 @@
+"""Resolve model proposals using the same rules for execution and preview."""
+
+from ..actions.action_feedback import ActionCheckError
+from ..actions.action_protocol import parse_decision
+from ..actions.build_site import resolve_build_site
+from ..actions.production_orders import production_request
+from ..actions.rally import parse_rally
+from ..actions.resource_orders import resolve_gather_site
+from ..actions.unit_orders import UNIT_ACTIONS, parse_unit_order
+from ..trials.placement_feedback import placement_constraints
+
+
+def resolve_action(request, view, economy, samples, commands, sent, *, farm_failures=None,
+                   map_actions=False, castle=False, task_mode=False):
+    feudal = economy is not None
+    game_request = production_request(request) if feudal else request
+    name = game_request["action"]
+    observed = view.snapshot
+    placements = economy.placements if feudal else ()
+    construction = ()
+    if feudal and name == "build":
+        sites = economy.construction
+        placements = placement_constraints(placements, (site for site in sites if site["state"] == "sent_pending"), sent)
+        construction = placement_constraints((), sites, sent)
+        decision = resolve_build_site(request, view.targets, observed, view.capture_size, economy.work_areas, placements,
+                                      samples=samples, farm_failures=farm_failures,
+                                      resource_report=economy.allocation["resource_report"])
+    elif feudal and (name == "move" or name in UNIT_ACTIONS):
+        decision = parse_unit_order(game_request, observed)
+        name = decision["action"]
+    elif feudal and name == "set_rally":
+        decision = parse_rally(request, view)
+    else:
+        delegated = feudal and name == "gather" and request.get("site") is not None
+        resolved = resolve_gather_site(request, view, economy, commands) if delegated else game_request
+        decision = parse_decision(resolved, view.targets, map_actions=map_actions, feudal=feudal,
+                                  castle=castle or (task_mode and name == "research_castle"),
+                                  survey_sites=economy.survey_sites if feudal else (),
+                                  farm_targets=economy.farm_targets if feudal else (),
+                                  farm_states=view.farm_states, camera_steps=view.look_options)
+        if delegated:
+            decision["site"] = resolved["site"]
+    return decision, name, placements, construction
+
+
+def require_army_mode(action, *, task_mode, army):
+    if action == "rally_army" and not (army or task_mode):
+        raise ActionCheckError("military_trial_required", "移动军事单位在 first-army 模式可用。")

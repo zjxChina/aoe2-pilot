@@ -23,11 +23,13 @@ from .game_observation import owned_building_status, visible_resource_stats
 from ..actions.build_site import farm_camera_action, farm_search_options, occupied_tiles
 from ..actions.building_space import finished_dropoffs
 from ..actions.economic_research import economic_research_options
-from ..actions.map_action_checks import local_activity
+from ..actions.map_action_checks import local_activity, resource_options
 from ..actions.train_queue import cancellation_target
 from ..trials.placement_feedback import placement_history, summarize_placements
 from ..trials.records import append
 from .production import town_center_production
+from .production_queue import production_queues
+from .production_rally import production_rallies
 from .resource_ledger import food_budget, planned_building_budget, resource_comparison, resource_ledger
 from .resource_report import dropoff_comparisons, dropoff_focus, mining_survey_feedback, referenced_site
 from .resource_report import resource_report, scout_site_view
@@ -35,10 +37,13 @@ from .pending_item import pending_item_view, pending_sites
 from .staffing_balance import staffing_balance_context
 from .task_observation import task_turn_context
 from .work_area import WORK_AREAS, resource_work_area, summarize_work_areas
-from .work_continuity import build_work_reassignment, observed_reassignment, queued_gather_requests
+from .work_continuity import (
+    build_work_reassignment, observed_reassignment, queued_gather_requests, recent_resource_reassignments,
+    recent_worker_queue_requests,
+)
 from .workforce import dispatch_descriptions, recent_dispatch, resource_allocation, staffing_context
 from .workforce import work_source_status, worker_jobs, workforce_context
-from ..bridge.xs_bridge import BUILDINGS, LABELS, Snapshot, available_worker
+from ..bridge.xs_bridge import BUILDINGS, LABELS, RESOURCES, Snapshot, available_worker
 
 
 ECONOMY_WINDOW_GAME_S = 30
@@ -219,6 +224,8 @@ def describe_feudal_turn(view, samples, commands, action_failures, previous_work
         allocation["recent_gather_order"] = dispatch
     if queued := queued_gather_requests(observed, commands):
         allocation["queued_gather_requests"] = queued
+    if requested := recent_worker_queue_requests(observed, commands):
+        allocation["recent_worker_queue_requests"] = requested
     castle_phase = castle_trial and observed.age >= 1
     budget = None if post_feudal or castle_phase else food_budget(observed, economy, observed.upgrade_food)
     research_queue = None if post_feudal else feudal_queue_feedback(observed, samples, commands, castle=castle_phase)
@@ -361,7 +368,8 @@ def prepare_opening_prompt(view, context, evidence, commands, previous_error, *,
                            pending_site_review, last_model_choice, post_feudal, log, turn,
                            knowledge_plan=None, action_feedback=(), decision_reasons=(), pending_items=None,
                            pending_reviews=None, pending_feedback=(), site_review_updates=(), samples=(), castle_trial=False,
-                           army_trial=False, staffing_review=None, task_profile=None, food_facts=None):
+                           army_trial=False, staffing_review=None, task_profile=None, task_panel=None,
+                           task_green_marks=None, food_facts=None):
     """Build the same game observation for both entry points, adding lesson progress when supplied."""
     observed, capture_size = view.snapshot, view.capture_size
     descriptions, look_options, last_camera = view.descriptions, view.look_options, view.last_camera
@@ -369,7 +377,8 @@ def prepare_opening_prompt(view, context, evidence, commands, previous_error, *,
     task_prompt, task_state = "", {}
     if task_profile is not None:
         task_prompt, task_state = task_turn_context(
-            task_profile, observed, samples, production=context.production, foundations=view.foundations)
+            task_profile, observed, samples, production=context.production, foundations=view.foundations,
+            panel=task_panel, green_strikes=task_green_marks)
     stockpile_targets = task_stockpile_targets(task_state["task_progress"]) if task_state else None
     resource_stats = visible_resource_stats(observed, capture_size)
     owned_buildings = owned_building_status(observed)
@@ -384,6 +393,10 @@ def prepare_opening_prompt(view, context, evidence, commands, previous_error, *,
         staffing_review=staffing_review, turn=turn, linked=linked)
     action_summary = actions[-6:]
     report = context.allocation["resource_report"]
+    if pending_site_review and pending_site_review["building"] in RESOURCES:
+        options = resource_options(pending_site_review, report)
+        if options != pending_site_review.get("resource_options", []):
+            pending_site_review = dict(pending_site_review, resource_options=options, resource_options_game_s=observed.game_s)
     if food_facts is None:
         food_facts = food_decision_facts(observed, context)
     dropoff_resources = dropoff_focus(report, context.work_areas, pending_site_review)
@@ -412,19 +425,31 @@ def prepare_opening_prompt(view, context, evidence, commands, previous_error, *,
                                                  samples=samples, review=pending_reviews.get(ident),
                                                  linked_actions=linked_actions, jobs=view.worker_jobs,
                                                  resource_search=search)) is not None]
+    camp_state = "not_built"
+    if owned_buildings["completed"]["lumber_camp"]:
+        camp_state = "completed"
+    elif owned_buildings["under_construction"].get("lumber_camp"):
+        camp_state = "under_construction"
+    saved_reassignments = {work["action_id"] for item in pending_items.values()
+                           if "action_id" in (work := item.get("temporary_work") or {})}
     food_prompt, food_tradeoffs = food_tradeoff_context(
-        food_facts, allocation, context.production, task_state.get("task_training_progress", {}),
+        observed, food_facts, allocation, context.production, task_state.get("task_training_progress", {}),
         remaining_trends=context.food["remaining_trends"],
-        lumber_camp_cost=observed.building_cost("lumber_camp"),
+        lumber_camp_state=camp_state,
         food_goal=(stockpile_targets or {}).get("food", research_costs.get("food")),
         due_items=[item for item in item_view if "review_due_since" in item],
+        recent_reassignments=recent_resource_reassignments(commands, allocation["resources"], linked=saved_reassignments),
+        food_area=context.work_areas.get("food"),
     )
     shown_reviews = food_tradeoffs.get("due_review", {}).get("temporary_work_reviews", {})
     prompt_items = [{key: value for key, value in item.items() if key != "temporary_work_review"}
                     if item["id"] in shown_reviews else item for item in item_view]
     recent_failures = list(action_failures)
     research_options = economic_research_options(observed, commands)
-    units = {}
+    ages = ("feudal", "castle") if castle_trial else ("feudal",) if not post_feudal else ()
+    units = {"production_queues": production_queues(observed, context.production, research_options, commands, age_items=ages)}
+    if rallies := production_rallies(observed, samples, commands):
+        units["production_rallies"] = rallies
     if army_trial:
         units["military"] = military_observation(observed)
         units["army_progress"] = army_progress(evidence, observed)

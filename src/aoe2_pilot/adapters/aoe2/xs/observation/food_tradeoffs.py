@@ -2,6 +2,8 @@
 
 import json
 
+from ..actions.building_space import existing_delivery
+from ..bridge.xs_bridge import LABELS
 from .economy_knowledge import FOOD_TRANSITION_EXPERIENCE
 from .resource_report import dropoff_site_option
 from .staffing_balance import farm_build_options
@@ -11,8 +13,46 @@ RESOURCE_REVIEW_HEADING = "到期待办可用的资源操作"
 FOOD_TRADEOFF_HEADING = "食物接续、木材与出村取舍"
 
 
-def food_tradeoff_context(facts, allocation, production, training_progress, *,
-                          remaining_trends, lumber_camp_cost, food_goal, due_items):
+def livestock_dropoffs(snapshot, main_area):
+    areas = []
+    for area in (main_area, (main_area or {}).get("other_area")):
+        if not area or not (workers := area["work_sources"].get("livestock")):
+            continue
+        sheep = [snapshot.entities[ident] for ident in area["current_resource_ids"]
+                 if snapshot.entities[ident]["kind"] == "livestock" and snapshot.entities[ident]["food"] > 0]
+        if not sheep:
+            continue
+        distance, dropoffs = existing_delivery(snapshot, "food", [row["position"][:2] for row in sheep])
+        info = dict(site=area["site"], assigned_workers=workers, current_remaining=sum(row["food"] for row in sheep),
+                    nearest_completed_dropoffs=dropoffs,
+                    median_straight_tiles=None if distance is None else round(distance, 1))
+        if len(area["work_sources"]) == 1 and (delivery := area.get("confirmed_delivery")):
+            info["recent_area_delivery"] = {key: delivery[key] for key in ("id", "kind", "game_s")}
+        areas.append(info)
+    return areas
+
+
+def berry_supply_time(site, targets, trends, game_s):
+    """Project consumption only from equal sets of visible berry objects."""
+    labels = {f"{LABELS['berries']}{ident}" for ident in site.get("source_ids", ())} & targets
+    if not labels or len(labels) != site["current_target_count"]:
+        return None
+    tables = [{row["game_s"]: row["remaining"] for row in trends.get(label, {}).get("readings", ())}
+              for label in labels]
+    shared = set.intersection(*(set(table) for table in tables))
+    if len(shared) < 2:
+        return None
+    first, last = min(shared), max(shared)
+    remaining = sum(table[last] for table in tables)
+    used = sum(table[first] for table in tables) - remaining
+    if last != game_s or remaining != site["current_remaining"] or used <= 0:
+        return None
+    return round(remaining * (last - first) / used)
+
+
+def food_tradeoff_context(snapshot, facts, allocation, production, training_progress, *,
+                          remaining_trends, lumber_camp_state, food_goal, due_items,
+                          recent_reassignments=(), food_area=None):
     food = facts["food"]
     resource_report = allocation["resource_report"]
     food_report = resource_report["food"]
@@ -20,38 +60,66 @@ def food_tradeoff_context(facts, allocation, production, training_progress, *,
     open_farms = farm.pop("open_farms")
     farm["build_options"] = farm_build_options(allocation["staffing"])["farm_builds"]
     wood = facts["wood"]["stock"]
+    wood_budget = dict(stock=wood, farm=farm, lumber_camp=dict(state=lumber_camp_state))
+    lumber_camp_cost = snapshot.building_cost("lumber_camp")
+    if lumber_camp_state == "not_built":
+        wood_budget["lumber_camp"].update(wood_cost=lumber_camp_cost, wood_shortfall=max(0, lumber_camp_cost - wood))
+        wood_budget["wood_shortfall_for_farm_and_camp"] = max(0, farm["wood_cost"] + lumber_camp_cost - wood)
+    if not snapshot.records("mill"):
+        mill_cost = snapshot.building_cost("mill")
+        wood_budget["mill"] = dict(wood_cost=mill_cost, wood_shortfall=max(0, mill_cost - wood))
+        if lumber_camp_state == "not_built":
+            total = mill_cost + lumber_camp_cost
+            wood_budget["mill_and_lumber_camp"] = dict(total_wood=total, wood_shortfall=max(0, total - wood))
     next_villager_cost = production["villager_food_cost"]
     sources = {kind: dict(reading) for kind, reading in food["current_work_by_source"].items()}
     if "farm" in sources:
         sources["farm"].pop("remaining_by_target")
 
-    unconfirmed_sites = [site for site in food_report["sites"] if site["current_target_count"] == 0]
+    berry_sites = [site for site in food_report["sites"] if site["resource_kind"] == "berries"]
+    berry_targets = {target["target"] for target in food_report["ordinary_targets"]
+                     if target["kind"] == "berries"}
+    visible_berry_sites = [dict(
+        site=site["site"], build_anchor=site["build_anchor"], current_target_count=site["current_target_count"],
+        current_remaining=site["current_remaining"], nearest_dropoff=site.get("nearest_dropoff"),
+        estimated_game_s_at_observed_rate=berry_supply_time(site, berry_targets, remaining_trends, snapshot.game_s),
+    ) for site in berry_sites if site.get("build_anchor")]
     berry_rechecks = [dict(dropoff_site_option(site), state=site["state"], current_remaining=None)
-                     for site in unconfirmed_sites if site["resource_kind"] == "berries"
-                     and (site.get("last_seen_remaining") or 0) > 0
-                     and not (due_items and site.get("camera_action"))]
+                     for site in berry_sites if site["current_target_count"] == 0
+                     and (site.get("camera_action") or (site.get("last_seen_remaining") or 0) > 0)]
+    sheep_delivery = livestock_dropoffs(snapshot, food_area)
     tradeoffs = dict(
         food=dict(stock=food["stock"], stock_goal=food_goal, observed_income_by_source=food["observed_income_by_source"],
                   observed_spending=food["observed_spending"], window_game_s=facts["window_game_s"],
                   current_sources=sources, gather_targets=food_report["ordinary_targets"],
-                  remaining_trends=remaining_trends, berry_rechecks=berry_rechecks, open_farms=open_farms,
+                  remaining_trends=remaining_trends,
+                  **({"livestock_dropoffs": sheep_delivery} if sheep_delivery else {}),
+                  visible_berry_sites=visible_berry_sites,
+                  berry_rechecks=berry_rechecks, open_farms=open_farms,
                   hunt_with_retaliation_risk=food_report["hunt_with_retaliation_risk"]),
         idle_worker_ids=facts["idle_worker_ids"],
-        wood=dict(stock=wood, farm=farm, lumber_camp=dict(wood_cost=lumber_camp_cost,
-                                                         wood_shortfall=max(0, lumber_camp_cost - wood)),
-                  wood_shortfall_for_farm_and_camp=max(0, farm["wood_cost"] + lumber_camp_cost - wood)),
+        wood=wood_budget,
         training=dict(villager_food_cost=next_villager_cost, food_after_one=food["stock"] - next_villager_cost,
                       accepted_pending_births_at_least=facts["pending_births_at_least"],
                       task_births=training_progress, population_room=production["population_room"]),
     )
+    if recent_reassignments:
+        tradeoffs["recent_reassignments"] = recent_reassignments
+    reassign_note = ("可用 temporary_work.action_id 把 recent_reassignments 中已受理的改派关联到待办，"
+                     "回查条件由你用 review_if 填写。" if recent_reassignments else "")
     lookup = dict(action="consult_knowledge", question="当前要比较的食物或出村问题",
                   cards=[FOOD_TRANSITION_EXPERIENCE])
     prompt = (f"{FOOD_TRADEOFF_HEADING}\n" + json.dumps(tradeoffs, ensure_ascii=False, separators=(",", ":"))
               + "\nremaining_trends 按同一目标列出近期实测余量，unknown 表示样本不足或本轮余量不可见。"
+              "磨坊服务区比较。livestock_dropoffs 给出当前羊区的余量、已有交粮点和直线格数，"
+              "其中 recent_area_delivery 为已观察交粮。visible_berry_sites 给出可接续的果区、可采余量和最近交粮点（直线距离）。"
+              "estimated_game_s_at_observed_rate 是按同一批果丛近期消耗估计的剩余游戏秒数，null 为暂无可估算的消耗。"
+              "暂时没有可采浆果时，可用 berry_rechecks 里提供的 camera_action 回看，派工用回看后的编号。"
+              "mill_and_lumber_camp 给出若同时新建磨坊和伐木场的总木耗及当前缺口。"
               "open_farms 是本轮确认可接手的空田。build_options 是可尝试的新田选址，建造者由你选。"
               "结合采食来源、木材和队列决定取舍。若把食物接续或开田延到后面，"
-              "用 pending_items 记下下一步和 review_if。这轮若先临时改派，可在同一待办用 temporary_work 和 action_step 留下那批人。"
-              "可选经验卡《开局食物接续与留粮经验》。如需查阅，可提交 "
+              "用 pending_items 记下下一步和 review_if。临时改派可在同一待办写 temporary_work，由派工回执提供实际人选。"
+              + reassign_note + "可选经验卡《开局食物接续与留粮经验》。如需查阅，可提交 "
               + json.dumps(lookup, ensure_ascii=False, separators=(",", ":")) + "。\n")
     if due_items:
         current_targets = {stock: [tag for tag in balance["current_targets"]
@@ -63,20 +131,22 @@ def food_tradeoff_context(facts, allocation, production, training_progress, *,
             recheck_actions=[dict(camera_action=site["camera_action"], kind=site["resource_kind"],
                                   last_seen_remaining=site.get("last_seen_remaining"), current_remaining=None)
                              for report in resource_report.values() for site in report["sites"]
-                             if site["current_target_count"] == 0 and site.get("camera_action")],
+                             if site["resource_kind"] != "berries" and site["current_target_count"] == 0
+                             and site.get("camera_action")],
         )
         temporary_reviews = {item["id"]: jobs for item in due_items
                              if (jobs := item.get("temporary_work_review")) and "food_options" in jobs}
         staffing_note = ""
         if temporary_reviews:
             review["temporary_work_reviews"] = temporary_reviews
-            staffing_note = ("temporary_work_reviews 按待办编号列出临时派工者的当前岗位、空田、新田和待出生人数。"
+            staffing_note = ("temporary_work_reviews 按待办编号列出临时派工者的当前岗位、空田、新田、剩余木材和待出生人数。"
                              "可据此比较调现有的人、用空闲的人、等新人或回看其他食物。")
         tradeoffs["due_review"] = review
         availability = ("从 current_targets 取本轮可派工编号。" if any(current_targets.values())
                         else "本轮没有可直接派工的资源编号。")
         prompt = (f"{RESOURCE_REVIEW_HEADING}\n" + json.dumps(review, ensure_ascii=False, separators=(",", ":"))
-                  + "\n" + staffing_note + availability + "回看可原样提交 camera_action，批次中把镜头放最后。"
+                  + "\n" + staffing_note + availability
+                  + "回看可原样提交 camera_action，浆果回看见下方 berry_rechecks，批次中把镜头放最后。"
                   "其中的 site 用于移动镜头。派工和资源建筑的服务区以新观察确认的可采资源为准。"
                   "你也可以评估下方的开田选项或处理其他工作。\n" + prompt)
     return prompt, tradeoffs

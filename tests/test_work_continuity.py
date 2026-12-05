@@ -19,6 +19,7 @@ from aoe2_pilot.adapters.aoe2.xs.observation.economy_knowledge import FOOD_TRANS
 from aoe2_pilot.adapters.aoe2.xs.observation.farm_work import farm_assignments
 from aoe2_pilot.adapters.aoe2.xs.observation.food_tradeoffs import FOOD_TRADEOFF_HEADING
 from aoe2_pilot.adapters.aoe2.xs.observation.pending_item import pending_item_view, update_pending_items
+from aoe2_pilot.adapters.aoe2.xs.observation.task_observation import read_task_panel
 from aoe2_pilot.adapters.aoe2.xs.observation.turn_observation import (
     describe_feudal_turn, food_decision_facts, observe_turn, prepare_opening_prompt,
 )
@@ -79,12 +80,14 @@ class WorkContinuityTests(unittest.TestCase):
         view = observe_turn(current, Image.new("RGB", (1616, 909)), history, (), commands,
                             feudal_trial=True, map_actions=True)
         context = describe_feudal_turn(view, history, commands, (), {}, None, post_feudal=False)
+        panel = read_task_panel(EARLY_ECONOMY, dict(screen_tasks=[dict(text="已训练 19/21 个村民。", checked=False)]),
+                                prior.game_s)
         with TemporaryDirectory() as tmp:
             log = Path(tmp) / "actions.jsonl"
             prompt, _, cards = prepare_opening_prompt(
                 view, context, {}, commands, None, action_failures=(), auto_scout_result=None,
                 resource_views=(), pending_site_review=None, last_model_choice=None, post_feudal=False,
-                log=log, turn=3, task_profile=EARLY_ECONOMY, samples=history,
+                log=log, turn=3, task_profile=EARLY_ECONOMY, task_panel=panel, samples=history,
             )
             recorded = json.loads(log.read_text(encoding="utf-8"))["food_tradeoffs"]
 
@@ -110,6 +113,28 @@ class WorkContinuityTests(unittest.TestCase):
         self.assertIn("review_if", lines[heading + 2])
         self.assertNotIn(FOOD_TRANSITION_EXPERIENCE, cards)
         self.assertNotIn(load_economy_knowledge()[FOOD_TRANSITION_EXPERIENCE], prompt)
+
+    def test_food_tradeoff_excludes_a_lumber_camp_that_already_has_a_foundation(self):
+        center = entity(40, "town_center", position=(35, 35, 0))
+        worker = entity(11, position=(35, 36, 0))
+        for points, state in ((15, "under_construction"), (35, "completed")):
+            with self.subTest(state=state):
+                camp = dict(entity(51, "lumber_camp", position=(29, 32, 0)), build_points=points,
+                            required_points=35, hit_points=200, max_hit_points=600)
+                snapshot = replace(sample(110, center, worker, camp, wood=95, food=160),
+                                   farm_available=True, camera=(35, 35, 0), age=0)
+                view = observe_turn(snapshot, Image.new("RGB", (1616, 909)), (), (), (),
+                                    feudal_trial=True, map_actions=True)
+                context = describe_feudal_turn(view, (), (), (), {}, None, post_feudal=False)
+                with TemporaryDirectory() as tmp:
+                    log = Path(tmp) / "actions.jsonl"
+                    prepare_opening_prompt(view, context, {}, (), None, action_failures=(), auto_scout_result=None,
+                                           resource_views=(), pending_site_review=None, last_model_choice=None,
+                                           post_feudal=False, log=log, turn=3, task_profile=EARLY_ECONOMY)
+                    budget = json.loads(log.read_text(encoding="utf-8"))["food_tradeoffs"]["wood"]
+                self.assertEqual(budget["lumber_camp"], {"state": state})
+                self.assertNotIn("wood_shortfall_for_farm_and_camp", budget)
+                self.assertEqual(budget["farm"]["wood_after_one_if_built"], 35)
 
     def test_turn_observation_shows_current_jobs_and_conservative_returning_source(self):
         field = farm(30)

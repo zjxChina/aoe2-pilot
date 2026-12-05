@@ -2,14 +2,14 @@
 
 from dataclasses import dataclass
 
-from ..actions.action_feedback import action_outcome
+from ..actions.action_feedback import ActionCheckError, action_outcome
 from ..actions.action_protocol import action_id, require_decision_action
 from ..actions.unit_orders import UNIT_ACTIONS
 
 
 MAX_BATCH_ACTIONS = 3
 BATCH_ACTIONS = {"gather", "assign_farm", "build", "continue_build", "train", "research_feudal", "research_castle", "research",
-                 "scout", "camera", *UNIT_ACTIONS}
+                 "move", "scout", "camera", "set_rally", "production", *UNIT_ACTIONS}
 OPENING_ACTIONS = BATCH_ACTIONS | {"auto_scout", "cancel_villager", "observe"}
 
 
@@ -20,11 +20,54 @@ class StepResult:
     boundary: str | None = None
 
 
+def is_farm_group(request):
+    actors = request.get("actors")
+    return (request["action"] == "build" and request.get("building") == "farm"
+            and isinstance(actors, list) and len(actors) > 1)
+
+
+def run_farm_group(request, group_id, limit, execute):
+    """Expand one delegated farm per specified worker within the turn's existing command budget."""
+    actors = request["actors"]
+    if request.get("queue"):
+        raise ActionCheckError("invalid_worker_queue", "批量开田每人独立下令。追加一块田时只指定一名村民。")
+    if request.get("site") is None or request.get("point") is not None or request.get("resource_id") is not None:
+        raise ActionCheckError("farm_group_needs_dropoff", "连续开田请用 site 指定同一个交粮点。手选田位可逐条提交。")
+    if any(type(actor) is not int for actor in actors) or len(set(actors)) != len(actors):
+        raise ActionCheckError("invalid_farm_group_workers", "连续开田请为每块田指定不同的村民数字 ID。")
+
+    results = []
+    boundary = None
+    for index, actor in enumerate(actors, 1):
+        ident = f"{group_id}.{index}"
+        if boundary:
+            outcome = StepResult("not_attempted", boundary)
+        elif index > limit:
+            outcome = StepResult("not_sent", "batch_budget_exceeded")
+        else:
+            outcome = execute(dict(request, actors=[actor]), ident)
+            boundary = outcome.boundary
+        results.append(dict(action_id=ident, actor=actor, status=outcome.status, reason_code=outcome.reason_code))
+
+    statuses = {row["status"] for row in results}
+    if "unknown" in statuses:
+        status = "unknown"
+    elif statuses == {"accepted"}:
+        status = "accepted"
+    elif "accepted" in statuses:
+        status = "partial"
+    elif "rejected" in statuses:
+        status = "rejected"
+    else:
+        status = "not_sent"
+    return StepResult(status, f"farm_group_{status}", boundary), results
+
+
 def decision_actions(answer, *, allow_batch=False):
     """Split a decision into this turn's actions and proposals beyond its budget."""
     action = require_decision_action(answer)
     if "queue" in answer:
-        raise ValueError("queue:true 应写在批次中追加的采集动作上。")
+        raise ValueError("queue:true 应写在批次中追加的村民动作上。")
     if action != "batch":
         if "depends_on" in answer:
             raise ValueError("depends_on 只能用于批次内的动作。")
@@ -45,6 +88,8 @@ def batch_dependencies(request, index, count):
     name = require_decision_action(request)
     if name not in BATCH_ACTIONS:
         raise ValueError(f"动作 {name} 不能放在批次中，请单独提交可用动作。")
+    if name == "production" and request.get("operation") == "cancel":
+        raise ValueError("取消生产队列会操作游戏面板，请单独提交。")
     if name == "camera" and index != count:
         raise ValueError("camera 必须放在本轮排定动作的最后。请把需要新视野的动作留在待办。")
     dependencies = request.get("depends_on", [])
@@ -52,10 +97,10 @@ def batch_dependencies(request, index, count):
             or any(type(step) is not int or not 1 <= step < index for step in dependencies)
             or len(set(dependencies)) != len(dependencies)):
         raise ValueError("depends_on 必须是本批前序动作的不重复序号列表，从 1 开始。")
-    if "queue" in request and (name != "gather" or type(request["queue"]) is not bool):
-        raise ValueError("只有 gather 可用布尔值 queue 来追加游戏内指令。")
+    if "queue" in request and (name not in ("move", "worker_move", "gather", "build") or type(request["queue"]) is not bool):
+        raise ValueError("村民移动、采集和建造可用布尔值 queue 来追加游戏内指令。")
     if request.get("queue") and len(dependencies) != 1:
-        raise ValueError("追加采集须用 depends_on 指定本批前面的一项建造。")
+        raise ValueError("追加动作须用 depends_on 指定本批同一村民的前一项安排。")
     return dependencies
 
 

@@ -69,7 +69,7 @@ def dropoff_distance_text(group):
     return f"{distance}。"
 
 
-def site_options_text(options):
+def site_options_text(options, *, current_view=False):
     lines = []
     for option in options:
         count = option.get("known_resources", option.get("bushes_seen"))
@@ -83,13 +83,13 @@ def site_options_text(options):
         current = option.get("build_anchor")
         if current and option.get("current_target_count") is not None:
             quantity = option.get("current_remaining")
-            observed = f"记录时确认 {option['current_target_count']} 个"
+            observed = f"{'当前' if current_view else '记录时'}确认 {option['current_target_count']} 个"
             if quantity is not None:
                 observed += f"、可见余量 {quantity:g}"
             prior += "，" + observed
         if (dropoff := option.get("nearest_dropoff")) and (tiles := dropoff.get("straight_tiles")) is not None:
             prior += f"，资源区到已知交付点 {dropoff['kind']} {dropoff['id']} 约 {tiles:g} 格直线距离"
-        control = f"记录时可用 resource_id {current}" if current else ""
+        control = f"{'当前' if current_view else '记录时'}可用 resource_id {current}" if current else ""
         if option.get("camera_action"):
             if not current and not option.get("current_target_count"):
                 prior += "，当前可采编号和余量待确认"
@@ -121,7 +121,9 @@ def site_review_feedback(review):
     elif building in RESOURCES:
         lines.append("这个落点的拟服务资源仍待确认。")
     if options := review.get("resource_options"):
-        lines.append("其他已知资源区。\n" + site_options_text(options))
+        current_view = "resource_options_game_s" in review
+        label = f"根据游戏 {review['resource_options_game_s']} 秒的观察更新的其他资源区。" if current_view else "其他已知资源区。"
+        lines.append(label + "\n" + site_options_text(options, current_view=current_view))
     elif sites := review.get("other_forest_sites"):
         lines.append("旧记录可回查的林区有 " + "、".join(sites) + "。")
     if review.get("observed_game_s") is not None:

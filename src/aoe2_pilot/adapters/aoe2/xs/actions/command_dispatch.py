@@ -10,18 +10,22 @@ from ..observation.work_continuity import accepted_reassignment
 from .action_feedback import ActionCheckError
 from .economic_research import validate_economic_research
 from .map_action_checks import REJECTIONS, check_villager_travel, require_available_worker
+from .worker_queue import bind_worker_queue
 from ..trials.records import append
 from ..bridge.transport import publish
 from ..bridge.xs_bridge import ACCEPTED_CODES, MAP_RESOURCES, command_verb, encode_command, receipt_matches
-from ..trials.build_evidence import construction_workers, unfinished_building
-from ..trials.placement_feedback import tile
+from ..trials.build_evidence import unfinished_building
 
 
 ACCEPTED_FEEDBACK = {
     "train": ("training_accepted", "awaiting_birth_observation", "游戏接受训练请求，等待后续出生证据。"),
     "gather": ("gather_accepted", "awaiting_gather_observation", "XS 接受派工，等待核对村民当前目标。"),
     "queued_gather": ("queued_gather_attempted", "awaiting_queued_work",
-                      "XS 已请求追加采集，等待完工后观察村民是否接手。"),
+                      "XS 已请求追加采集，等待前序结束后观察村民是否接手。"),
+    "worker_move": ("worker_move_attempted", "awaiting_group_arrival", "XS 已下达村民移动，等待位置证据。"),
+    "stop": ("worker_stop_attempted", "awaiting_worker_stop", "XS 已对指定村民下达停止，等待状态证据。"),
+    "queued_worker_move": ("queued_worker_move_attempted", "awaiting_queued_movement", "XS 已追加移动，等待村民到达。"),
+    "queued_build": ("queued_build_attempted", "awaiting_foundation_observation", "XS 已追加建造，等待核对地基和施工。"),
     "build": ("build_attempted", "awaiting_foundation_observation", "XS 已尝试下达建造，游戏是否落下地基仍待观察。"),
     "continue_build": ("foundation_work_attempted", "awaiting_construction_observation", "XS 已向已有地基下达工作命令，等待施工证据。"),
     "research_feudal": ("research_accepted", "awaiting_research_observation", "游戏接受研发请求，等待队列和研发进度。"),
@@ -32,6 +36,7 @@ ACCEPTED_FEEDBACK = {
     "train_military": ("military_training_accepted", "awaiting_military_birth", "游戏接受军事训练，等待出生证据。"),
     "bring_livestock": ("herd_move_attempted", "awaiting_group_arrival", "XS 已下达家畜移动命令，等待位置证据。"),
     "rally_army": ("army_move_attempted", "awaiting_group_arrival", "XS 已下达部队集结命令，等待位置证据。"),
+    "set_rally": ("rally_accepted", "awaiting_rally_readback", "游戏接受集结点设置，等待读回以及新单位后续行为。"),
 }
 
 
@@ -62,7 +67,7 @@ def record_action_failure(failures, log, turn, game_s, decision, status, reason,
     append(log, dict(turn=turn, event="action_failure", **failure))
 
 
-def command_from(decision, observed, current, *, queued_build=None):
+def command_from(decision, observed, current, *, queue_predecessor=None):
     if decision["action"] == "observe":
         return None
     target = current.entities.get(decision["target"])
@@ -108,14 +113,8 @@ def command_from(decision, observed, current, *, queued_build=None):
     if target["kind"] == "farm":
         validate_farm_gather(target["id"], decision["actors"], current, observed)
     if decision.get("queue"):
-        ident = construction_workers(current).get(decision["actors"][0])
-        foundation = current.entities.get(ident, {})
-        if (queued_build is None or current.game_s < queued_build["game_s"]
-                or foundation.get("kind") != queued_build["building"] or not unfinished_building(foundation)
-                or tile(foundation["position"]) != tile(queued_build["point"])):
-            raise ActionCheckError("queue_construction_unconfirmed", "尚未确认这名村民正在执行所关联的建造，采集追加未发送。")
-        decision.update(queue_after=queued_build["action_id"], queue_foundation_id=ident)
-        check_villager_travel(decision, current, target["position"], start=foundation["position"])
+        origin = bind_worker_queue(decision, current, queue_predecessor)
+        check_villager_travel(decision, current, target["position"], start=origin)
         return command_verb("gather", queue=True)
     reassign = decision.get("reassign", False)
     for actor in decision["actors"]:
@@ -127,6 +126,8 @@ def command_from(decision, observed, current, *, queued_build=None):
 def resource_to_recheck(decision, observed):
     if decision["action"] == "build":
         return decision["resource_id"]
+    if decision["action"] == "set_rally":
+        return decision.get("rally_target")
     target = decision.get("target")
     if observed.entities.get(target, {}).get("kind") in MAP_RESOURCES:
         return target
@@ -165,11 +166,18 @@ def acknowledged_command(decision, receipt_frame, turn, commands, *, work_reassi
             receipt["code"], "XS 未接受该续建请求。")
     if not accepted and action == "train_military":
         rejected_reason = "游戏未接受军事训练，请核对建筑、兵种、队列和库存。"
-    if not accepted and action in ("bring_livestock", "rally_army"):
+    if not accepted and action in ("bring_livestock", "rally_army", "worker_move"):
         rejected_reason = "XS 未能下达移动，请核对单位列表和当前视野。"
+    if not accepted and action == "stop":
+        rejected_reason = "XS 未能向指定村民下达停止。"
+    if not accepted and decision.get("queue") and receipt["code"] == 19:
+        rejected_reason = "XS 未能复核村民或关联的施工地基，追加指令未接受。"
+    if not accepted and action == "set_rally":
+        rejected_reason = {22: "所选生产建筑已不可用。", 23: "游戏未接受这个集结目标。"}.get(
+            receipt["code"], "监听未接受集结点请求。请核对模组版本和当前视野。")
     if receipt["code"] == 3 and action == "gather":
         rejected_reason = "XS 未接受这批派工。资源目标或至少一名村民未通过检查，具体原因未知。"
-    receipt_action = "queued_gather" if decision.get("queue") else action
+    receipt_action = f"queued_{action}" if decision.get("queue") else action
     reason_code, awaiting, message = (ACCEPTED_FEEDBACK[receipt_action] if accepted else
                                       ("training_rejected" if action == "train" else "xs_rejected", None, rejected_reason))
     command["reason_code"] = reason_code

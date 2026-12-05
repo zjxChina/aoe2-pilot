@@ -22,7 +22,8 @@ FOOD_CONTINUITY_GUIDE = (
     "趁羊或浆果还在产粮，可在 pending_items 里记下你选的接续来源和下一步。已知地点可填 site，回查条件由你写入 review_if。"
     "已有同一安排时沿用待办编号更新。你可以维持现有采食，同时决定是否准备另一处食物或开田。"
     "owned_livestock 是可移动的己方活家畜。straight_tiles 是到最近已完工交粮点的直线格数。"
-    "按 livestock_dropoffs 选目的区域，镜头在外时可回看。可结合现有食物余量，提前比较接羊、继续采集和新开田。"
+    "赶家畜用 move，target 可直接用 livestock_dropoffs 的编号，交粮点在画面外也可以下令。"
+    "可结合现有食物余量，提前比较接羊、继续采集和新开田。"
     "food_recovery_options 并列显示当前食物、可造田的位置和旧浆果点的回查。"
     "berry_rechecks 的 last_seen_remaining 是上次观测余量，current_remaining 为 null 表示本轮余量未知。"
     "farm_builds 是可委托选址的建造参数，仍须自行选择一名村民；reassign_worker_ids 按当前岗位列出，"
@@ -156,23 +157,33 @@ def scout_berry_sites(snapshot, samples, full_views, actionable, camera_steps):
     return sites
 
 
-def scout_berry_review(snapshot, commands, actionable):
-    """Report the result of inspecting a remembered sighting in the current full view."""
-    order = next((item for item in reversed(commands)
-                  if item["action"] == "camera" and item["game_s"] <= snapshot.game_s), None)
-    if order is None or snapshot.view_scope not in ("full", "legacy"):
+def scout_berry_review(snapshot, commands, actionable, full_views):
+    """Keep the last inconclusive berry check available after the camera leaves."""
+    if snapshot.view_scope not in ("full", "legacy"):
         return None
-    destination = order.get("site_destination") or {}
-    site = destination.get("site", order.get("site")) or ""
-    point = destination.get("tile", order.get("point"))
-    if (not (site.startswith("berries-") or (site.startswith("S") and site[1:].isdecimal()))
-            or point is None or dist(point, snapshot.camera[:2]) > SITE_REVIEW_TILES):
+    for order in reversed(commands):
+        if order["action"] != "camera" or order["game_s"] > snapshot.game_s:
+            continue
+        destination = order.get("site_destination") or {}
+        site = destination.get("site", order.get("site")) or ""
+        point = destination.get("tile", order.get("point"))
+        if point is not None and (site.startswith("berries-") or (site.startswith("S") and site[1:].isdecimal())):
+            break
+    else:
         return None
-    berries = snapshot.records("berries").values()
-    targets = sorted(row["id"] for row in berries if row["id"] in actionable and row["food"] > 0
+    checked = next((view for view in reversed(full_views) if view.game_s >= order["game_s"]
+                    and dist(point, view.camera[:2]) <= SITE_REVIEW_TILES), None)
+    if checked is None:
+        return None
+    targets = sorted(row["id"] for row in snapshot.records("berries").values()
+                     if row["id"] in actionable and row["food"] > 0
                      and dist(point, row["position"][:2]) <= 5)
-    return dict(site=site, tile=point, viewed_game_s=snapshot.game_s, target_ids=targets,
-                state="targets_visible" if targets else "no_current_target")
+    centered = checked is snapshot
+    if not centered and not targets and any(dist(point, row["position"][:2]) <= 5
+                                            for row in checked.records("berries").values()):
+        return None  # The earlier view already resolved the question about visibility.
+    return dict(site=site, tile=point, viewed_game_s=checked.game_s, currently_centered=centered,
+                target_ids=targets, state="targets_visible" if targets else "no_current_target")
 
 
 def scout_food_observation(snapshot, commands, full_views):
@@ -256,7 +267,7 @@ def food_context(snapshot, samples, commands, actionable, *, camera_steps=None):
                                   observed_delivery_game_s=delivery["game_s"] if delivery else None),
                 berry_sites=berry_sites(last_seen, snapshot, current_food_targets),
                 scout_berry_sites=scout_berry_sites(snapshot, through_now, full_views, current_food_targets, camera_steps),
-                scout_berry_review=scout_berry_review(snapshot, commands, current_food_targets),
+                scout_berry_review=scout_berry_review(snapshot, commands, current_food_targets, full_views),
                 last_scout=scout_food_observation(snapshot, commands, full_views))
 
 

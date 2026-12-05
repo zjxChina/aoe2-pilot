@@ -1,9 +1,10 @@
 """Read-only window capture: matching, validation, failure modes and cleanup."""
 
+import ctypes
 from dataclasses import replace
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from aoe2_pilot.adapters.windows.capture import (
     CaptureError,
@@ -12,32 +13,90 @@ from aoe2_pilot.adapters.windows.capture import (
     WindowCapture,
     WindowInfo,
     WindowSpec,
+    _process_basename,
 )
 from aoe2_pilot.core.clock import ManualClock
 
 
 class Win32WindowEnumerationTests(unittest.TestCase):
-    def test_invalid_geometry_on_another_window_does_not_block_the_game(self):
-        rectangles = {1: (0, 0, 1152, -7), 2: (0, 0, 1920, 1080)}
+    def test_title_lookup_only_queries_the_matching_window_after_enumeration(self):
+        events = []
 
         def enum_windows(visit, extra):
-            for handle in rectangles:
+            for handle in (1, 2):
                 self.assertTrue(visit(handle, extra))
+            events.append("enumerated")
+
+        def process_name(pid):
+            events.append(pid)
+            return "aoe2de_s.exe"
 
         gui = SimpleNamespace(
             GetForegroundWindow=lambda: 2,
             GetWindowText=lambda handle: "Unrelated window" if handle == 1 else "AoE2:DE",
-            GetClientRect=rectangles.__getitem__,
+            GetClientRect=Mock(return_value=(0, 0, 1920, 1080)),
             ClientToScreen=lambda _, point: point,
             IsWindowVisible=lambda _: True,
             IsIconic=lambda _: False,
             EnumWindows=enum_windows,
         )
         process = SimpleNamespace(GetWindowThreadProcessId=lambda handle: (0, handle))
-        with patch.dict("sys.modules", win32gui=gui, win32process=process), \
-                patch("aoe2_pilot.adapters.windows.capture._process_basename", return_value="aoe2de_s.exe"):
-            game = WindowCapture(Win32CaptureBackend(), ManualClock()).resolve(WindowSpec(handle=2))
+        with (
+            patch.dict("sys.modules", win32gui=gui, win32process=process),
+            patch("aoe2_pilot.adapters.windows.capture._process_basename", side_effect=process_name),
+        ):
+            game = WindowCapture(Win32CaptureBackend(), ManualClock()).resolve(WindowSpec(title="AoE2:DE"))
+        gui.GetClientRect.assert_called_once_with(2)
+        self.assertEqual(events, ["enumerated", 2])
         self.assertEqual(game.client_size, (1920, 1080))
+
+    def test_handle_lookup_skips_enumeration_and_rejects_disappeared_windows(self):
+        gui = SimpleNamespace(
+            IsWindow=Mock(return_value=True),
+            GetAncestor=lambda handle, _: handle,
+            GetForegroundWindow=lambda: 2,
+            GetWindowText=lambda _: "AoE2:DE",
+            GetClientRect=lambda _: (0, 0, 1920, 1080),
+            ClientToScreen=lambda _, point: point,
+            IsWindowVisible=lambda _: True,
+            IsIconic=lambda _: False,
+            EnumWindows=Mock(),
+        )
+        process = SimpleNamespace(GetWindowThreadProcessId=lambda handle: (0, 1234))
+        capture = WindowCapture(Win32CaptureBackend(), ManualClock())
+        spec = WindowSpec(handle=2)
+        with (
+            patch.dict("sys.modules", win32gui=gui, win32process=process),
+            patch("aoe2_pilot.adapters.windows.capture._process_basename", return_value="aoe2de_s.exe") as basename,
+        ):
+            window = capture.resolve(spec)
+            self.assertEqual((window.process_id, window.process), (1234, "aoe2de_s.exe"))
+            gui.IsWindow.return_value = False
+            with self.assertRaises(CaptureError) as error:
+                capture.resolve(spec)
+        self.assertEqual(error.exception.reason, "window_not_found")
+        gui.EnumWindows.assert_not_called()
+        basename.assert_called_once_with(1234)
+
+    def test_process_image_query_releases_the_handle_on_success_and_failure(self):
+        def query(_handle, _flags, buffer, _length):
+            buffer.value = r"C:\游戏\AoE2DE_s.exe"
+            return 1
+
+        native = Mock(side_effect=query)
+        kernel = SimpleNamespace(QueryFullProcessImageNameW=native)
+        api = SimpleNamespace(OpenProcess=Mock(return_value=42), CloseHandle=Mock())
+        constants = SimpleNamespace(PROCESS_QUERY_LIMITED_INFORMATION=0x1000)
+        with (
+            patch.object(ctypes, "windll", SimpleNamespace(kernel32=kernel), create=True),
+            patch.dict("sys.modules", win32api=api, win32con=constants),
+        ):
+            self.assertEqual(_process_basename(1234), "aoe2de_s.exe")
+            native.side_effect = None
+            native.return_value = 0
+            self.assertEqual(_process_basename(1234), "")
+        self.assertEqual([call.args for call in api.OpenProcess.call_args_list], [(0x1000, False, 1234)] * 2)
+        self.assertEqual([call.args for call in api.CloseHandle.call_args_list], [(42,)] * 2)
 
 
 def window(
@@ -102,7 +161,7 @@ class FakeBackend:
         self.reads = 0
         self.sessions = []
 
-    def list_windows(self):
+    def list_windows(self, spec):
         self.list_calls += 1
         rows = list(self.windows)
         if self.foreground_after is not None and self.list_calls > self.foreground_after:

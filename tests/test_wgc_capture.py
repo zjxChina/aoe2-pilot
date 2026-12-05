@@ -1,5 +1,6 @@
 """Explicit WGC backend: geometry confirmation, cropping, bounded grab failures."""
 
+from dataclasses import replace
 import threading
 import time
 import unittest
@@ -127,8 +128,9 @@ class WgcServiceTests(unittest.TestCase):
         self.assertTrue(metadata["crop_applied"])
         self.assertIn("dwm_extended_frame_bounds", metadata["geometry"])
         self.assertEqual(grabber.calls, [(HANDLE, 3.0)])
-        self.assertEqual(self.resolver.calls[0][0], WindowSpec(handle=HANDLE))
-        self.assertEqual(self.resolver.calls[0][1], 2.0)
+        self.assertEqual(
+            self.resolver.calls, [(WindowSpec(handle=HANDLE), 2.0), (WindowSpec(handle=HANDLE), 0.0)]
+        )
         self.assertEqual(captured.captured_at, 5.0)
         self.assertEqual(captured.capture_seconds, 0.0)
 
@@ -213,16 +215,19 @@ class WgcServiceTests(unittest.TestCase):
                 self.assertEqual(error.exception.reason, code)
 
     def test_window_change_after_grab_is_rejected(self):
-        service = self.service(
-            windows=[window(), window(title="changed title")],
-            geometry=[
-                WgcGeometry((100, 100, 112, 110), (102, 103, 108, 108))
-            ],
-            grabber=FakeGrabber(WgcFrame(12, 10, frame_bytes(12, 10))),
-        )
-        with self.assertRaises(CaptureError) as error:
-            service.capture(WindowSpec(handle=HANDLE))
-        self.assertEqual(error.exception.reason, "window_changed")
+        before = replace(window(), process_id=1234)
+        for after in (replace(before, title="changed title"), replace(before, process_id=1235)):
+            with self.subTest(after=after):
+                service = self.service(
+                    windows=[before, after],
+                    geometry=[
+                        WgcGeometry((100, 100, 112, 110), (102, 103, 108, 108))
+                    ],
+                    grabber=FakeGrabber(WgcFrame(12, 10, frame_bytes(12, 10))),
+                )
+                with self.assertRaises(CaptureError) as error:
+                    service.capture(WindowSpec(handle=HANDLE))
+                self.assertEqual(error.exception.reason, "window_changed")
 
     def test_geometry_provider_error_is_wrapped(self):
         class BrokenGeometry:
