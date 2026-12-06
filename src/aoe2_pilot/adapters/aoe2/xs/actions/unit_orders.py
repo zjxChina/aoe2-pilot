@@ -14,6 +14,8 @@ from .worker_queue import bind_worker_queue
 GROUP_MOVES = {"bring_livestock": "owned_livestock", "rally_army": "military", "worker_move": "worker"}
 UNIT_ACTIONS = {*GROUP_MOVES, "train_military", "stop"}
 ARRIVAL_RADIUS = 2.5
+LIVESTOCK_MOTION_WINDOW_GAME_S = 5
+LIVESTOCK_MOTION_TILES = 0.1
 
 
 def military_building(snapshot, ident, kind):
@@ -51,6 +53,50 @@ def livestock_return_point(dropoff, actors, observed, current, placements):
     herd = [current.owned_livestock[actor]["position"][:2] for actor in actors]
     points = [(x + 0.5, y + 0.5) for x, y in open_edges]
     return list(min(points, key=lambda point: (sum(dist(point, tile) for tile in herd), point)))
+
+
+def active_livestock_routes(snapshot, samples, commands):
+    """Track recently issued or still moving orders from accepted commands and positions."""
+    orders = {actor: order for order in commands
+              if order["action"] == "bring_livestock" and order["game_s"] <= snapshot.game_s
+              for actor in order["actors"] if actor in snapshot.owned_livestock}
+    positions = {actor: snapshot.owned_livestock[actor]["position"][:2] for actor in orders}
+    orders = {actor: order for actor, order in orders.items() if dist(positions[actor], order["point"]) > ARRIVAL_RADIUS}
+    if not orders:
+        return {}
+    first_move = min(order["game_s"] for order in orders.values())
+    moving = set()
+    for sample in reversed(samples):
+        if sample.game_s >= snapshot.game_s:
+            continue
+        if sample.game_s < first_move:
+            break
+        for actor, order in tuple(orders.items()):
+            if sample.game_s < order["game_s"]:
+                continue
+            unit = sample.owned_livestock.get(actor)
+            if unit is None or dist(unit["position"][:2], order["point"]) <= ARRIVAL_RADIUS:
+                del orders[actor]
+            elif (snapshot.game_s - sample.game_s <= LIVESTOCK_MOTION_WINDOW_GAME_S
+                  and dist(unit["position"][:2], positions[actor]) >= LIVESTOCK_MOTION_TILES):
+                moving.add(actor)
+        if not orders:
+            break
+    return {actor: (order, "in_transit" if actor in moving else "movement_unconfirmed")
+            for actor, order in orders.items()
+            if actor in moving or snapshot.game_s - order["game_s"] <= LIVESTOCK_MOTION_WINDOW_GAME_S}
+
+
+def check_livestock_route(decision, dropoff, snapshot, samples, commands):
+    routes = active_livestock_routes(snapshot, samples, commands)
+    actors, target = decision["actors"], dropoff["id"]
+    if all(actor in routes and routes[actor][0]["target"] == target for actor in actors):
+        moving = [actor for actor in actors if routes[actor][1] == "in_transit"]
+        tag = f"{LABELS[dropoff['kind']]}{target}"
+        status = ("正在赶路" if len(moving) == len(actors)
+                  else "已下令，部分或全部位置仍待更新")
+        raise ActionCheckError("livestock_already_en_route", f"这批羊前往 {tag}，{status}，本次未重复发送。",
+                               details=dict(livestock_route=dict(actors=actors, target=tag, in_transit_ids=moving)))
 
 
 def moving_units(snapshot, action):
@@ -119,7 +165,8 @@ def parse_unit_order(request, snapshot):
     return dict(action=action, target=entity_reference(request.get("target"), snapshot.entities), actors=[], unit=unit)
 
 
-def validate_unit_order(decision, observed, current, size, *, placements=(), queue_predecessor=None):
+def validate_unit_order(decision, observed, current, size, *, placements=(), queue_predecessor=None,
+                        samples=(), commands=()):
     action = decision["action"]
     if action == "stop":
         if any(current.entities.get(actor, {}).get("kind") != "worker" for actor in decision["actors"]):
@@ -131,6 +178,7 @@ def validate_unit_order(decision, observed, current, size, *, placements=(), que
             raise ActionCheckError("group_units_unavailable", "至少一个单位已不再可用，请根据新观察重新选择。")
         if action == "bring_livestock" and decision["target"] != -1:
             dropoff = livestock_dropoff(current, decision["target"])
+            check_livestock_route(decision, dropoff, current, samples, commands)
             decision["point"] = livestock_return_point(dropoff, decision["actors"], observed, current, placements)
         elif not map_point_visible(decision["point"], observed, size):
             raise ActionCheckError("point_outside_view", "请选择当前画面中可确认的空地。")

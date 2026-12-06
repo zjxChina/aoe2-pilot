@@ -9,6 +9,7 @@ from PIL import Image
 
 from ..trials.feudal_goal import opening_tool_instructions
 from ..trials.task_mode import action_options, actions_for_tasks, task_progress, task_training_progress
+from .production import production_summary
 from .production_rally import production_rallies
 
 
@@ -108,33 +109,24 @@ def read_task_panel(profile, answer, game_s, *, green_strikes=None):
     return panel
 
 
-def villager_training_feedback(counts):
-    pending = counts["accepted_pending_birth_at_least"]
-    remaining = counts["remaining_after_accepted_orders"]
-    pending_text = "待出生人数未确认" if pending is None else f"已受理待出生至少 {pending} 名"
-    text = f"村民任务目标 {counts['target']} 名，已出生并在场 {counts['villagers_alive']} 名，{pending_text}。"
-    if remaining is None:
-        return text + "还需排几单待核对。\n"
-    if remaining:
-        return text + f"按已受理队列还需为任务排 {remaining} 单。\n"
-    if births := counts["births_still_needed"]:
-        text += f"队列已覆盖任务所需人数，还有 {births} 名等出生，为这个任务还需排 0 单。"
-    else:
-        text += "任务所需的村民已经出生，为这个任务还需排 0 单。"
-    return text + "是否为发展经济多出村，由你决定。\n"
-
-
-def task_turn_context(profile, snapshot, samples, *, production, foundations, panel=None, green_strikes=None):
-    progress = task_progress(profile, snapshot, samples, panel=panel or {})
+def task_turn_context(profile, snapshot, samples, *, production, foundations, panel=None, green_strikes=None,
+                      planned_villager_target=None, progress=None, rally_context=None):
+    if progress is None:
+        progress = task_progress(profile, snapshot, samples, panel=panel or {})
     remaining = progress["remaining_tasks"]
     training = task_training_progress(profile, production, progress)
     allowed = actions_for_tasks(profile, remaining, training_progress=training)
+    rallies = (rally_context or {}).get("production_rallies")
+    if rallies is None:
+        rallies = production_rallies(snapshot)
     goals = dict(task_progress=progress, task_training_progress=training,
-                 task_actions=action_options(allowed, foundations,
-                                             rally_kinds={row["kind"] for row in production_rallies(snapshot)}))
+                 task_actions=action_options(allowed, foundations, rally_kinds={row["kind"] for row in rallies}))
     if green_strikes is not None:
         goals["screen_green_strikes"] = green_strikes
+    visible_training = [counts for key, counts in training.items()
+                        if key in remaining or counts["remaining_after_accepted_orders"] == 0]
     lines = ("先从第 3 张图写出本帧的 screen_tasks，再选本轮动作。下方是上次任务栏读数及当前 XS 核对。\n"
-             + "".join(villager_training_feedback(counts) for key, counts in training.items() if key in remaining)
+             + production_summary(production, task_training=visible_training,
+                                  planned_villager_target=planned_villager_target, rally_context=rally_context)
              + json.dumps(goals, ensure_ascii=False) + "\n")
     return lines, goals

@@ -101,7 +101,7 @@ def batch_preview(request, view, context, samples, commands, *, turn, site_revie
                               minerals={resource: balance[resource] for resource in snapshot.minerals if resource in balance})
             try:
                 check_action_snapshot(decision, view, current, samples=samples, placements=placements,
-                                      queue_predecessor=predecessor)
+                                      queue_predecessor=predecessor, commands=commands)
             except ActionCheckError as error:
                 if error.reason_code != "queue_construction_unconfirmed":
                     raise

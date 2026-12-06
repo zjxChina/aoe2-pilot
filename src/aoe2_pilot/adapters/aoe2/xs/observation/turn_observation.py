@@ -7,34 +7,34 @@ from PIL.Image import Image
 
 from .action_evidence import action_records, observed_action_feedback
 from .construction import foundation_observation
-from ..actions.unit_orders import military_observation
+from ..actions.unit_orders import active_livestock_routes, military_observation
 from .economy_knowledge import cards_for_context, select_economy_cards
 from .farm_work import farm_assignments
 from ..trials.army_goal import army_progress
 from ..trials.feudal_goal import (
     feudal_prompt, feudal_queue_feedback, prerequisite_building_progress, prerequisite_stage, upcoming_research_costs,
 )
-from ..trials.task_mode import task_stockpile_targets
-from .food_tradeoffs import food_tradeoff_context
+from ..trials.task_mode import task_progress, task_stockpile_targets
+from .food_tradeoffs import food_tradeoff_context, new_livestock_return_options
 from .food_transition import food_context, food_continuity, food_status
 from .game_observation import build_observation, camera_result, camera_steps, encoded_image
 from .game_observation import map_point_visible, mark_failed_placements, mark_site, resource_search_context
 from .game_observation import owned_building_status, visible_resource_stats
 from ..actions.build_site import farm_camera_action, farm_search_options, occupied_tiles
-from ..actions.building_space import finished_dropoffs
+from ..actions.building_space import delivery_occupancy, edge_tiles, finished_dropoffs, footprint_bounds, nearby_dropoffs
 from ..actions.economic_research import economic_research_options
 from ..actions.map_action_checks import local_activity, resource_options
 from ..actions.train_queue import cancellation_target
 from ..trials.placement_feedback import placement_history, summarize_placements
 from ..trials.records import append
-from .production import town_center_production
+from .production import production_summary, town_center_production, villager_tasks_covered
 from .production_queue import production_queues
 from .production_rally import production_rallies
 from .resource_ledger import food_budget, planned_building_budget, resource_comparison, resource_ledger
 from .resource_report import dropoff_comparisons, dropoff_focus, mining_survey_feedback, referenced_site
 from .resource_report import resource_report, scout_site_view
-from .pending_item import keep_food_recovery_work, pending_item_view, pending_sites
-from .staffing_balance import staffing_balance_context
+from .pending_item import OPEN_STATUSES, keep_food_recovery_work, pending_item_view, pending_sites
+from .staffing_balance import staffing_balance_context, villager_job_options
 from .task_observation import task_turn_context
 from .work_area import WORK_AREAS, resource_work_area, summarize_work_areas
 from .work_continuity import (
@@ -179,7 +179,9 @@ def livestock_food_options(view):
             for ident, row in snapshot.owned_livestock.items()]
     if not herd:
         return {}
-    dropoffs = finished_dropoffs(snapshot, "food")
+    occupied = delivery_occupancy(snapshot)
+    dropoffs = [row for row in finished_dropoffs(snapshot, "food")
+                if edge_tiles(footprint_bounds(row["position"], row["kind"])) - occupied]
     destinations = []
     for row in dropoffs:
         tile = row["position"][:2]
@@ -189,9 +191,10 @@ def livestock_food_options(view):
             option["camera_action"] = camera
         destinations.append(option)
     for sheep in herd:
-        nearest = min(destinations, default=None, key=lambda row: dist(row["tile"], sheep["tile"]))
-        if nearest is not None:
-            sheep.update(nearest_dropoff=nearest["tag"], straight_tiles=round(dist(nearest["tile"], sheep["tile"]), 1))
+        nearby = nearby_dropoffs(sheep["tile"], dropoffs, occupied)
+        if nearby:
+            nearest = nearby[0]
+            sheep.update(nearest_dropoff=f"{LABELS[nearest['kind']]}{nearest['id']}", straight_tiles=nearest["straight_tiles"])
     return dict(owned_livestock=herd, livestock_dropoffs=destinations)
 
 
@@ -314,7 +317,7 @@ def prepare_model_images(view, evidence, output, *, feudal_trial, building_trial
 
 
 def economy_decision_context(view, context, samples, commands, *, research_costs, building_budget, stockpile_targets=None,
-                             action_feedback=(), decision_reasons=(), staffing_review=None, turn, linked=()):
+                             action_feedback=(), decision_reasons=(), staffing_review=None, turn, linked=(), rallies=()):
     """Use the same receipts, expense comparison and staffing review for either goal entry point."""
     planned_costs = dict(research_costs)
     if building_budget:
@@ -326,7 +329,7 @@ def economy_decision_context(view, context, samples, commands, *, research_costs
     actions = action_records(commands, feedback, decision_reasons, linked=linked, construction=context.construction,
                              game_s=view.snapshot.game_s)
     review = (staffing_review.observe(view.snapshot, allocation, context.production, actions[-6:], turn=turn, samples=samples,
-                                      jobs=view.worker_jobs)
+                                      jobs=view.worker_jobs, rallies=rallies)
               if staffing_review is not None else {})
     if staffing_review is not None and (recovery := staffing_review.food_recovery_options(allocation, view.targets)):
         allocation["food_recovery_options"] = recovery
@@ -377,35 +380,49 @@ def prepare_opening_prompt(view, context, evidence, commands, previous_error, *,
                            knowledge_plan=None, action_feedback=(), decision_reasons=(), pending_items=None,
                            pending_reviews=None, pending_feedback=(), site_review_updates=(), samples=(), castle_trial=False,
                            army_trial=False, staffing_review=None, task_profile=None, task_panel=None,
-                           task_green_marks=None, food_facts=None):
+                           task_green_marks=None, food_facts=None, previous_observation=None):
     """Build the same game observation for both entry points, adding lesson progress when supplied."""
     observed, capture_size = view.snapshot, view.capture_size
     descriptions, look_options, last_camera = view.descriptions, view.look_options, view.last_camera
+    pending_items = {} if pending_items is None else pending_items
+    villager_target = max((target for item in pending_items.values() if item["status"] in OPEN_STATUSES
+                           and (target := item.get("planned_villager_target")) is not None), default=None)
 
-    task_prompt, task_state = "", {}
-    if task_profile is not None:
-        task_prompt, task_state = task_turn_context(
-            task_profile, observed, samples, production=context.production, foundations=view.foundations,
-            panel=task_panel, green_strikes=task_green_marks)
-    stockpile_targets = task_stockpile_targets(task_state["task_progress"]) if task_state else None
+    progress = task_progress(task_profile, observed, samples, panel=task_panel or {}) if task_profile is not None else None
+    stockpile_targets = task_stockpile_targets(progress) if progress is not None else None
     resource_stats = visible_resource_stats(observed, capture_size)
     owned_buildings = owned_building_status(observed)
     research_costs = upcoming_research_costs(observed, post_feudal=post_feudal, castle_trial=castle_trial)
-    pending_items = {} if pending_items is None else pending_items
     pending_reviews = pending_reviews or {}
     building_budget = planned_building_budget(observed, pending_items.values())
-    linked = {item["last_action"]["action_id"] for item in pending_items.values() if "last_action" in item}
+    linked = {link["action_id"] for item in pending_items.values() if (link := item.get("last_action"))}
+    rallies = production_rallies(observed, samples, commands, production=context.production)
     allocation, action_feedback, actions, review = economy_decision_context(
         view, context, samples, commands, research_costs=research_costs, building_budget=building_budget,
         stockpile_targets=stockpile_targets, action_feedback=action_feedback, decision_reasons=decision_reasons,
-        staffing_review=staffing_review, turn=turn, linked=linked)
+        staffing_review=staffing_review, turn=turn, linked=linked, rallies=rallies)
     if staffing_review is not None:
         pending_items = keep_food_recovery_work(pending_items, staffing_review.food_recovery)
+    rally_context = {"production_rallies": rallies} if rallies else {}
+    if any(row["kind"] == "town_center" for row in rallies):
+        rally_context["available_villager_jobs"] = villager_job_options(allocation)
+    if rally_checks := review.pop("rally_recheck", None):
+        rally_context["rally_recheck"] = rally_checks
+    task_state = {}
+    if task_profile is not None:
+        opening_context, task_state = task_turn_context(
+            task_profile, observed, samples, production=context.production, foundations=view.foundations,
+            panel=task_panel, green_strikes=task_green_marks, planned_villager_target=villager_target,
+            progress=progress, rally_context=rally_context)
+    else:
+        opening_context = production_summary(context.production, planned_villager_target=villager_target,
+                                             rally_context=rally_context)
+    training_progress = task_state.get("task_training_progress", {})
     action_summary = actions[-6:]
     report = context.allocation["resource_report"]
     if pending_site_review and pending_site_review["building"] in RESOURCES:
-        options = resource_options(pending_site_review, report)
-        if options != pending_site_review.get("resource_options", []):
+        options = resource_options(pending_site_review, report, snapshot=observed, placements=context.placements)
+        if pending_site_review["building"] == "mill" or options != pending_site_review.get("resource_options", []):
             pending_site_review = dict(pending_site_review, resource_options=options, resource_options_game_s=observed.game_s)
     if food_facts is None:
         food_facts = food_decision_facts(observed, context)
@@ -414,8 +431,8 @@ def prepare_opening_prompt(view, context, evidence, commands, previous_error, *,
                                       resources=allocation["resources"], research_costs=research_costs,
                                       snapshot=observed)
     mine_review = mining_survey_feedback(view, report, commands)
-    search_by_action = {item["last_action"]["action_id"]: item["search_for"] for item in pending_items.values()
-                        if "search_for" in item and "last_action" in item}
+    search_by_action = {link["action_id"]: item["search_for"] for item in pending_items.values()
+                        if "search_for" in item and (link := item.get("last_action"))}
     cards = select_economy_cards(last_model_choice, search_by_action=search_by_action,
                                  dropoff_resources=dropoff_resources,
                                  research_not_ready=not post_feudal and observed.age == 0 and observed.feudal_state == 0,
@@ -430,11 +447,12 @@ def prepare_opening_prompt(view, context, evidence, commands, previous_error, *,
     descriptions = dispatch_descriptions(descriptions, context.allocation)
     search = resource_search_context(observed, descriptions, look_options, resource_views, commands=commands)
     resource_views = [*search["other_recent_views"], search["current"]]
+    training_covered = villager_tasks_covered(training_progress)
     item_view = [dict(details, id=ident) for ident, item in pending_items.items()
                  if (details := pending_item_view(item, sites, snapshot=observed, allocation=context.allocation,
                                                  samples=samples, review=pending_reviews.get(ident),
                                                  linked_actions=linked_actions, jobs=view.worker_jobs,
-                                                 resource_search=search)) is not None]
+                                                 resource_search=search, training_covered=training_covered)) is not None]
     camp_state = "not_built"
     if owned_buildings["completed"]["lumber_camp"]:
         camp_state = "completed"
@@ -442,15 +460,27 @@ def prepare_opening_prompt(view, context, evidence, commands, previous_error, *,
         camp_state = "under_construction"
     saved_reassignments = {work["action_id"] for item in pending_items.values()
                            if "action_id" in (work := item.get("temporary_work") or {})}
+    livestock_routes = active_livestock_routes(observed, samples, commands)
+    pending_moves = livestock_routes.keys()
+    livestock_returns = new_livestock_return_options(observed, previous_observation, context.food["continuity"],
+                                                      pending_moves)
+    if (recovery := review.get("food_recovery")) and (offered := recovery.pop("owned_livestock_offered_for_move", ())):
+        remaining = sorted(set(offered) - pending_moves - set(livestock_returns.get("actors", ())))
+        if remaining:
+            recovery["owned_livestock_offered_for_move"] = remaining
     food_prompt, food_tradeoffs = food_tradeoff_context(
-        observed, food_facts, allocation, context.production, task_state.get("task_training_progress", {}),
+        observed, food_facts, allocation, context.production, training_progress,
         remaining_trends=context.food["remaining_trends"],
         lumber_camp_state=camp_state,
         food_goal=(stockpile_targets or {}).get("food", research_costs.get("food")),
         due_items=[item for item in item_view if "review_due_since" in item],
         recent_reassignments=recent_resource_reassignments(commands, allocation["resources"], linked=saved_reassignments),
-        food_area=context.work_areas.get("food"),
+        food_area=context.work_areas.get("food"), livestock_returns=livestock_returns,
+        livestock_routes=livestock_routes,
     )
+    if pending_site_review and pending_site_review["building"] == "mill":
+        pending_site_review = dict(pending_site_review,
+                                   current_livestock_dropoffs=food_tradeoffs["food"].get("livestock_dropoffs", []))
     shown_reviews = food_tradeoffs.get("due_review", {}).get("temporary_work_reviews", {})
     prompt_items = [{key: value for key, value in item.items() if key != "temporary_work_review"}
                     if item["id"] in shown_reviews else item for item in item_view]
@@ -458,8 +488,6 @@ def prepare_opening_prompt(view, context, evidence, commands, previous_error, *,
     research_options = economic_research_options(observed, commands)
     ages = ("feudal", "castle") if castle_trial else ("feudal",) if not post_feudal else ()
     units = {"production_queues": production_queues(observed, context.production, research_options, commands, age_items=ages)}
-    if rallies := production_rallies(observed, samples, commands):
-        units["production_rallies"] = rallies
     if army_trial:
         units["military"] = military_observation(observed)
         units["army_progress"] = army_progress(evidence, observed)
@@ -502,7 +530,7 @@ def prepare_opening_prompt(view, context, evidence, commands, previous_error, *,
                      resource_search=search, research_queue=context.research_queue,
                      **({"economic_research": research_options} if research_options else {}),
                      owned_livestock=context.food["continuity"].get("owned_livestock", []),
-                     **units,
+                     **units, **rally_context,
                      town_center_production=context.production, farm_targets=context.farm_targets, foundations=view.foundations,
                      view_activity=context.view_activity,
                      site_review=pending_site_review, site_review_updates=site_review_updates,
@@ -510,4 +538,4 @@ def prepare_opening_prompt(view, context, evidence, commands, previous_error, *,
                      **({"staffing_review": review} if review else {}),
                      **({"staffing_review_state": staffing_review.state()} if staffing_review is not None else {}),
                      **{f"{resource}_area": context.work_areas.get(resource) for resource in WORK_AREAS}))
-    return task_prompt + food_prompt + prompt, resource_views, cards, pending_items
+    return opening_context + food_prompt + prompt, resource_views, cards, pending_items

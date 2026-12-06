@@ -121,7 +121,7 @@ class BuildTests(unittest.TestCase):
     def test_unbound_mill_can_be_confirmed_after_a_layout_review(self):
         town_center = entity(99, "town_center", position=(4, 5, 0))
         snapshot = sample(20, entity(11), town_center)
-        request = dict(action="build", building="mill", actors=[11], point=[8, 5])
+        request = dict(action="build", building="mill", actors=[11], point=[10, 5])
         sizes = (1616, 909)
         for purpose in ("prerequisite", "prebuild"):
             with self.subTest(purpose=purpose), self.assertRaises(ActionCheckError) as rejected:

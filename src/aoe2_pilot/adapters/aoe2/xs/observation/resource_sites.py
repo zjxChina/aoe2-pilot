@@ -2,11 +2,14 @@
 
 from math import dist
 
-from ..actions.building_space import finished_dropoffs
+from ..actions.building_space import delivery_occupancy, finished_dropoffs, nearby_dropoffs
 from ..bridge.xs_bridge import LABELS, MAP_RESOURCES, STOCK_BY_SOURCE
 from .game_observation import RESOURCE_QUANTITY
 from .resource_report import delivery_comparison, referenced_site, scout_site_view
 from .work_area import connected_trees
+
+
+RESOURCE_RECOVERY_FIELDS = ("camera_action", "scout_action", "scout_state", "scout_destination", "scout_waypoint")
 
 
 def find_resource_site(report, work_areas, reference):
@@ -33,16 +36,22 @@ def site_targets(site, targets):
 
 
 def site_recheck(view, site, commands):
-    action = site.get("camera_action")
-    if action is None and dist(site["tile"], view.snapshot.camera[:2]) > 4:
-        if site.get("camera_reachable") or site.get("toward") in view.look_options:
-            action = dict(action="camera", site=site["site"])
-    if action is not None:
-        return {"camera_action": action}
-    option = scout_site_view(view, site["tile"], commands) or {}
-    if scout := option.get("scout_action"):
-        option["scout_action"] = dict(action="move", actors=[scout["target"]], point=scout["point"])
-    return option
+    state = site.get("state")
+    checked_at = site.get("last_checked_game_s")
+    seen_at = (site.get("sighting_game_s") or [site.get("last_seen_game_s")])[-1]
+    new_sighting = site.get("new_sighting_after_check") or (
+        checked_at is not None and seen_at is not None and seen_at > checked_at)
+    checked_without_target = state == "centered_without_confirmed_site" or (
+        state in ("reviewed_no_current_target", "previously_seen_no_current_target") and not new_sighting)
+    if not checked_without_target:
+        if action := site.get("camera_action"):
+            return {"camera_action": action}
+        if (dist(site["tile"], view.snapshot.camera[:2]) > 4
+                and (site.get("camera_reachable") or site.get("toward") in view.look_options)):
+            return dict(camera_action=dict(action="camera", site=site["site"]))
+    if option := scout_site_view(view, site["tile"], commands):
+        return option
+    return dict(scout_state="no_available_move") if checked_without_target else {}
 
 
 def inspect_site(request, view, context, commands):
@@ -61,16 +70,15 @@ def inspect_site(request, view, context, commands):
     else:
         main = work_areas.get(resource) or {}
         sites = (*report[resource]["sites"], *(area for area in (main, main.get("other_area")) if area))
+    occupied = delivery_occupancy(view.snapshot)
+    dropoffs = finished_dropoffs(view.snapshot, resource)
     details = []
     for site in sites:
         rows = site_targets(site, view.targets)
         known = {key: site[key] for key in ("site", "tile", "resource_kind", "build_anchor", "known_resources",
                                            "state", "last_seen_remaining", "last_seen_game_s", "sighting_game_s",
                                            "last_checked_game_s") if key in site}
-        nearest = sorted(finished_dropoffs(view.snapshot, resource),
-                         key=lambda row: dist(site["tile"], row["position"][:2]))
-        destinations = [dict(id=row["id"], kind=row["kind"], straight_tiles=round(dist(site["tile"], row["position"][:2]), 1))
-                        for row in nearest[:3]]
+        destinations = nearby_dropoffs(site["tile"], dropoffs, occupied)[:3]
         if site.get("worker_ids"):
             work = [site]
         else:

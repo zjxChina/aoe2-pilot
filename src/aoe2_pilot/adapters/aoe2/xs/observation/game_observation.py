@@ -7,7 +7,7 @@ from math import dist
 from PIL import ImageDraw
 
 from ..trials.build_evidence import DROP_OFFS, STOCKS, complete
-from ..actions.building_space import footprint_bounds
+from ..actions.building_space import delivery_occupancy, finished_dropoffs, footprint_bounds, nearby_dropoffs
 from .farm_work import farm_assignments
 from ..bridge.xs_bridge import FEUDAL_BUILDINGS, LABELS, auto_scouting, idle
 
@@ -237,10 +237,9 @@ def build_observation(snapshot, image, initial, *, map_actions=False, farms=None
         dist(row["position"], snapshot.camera)
     ))
     kept = dict.fromkeys(RESOURCE_QUANTITY, 0)
-    dropoffs = []
     if map_actions:
-        dropoffs = [unit for unit in ranked if unit["kind"] == "town_center"
-                    or (unit["kind"] in {"lumber_camp", "mill", "mining_camp"} and complete(unit))]
+        dropoffs = {stock: finished_dropoffs(snapshot, stock) for stock in DROP_OFFS}
+        delivery_occupied = delivery_occupancy(snapshot)
         farms = farm_assignments(snapshot) if farms is None else farms
         draw_map_grid(draw, snapshot, image.size)
     for entity in ranked:
@@ -276,11 +275,10 @@ def build_observation(snapshot, image, initial, *, map_actions=False, farms=None
                 details["nearby_trees" if kind == "wood" else "nearby_same_resource"] = sum(
                     unit[quantity] > 0 and dist(unit["position"][:2], entity["position"][:2]) <= 6
                     for unit in snapshot.records(kind).values())
-                compatible = [(dist(site["position"][:2], entity["position"][:2]), site) for site in dropoffs
-                              if site["kind"] in DROP_OFFS[STOCKS[kind]]]
-                if compatible:
-                    distance, site = min(compatible, key=lambda pair: pair[0])
-                    details["nearest_dropoff"] = dict(id=site["id"], kind=site["kind"], tiles=round(distance, 1))
+                nearby = nearby_dropoffs(entity["position"][:2], dropoffs[STOCKS[kind]], delivery_occupied)
+                if nearby:
+                    site = nearby[0]
+                    details["nearest_dropoff"] = dict(id=site["id"], kind=site["kind"], tiles=site["straight_tiles"])
             if kind in FEUDAL_BUILDINGS:
                 details.update(points=entity["build_points"], required=entity["required_points"],
                                hp=entity["hit_points"], max_hp=entity["max_hit_points"])

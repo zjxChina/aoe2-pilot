@@ -21,7 +21,7 @@ FOOD_CONTINUITY_GUIDE = (
     "余量为 null 时，当前没有读到可靠余量。羊、浆果、狩猎和农田可以同时供粮。"
     "趁羊或浆果还在产粮，可在 pending_items 里记下你选的接续来源和下一步。已知地点可填 site，回查条件由你写入 review_if。"
     "已有同一安排时沿用待办编号更新。你可以维持现有采食，同时决定是否准备另一处食物或开田。"
-    "owned_livestock 是可移动的己方活家畜。straight_tiles 是到最近已完工交粮点的直线格数。"
+    "owned_livestock 是可移动的己方活家畜。straight_tiles 估算到最近已完工交粮点的可用交付格。"
     "赶家畜用 move，target 可直接用 livestock_dropoffs 的编号，交粮点在画面外也可以下令。"
     "可结合现有食物余量，提前比较接羊、继续采集和新开田。"
     "food_recovery_options 并列显示当前食物、可造田的位置和旧浆果点的回查。"

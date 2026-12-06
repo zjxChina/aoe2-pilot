@@ -1,17 +1,72 @@
 """Report villager orders and the population room available for births."""
 
 from bisect import bisect_left
+import json
 
 from ..bridge.xs_bridge import LABELS
 from ..trials.build_evidence import unfinished_building
 
 
+PRODUCTION_SUMMARY_HEADING = "生产摘要"
 TRAINING_QUEUE_GUIDE = (
     "出村前一起看在场村民、已受理待出生的下界、空余人口和食物开销。"
     "待出生只在实际出生后计入任务进度；null 表示缺少队列证据。"
     "pending_birth_room_shortfall_at_least 是已受理待出生人数下界超出当前空位的数量。"
     "houses_under_construction 给出住房施工点数，新增空位以完工后的游戏读数为准。"
 )
+
+
+def villager_tasks_covered(training_progress):
+    return bool(training_progress) and all(counts["remaining_after_accepted_orders"] == 0
+                                           for counts in training_progress.values())
+
+
+def planned_birth_room(production, task_training, villager_target):
+    """Project room from observed capacity and the largest applicable villager target."""
+    if not task_training and villager_target is None:
+        return ""
+    pending = production["accepted_pending_birth_at_least"]
+    task_orders = [counts["remaining_after_accepted_orders"] for counts in task_training]
+    plan = "额外出村计划未声明。" if villager_target is None else f"计划达到 {villager_target} 名在场村民。"
+    if pending is None or None in task_orders:
+        return plan + "待出生队列或任务余单尚待核对，出生后的空位未确认。"
+    task_remaining = max(task_orders, default=0)
+    extra_orders = 0
+    if villager_target is not None:
+        villagers_after_task = production["villagers_alive"] + pending + task_remaining
+        extra_orders = max(0, villager_target - villagers_after_task)
+        plan += f"按已知安排估算，还计划额外排 {extra_orders} 单。"
+    room = production["capacity"] - production["population"] - pending - task_remaining - extra_orders
+    room_text = f"至多还剩 {room} 个空位" if room >= 0 else f"至少还缺 {-room} 个空位"
+    return plan + f"按当前人口上限，已排及上述待排村民都出生后，{room_text}。"
+
+
+def villager_task_orders(counts):
+    task = f"村民任务目标 {counts['target']} 名，"
+    remaining = counts["remaining_after_accepted_orders"]
+    if remaining is None:
+        return task + "还需排几单待核对。"
+    return task + f"按已受理队列还需为任务排 {remaining} 单。"
+
+
+def production_summary(production, *, task_training=(), planned_villager_target=None, rally_context=None):
+    """Show population room, incoming villagers and their work options together."""
+    room = production["population_room"]
+    pending = production["accepted_pending_birth_at_least"]
+    queue = "待出生人数未确认" if pending is None else f"已受理待出生至少 {pending} 名"
+    summary = f"人口 {production['population']}/{production['capacity']}，当前空位 {room}。{queue}。"
+    lines = [PRODUCTION_SUMMARY_HEADING, summary]
+    lines.extend(villager_task_orders(counts) for counts in task_training)
+    if projection := planned_birth_room(production, task_training, planned_villager_target):
+        lines.append(projection)
+    elif pending is not None:
+        if shortfall := production["pending_birth_room_shortfall_at_least"]:
+            lines.append(f"已受理订单至少还缺 {shortfall} 个空位。")
+        elif room:
+            lines.append(f"扣除已确认待出生人数后，至多还剩 {room - pending} 个空位。")
+    if rally_context:
+        lines.append(json.dumps(rally_context, ensure_ascii=False, separators=(",", ":")))
+    return "\n".join(lines) + "\n"
 
 
 def town_center_targets(entities):

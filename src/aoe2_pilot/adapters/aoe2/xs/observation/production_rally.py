@@ -4,13 +4,15 @@ from math import dist
 
 from ..actions.rally import production_building
 from ..actions.unit_orders import ARRIVAL_RADIUS
-from ..bridge.xs_bridge import LABELS, MILITARY_UNITS
+from ..bridge.xs_bridge import LABELS, MILITARY_UNITS, STOCK_BY_SOURCE
 from .unit_birth import nearby_producer
 
 
-def production_rallies(snapshot, samples=(), commands=()):
+def production_rallies(snapshot, samples=(), commands=(), *, production=None):
     orders = {order["target"]: order for order in commands
               if order["action"] == "set_rally" and order["game_s"] <= snapshot.game_s}
+    pending = {row["id"]: row["accepted_pending_birth_at_least"]
+               for row in (production or {}).get("centers", ())}
     rallies = []
     for ident, point in sorted(snapshot.rally_points.items()):
         building = snapshot.entities.get(ident, {})
@@ -18,13 +20,34 @@ def production_rallies(snapshot, samples=(), commands=()):
             continue
         kind = building["kind"]
         row = dict(id=ident, tag=f"{LABELS[kind]}{ident}", kind=kind, game_readback=point)
-        if order := orders.get(ident):
+        order = orders.get(ident)
+        if kind == "town_center":
+            row["new_villager_assignment"] = villager_rally_assignment(snapshot, point, order)
+            if production is not None:
+                row["accepted_pending_birth_at_least"] = pending.get(ident)
+        if order is not None:
             evidence = rally_evidence(order, snapshot, samples, commands)
             row["last_setting_state"] = evidence["state"]
             if recruits := evidence.get("new_units_at_rally"):
                 row.update(new_units_at_rally=recruits[-3:], confirmed_recruit_count=len(recruits))
         rallies.append(row)
     return rallies
+
+
+def villager_rally_assignment(snapshot, point, order):
+    if point is None:
+        return dict(action="await_assignment")
+    if point[2] in (-1, 0):
+        return dict(action="move", point=list(point[:2]))
+    target = int(point[2])
+    kind = snapshot.entities.get(target, {}).get("kind")
+    stock = STOCK_BY_SOURCE.get(kind)
+    if stock is None and order is not None and matches_rally(point, order):
+        kind, stock = order.get("resource"), order.get("rally_resource")
+    if stock is None:
+        return dict(action="unknown", target=target)
+    tag = f"{LABELS[kind]}{target}" if kind in LABELS else target
+    return dict(action="gather", resource=stock, target=tag)
 
 
 def matches_rally(point, order):

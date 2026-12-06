@@ -15,6 +15,8 @@ DROP_OFF_BUILDINGS = frozenset().union(*DROP_OFFS.values())
 OBSTACLE_QUANTITY = {"wood": "wood", "berries": "food", "gold": "wood", "stone": "food",
                      "livestock": "food", "hunt": "food"}
 STATIONARY_RESOURCES = {"wood", "berries", "gold", "stone"}
+DELIVERY_DISTANCE_BASIS = "open_dropoff_tiles"
+MIN_TOWN_CENTER_DROPOFF_GAP_TILES = 3
 
 
 def footprint_bounds(point, kind):
@@ -27,6 +29,12 @@ def footprint_relation(first, second):
     dx = max(first[0] - second[2], second[0] - first[2])
     dy = max(first[1] - second[3], second[1] - first[3])
     return hypot(max(dx, 0), max(dy, 0)), dx < 0 and dy < 0
+
+
+def nearest_town_center_gap(bounds, town_centers):
+    """Return the edge gap and ID of the closest town center footprint."""
+    return min(((footprint_relation(bounds, row["bounds"])[0], row["id"]) for row in town_centers),
+               default=(float("inf"), None))
 
 
 def footprint_tiles(bounds):
@@ -105,18 +113,43 @@ def finished_dropoffs(snapshot, stock):
             if row["kind"] in DROP_OFFS[stock] and (row["kind"] == "town_center" or complete(row))]
 
 
-def existing_delivery(snapshot, stock, sources):
-    """Measure each source against the closest compatible, completed drop-off."""
-    dropoffs = finished_dropoffs(snapshot, stock)
-    if not dropoffs:
+def delivery_occupancy(snapshot, placements=()):
+    return access_layout(snapshot, placed_footprints(snapshot, placements))[0]
+
+
+def delivery_distances(bounds, sources, occupied):
+    """Estimate each source's straight distance to the closest known open delivery tile."""
+    approaches = [(x + 0.5, y + 0.5) for x, y in edge_tiles(bounds) - occupied]
+    return [min(dist(point, tile) for tile in approaches) for point in sources] if approaches else []
+
+
+def nearby_dropoffs(point, dropoffs, occupied):
+    distances = []
+    for row in dropoffs:
+        bounds = footprint_bounds(row["position"], row["kind"])
+        if estimate := delivery_distances(bounds, (point,), occupied):
+            distances.append((estimate[0], row["id"], row["kind"]))
+    return [dict(id=ident, kind=kind, straight_tiles=round(distance, 1))
+            for distance, ident, kind in sorted(distances)]
+
+
+def existing_delivery(snapshot, stock, sources, *, occupied=None):
+    """Measure each source against the closest usable tile of a completed drop-off."""
+    if occupied is None:
+        occupied = delivery_occupancy(snapshot)
+    routes = {}
+    for row in finished_dropoffs(snapshot, stock):
+        bounds = footprint_bounds(row["position"], row["kind"])
+        if distances := delivery_distances(bounds, sources, occupied):
+            routes[row["id"]] = (row["kind"], distances)
+    if not routes:
         return None, []
     distances, counts = [], Counter()
-    by_id = {row["id"]: row for row in dropoffs}
-    for point in sources:
-        distance, ident = min((dist(point, row["position"][:2]), row["id"]) for row in dropoffs)
+    for index in range(len(sources)):
+        distance, ident = min((route[index], ident) for ident, (_, route) in routes.items())
         distances.append(distance)
         counts[ident] += 1
-    return median(distances), [dict(id=ident, kind=by_id[ident]["kind"], nearest_for_sources=count)
+    return median(distances), [dict(id=ident, kind=routes[ident][0], nearest_for_sources=count)
                                for ident, count in counts.most_common()]
 
 

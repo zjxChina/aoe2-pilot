@@ -34,6 +34,7 @@ class StaffingReview:
         self.waiting_newcomers = {entry["actor"]: dict(entry) for entry in state.get("waiting_newcomers", ())}
         self.stocked_dispatches = {entry["resource"]: dict(entry) for entry in state.get("stocked_dispatches", ())}
         self.recent_dispatches = {int(actor): row for actor, row in state.get("recent_dispatches", {}).items()}
+        self.rally_reviews = {int(ident): dict(entry) for ident, entry in state.get("rally_reviews", {}).items()}
         self.food_recovery = state.get("food_recovery")
         if self.food_recovery is not None:
             self.food_recovery = dict(self.food_recovery, redirected={
@@ -53,7 +54,7 @@ class StaffingReview:
                     blocked_attempts=list(self.blocked_attempts.values()),
                     waiting_newcomers=list(self.waiting_newcomers.values()),
                     stocked_dispatches=list(self.stocked_dispatches.values()),
-                    recent_dispatches=self.recent_dispatches,
+                    recent_dispatches=self.recent_dispatches, rally_reviews=self.rally_reviews,
                     food_recovery=self.food_recovery, wood_recheck=self.wood_recheck)
 
     def acknowledge(self, notice_ids=None):
@@ -62,13 +63,14 @@ class StaffingReview:
         delivered = []
         for entry in (*self.interruptions.values(), *self.blocked_attempts.values(),
                       *self.waiting_newcomers.values(), *self.stocked_dispatches.values(),
+                      *(entry for entry in self.rally_reviews.values() if "notice_id" in entry),
                       *(episode for episode in (self.food_recovery, self.wood_recheck) if episode)):
             if entry["notice_id"] in ids and not entry["delivered"]:
                 entry["delivered"] = True
                 delivered.append(entry["notice_id"])
         return sorted(delivered)
 
-    def observe(self, snapshot, allocation, production, action_summary, *, turn, samples=(), jobs=None):
+    def observe(self, snapshot, allocation, production, action_summary, *, turn, samples=(), jobs=None, rallies=()):
         """Reconcile outstanding notices with fresh telemetry and offer relevant undelivered facts."""
         workers = snapshot.records("worker")
         current_jobs = observed_jobs(allocation, worker_jobs(snapshot, samples, {}) if jobs is None else jobs)
@@ -78,6 +80,7 @@ class StaffingReview:
         self.previous = dict(game_s=snapshot.game_s, turn=turn, created=snapshot.created,
                              worker_ids=list(workers), pending_births=staffing["pending_births_at_least"],
                              training_intents=intents)
+        rally_checks = self.review_villager_rallies(snapshot, allocation, rallies, turn)
         if previous is None:
             self.jobs = current_jobs
             return {}
@@ -95,6 +98,8 @@ class StaffingReview:
             review["blocked_staffing"] = blocked
         if training := self.training_wait(staffing):
             review["training_wait"] = training
+        if rally_checks:
+            review["rally_recheck"] = rally_checks
         if dispatches := self.review_stocked_dispatches(snapshot, allocation, action_summary, previous["turn"], turn):
             review["stocked_dispatches"] = dispatches
         if recovery := self.review_food_recovery(snapshot, allocation, action_summary, previous["turn"], turn, former_food):
@@ -105,6 +110,43 @@ class StaffingReview:
                         for row in (section if isinstance(section, list) else [section])
                         for notice_id in row["notice_ids"]]
         return review
+
+    def review_villager_rallies(self, snapshot, allocation, rallies, turn):
+        """Watch for changed needs while a villager rally destination stays in effect."""
+        centers = snapshot.records("town_center")
+        self.rally_reviews = {ident: entry for ident, entry in self.rally_reviews.items() if ident in centers}
+        if not rallies:
+            return []
+        shortages, coverage = staffing_resource_comparison(snapshot, allocation)
+        notices = []
+        for rally in rallies:
+            assignment = rally.get("new_villager_assignment")
+            if not assignment or assignment["action"] == "unknown":
+                continue
+            ident = rally["id"]
+            if assignment["action"] != "gather":
+                self.rally_reviews.pop(ident, None)
+                continue
+            target = rally["game_readback"][2]
+            stock = assignment["resource"]
+            gaps = sorted(shortages) if stock in coverage else []
+            previous = self.rally_reviews.get(ident)
+            if previous is None or target != previous["target"]:
+                # A new setting reflects a choice based on the current needs.
+                entry = dict(target=target, shortages=gaps)
+            elif gaps != previous["shortages"]:
+                entry = dict(target=target, shortages=gaps)
+                if gaps:
+                    entry.update(notice_id=f"rally:{turn}:{ident}", delivered=False)
+            else:
+                entry = previous
+            self.rally_reviews[ident] = entry
+            if (rally.get("accepted_pending_birth_at_least") or 0) > 0 and "notice_id" in entry and not entry["delivered"]:
+                notices.append(dict(town_center=rally["tag"], rally_resource=stock, coverage=coverage[stock],
+                                    shortages=[dict(resource=resource, stock=shortages[resource][0]["stock"],
+                                                    shortfall=shortages[resource][1]) for resource in gaps],
+                                    notice_ids=[entry["notice_id"]]))
+        return notices
 
     def food_recovery_options(self, allocation, targets):
         """Show current jobs and ways to revisit known berries without a current target."""
@@ -441,8 +483,7 @@ class StaffingReview:
                              if assigned.intersection(actors)}
             notices.append(dict(resource=stock, turn=entry["turn"], actors=entry["actors"],
                                 dispatch_turns=entry["dispatch_turns"], observed_resource_assignment_ids=sorted(assigned),
-                                worker_source_status=source_status, coverage=covered[stock],
-                                spending_window_game_s=allocation["comparison"]["window_game_s"], workers_now=work["workers"],
+                                worker_source_status=source_status, coverage=covered[stock], workers_now=work["workers"],
                                 shortages=gaps, notice_ids=[entry["notice_id"]]))
         return notices
 

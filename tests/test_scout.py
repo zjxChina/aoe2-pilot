@@ -8,6 +8,7 @@ from PIL import Image
 from aoe2_pilot.adapters.aoe2.xs.actions.action_feedback import ActionCheckError
 from aoe2_pilot.adapters.aoe2.xs.actions.build_site import resolve_build_site
 from aoe2_pilot.adapters.aoe2.xs.actions.map_action_checks import map_command
+from aoe2_pilot.adapters.aoe2.xs.actions.unit_orders import parse_unit_order
 from aoe2_pilot.adapters.aoe2.xs.trials.feudal_goal import feudal_prompt
 from aoe2_pilot.adapters.aoe2.xs.observation.food_transition import food_context
 from aoe2_pilot.adapters.aoe2.xs.bridge.xs_bridge import END, MAGIC, PACKET, ROW, SCOUT_MOVE, decode, encode
@@ -78,7 +79,8 @@ class ScoutTests(unittest.TestCase):
         review = mining_survey_feedback(view, report, [order])
         self.assertEqual(review["state"], "no_current_target")
         self.assertTrue(review["currently_centered"])
-        decision = parse_decision(review["scout_action"], snapshot.entities, map_actions=True, feudal=True)
+        self.assertEqual(review["scout_action"]["action"], "move")
+        decision = parse_unit_order(review["scout_action"], snapshot)
         self.assertEqual(map_command(decision, snapshot, snapshot, view.capture_size), SCOUT_MOVE)
         self.assertFalse(review["scout_waypoint"])
         prompt = feudal_prompt(snapshot, [], {}, [], None, mining_survey=review)
@@ -502,7 +504,7 @@ class ScoutTests(unittest.TestCase):
                 search = resource_search_context(current, view.descriptions, view.look_options, (), commands=[order])
                 following = pending_item_view(search_item, [site], resource_search=search)["search_review"]
                 self.assertEqual(following["site_recheck"]["scout_action"], review["scout_action"])
-                action = parse_decision(review["scout_action"], view.targets, map_actions=True, feudal=True)
+                action = parse_unit_order(review["scout_action"], current)
                 self.assertEqual(map_command(action, current, current, size), SCOUT_MOVE)
             else:
                 self.assertEqual(review["target_ids"], [77, 78])

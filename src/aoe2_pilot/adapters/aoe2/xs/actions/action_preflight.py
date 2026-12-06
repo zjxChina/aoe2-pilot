@@ -73,7 +73,7 @@ def require_market_review(decision, snapshot, placements):
                                stage="review", details=dict(existing_markets=markets, market_trade_supported=False))
 
 
-def validate_action(decision, view, collector, deadline, *, placements=(), queue_predecessor=None):
+def validate_action(decision, view, collector, deadline, *, placements=(), queue_predecessor=None, commands=()):
     observed = view.snapshot
     current = collector.samples()[-1]
     require_current_view(observed, current)
@@ -101,18 +101,18 @@ def validate_action(decision, view, collector, deadline, *, placements=(), queue
         if current.game_s <= observed.game_s:
             raise ActionCheckError("game_clock_stalled", "游戏时钟未推进，请求未发送。")
     verb = check_action_snapshot(decision, view, current, samples=collector.samples(), placements=placements,
-                                 queue_predecessor=queue_predecessor)
+                                 queue_predecessor=queue_predecessor, commands=commands)
     return verb, current
 
 
-def check_action_snapshot(decision, view, current, *, samples=(), placements=(), queue_predecessor=None):
+def check_action_snapshot(decision, view, current, *, samples=(), placements=(), queue_predecessor=None, commands=()):
     """Run action checks against supplied observations without requesting or sending anything."""
     observed = view.snapshot
     require_current_view(observed, current)
     require_market_review(decision, current, placements)
     if decision["action"] in UNIT_ACTIONS:
         validate = partial(validate_unit_order, decision, observed, size=view.capture_size, placements=placements,
-                           queue_predecessor=queue_predecessor)
+                           queue_predecessor=queue_predecessor, samples=samples, commands=commands)
     elif decision["action"] == "set_rally":
         validate = partial(validate_rally, decision, observed, size=view.capture_size)
     elif decision["action"] in ("build", "camera", "scout"):

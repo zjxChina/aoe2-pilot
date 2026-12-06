@@ -176,6 +176,17 @@ class DecisionContinuityTests(unittest.TestCase):
                                                        "reason": "已到封建，继续核对当前经济"}}, pending)
         self.assertNotIn("stage_review", pending_item_view(updated, (), snapshot=feudal))
 
+    def test_covered_villager_task_marks_only_a_continuing_training_step_for_review(self):
+        item = dict(status="active", purpose="补齐村民任务", next_step="食物够时继续在城镇中心训练村民")
+        self.assertNotIn("training_review", pending_item_view(item, (), training_covered=False))
+        shown = pending_item_view(item, (), training_covered=True)
+        self.assertEqual(shown["training_review"], {"status": "needs_update", "reason_code": "villager_task_covered"})
+        self.assertEqual((shown["status"], shown["next_step"]), (item["status"], item["next_step"]))
+        self.assertNotIn("training_review", item)
+        for next_step in ("暂不出村，等已排村民出生", "出村后派人接手空田", "核对出村队列", "食物够了后研发封建时代"):
+            updated = dict(item, next_step=next_step)
+            self.assertNotIn("training_review", pending_item_view(updated, (), training_covered=True))
+
     def test_summary_joins_receipts_but_keeps_distinct_gather_orders(self):
         first = dict(turn=26, sequence=13, game_s=320, action="gather", actors=[21], target=31, resource="wood")
         second = dict(first, sequence=14, turn=27, game_s=330, actors=[22])

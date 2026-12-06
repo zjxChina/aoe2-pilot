@@ -96,7 +96,7 @@ class BuildSiteTests(unittest.TestCase):
             self.resolve(view, dict(self.answer, site="B41", resource_id="B43"))
 
     def test_manual_mill_review_can_compare_alternative_for_exactly_the_same_sources(self):
-        request = dict(self.answer, point=[23, 20])
+        request = dict(self.answer, point=[26, 26])
         decision = self.resolve(answer=request)
         review = build_site_review(dict(decision, **site_context(decision, self.view, self.size)))
         self.assertIn("far_from_resource_group", review["checks"])
@@ -189,7 +189,8 @@ class BuildSiteTests(unittest.TestCase):
         self.assertIsNone(review["blocked_by"])
         self.assertTrue(needs_site_review(review, None, False))
         for distance in (5.9, 6.0, 6.1):
-            group = dict(context["site_resource"], existing_median_tiles=distance)
+            group = dict(context["site_resource"], existing_median_tiles=distance,
+                         median_tiles_saved=round(distance - context["site_resource"]["median_tiles"], 1))
             checked = build_site_review(dict(decision, **(context | {"site_resource": group})))
             self.assertEqual(checked["checks"], review["checks"])
             self.assertIsNone(checked["blocked_by"])
@@ -211,7 +212,8 @@ class BuildSiteTests(unittest.TestCase):
         self.assertIn("forest-90（wood）曾见 32 个、当时余量 3200（游戏 20 秒）", feedback)
         self.assertNotIn("先回查是否适合接班", feedback)
         self.assertIn('{"action":"camera","site":"forest-90"}', feedback)
-        self.assertLess(feedback.index("曾见 32 个"), feedback.index("直线距离中位数"))
+        self.assertLess(feedback.index("剩余 171"), feedback.index("可用交付格"))
+        self.assertLess(feedback.index("可用交付格"), feedback.index("曾见 32 个"))
 
     def test_work_area_binding_survives_its_anchor_but_rejects_approval_for_another_forest(self):
         first = entity(40, "wood", wood=100, position=(18.5, 20.5, 0))
@@ -302,19 +304,48 @@ class BuildSiteTests(unittest.TestCase):
         self.assertEqual(rejected.exception.details["resource_options"], [])
         self.assertIn("当前需要先补视野", str(rejected.exception))
 
-    def test_mill_prefers_clearance_even_when_it_has_a_food_anchor(self):
+    def test_resource_buildings_require_clearance_from_town_center(self):
         center = entity(10, "town_center", position=(24, 94, 0))
         worker = entity(11, position=(20, 92, 0))
-        berry = entity(42, "berries", food=100, position=(21.5, 92.5, 0))
-        view = replace(sample(30, center, worker, berry), camera=(24, 94, 0))
-        request = dict(action="build", building="mill", actors=[11], resource_id=42)
-        manual = dict(request, point=[21, 94])
-        review = build_site_review(dict(manual, **site_context(manual, view, self.size)))
-        self.assertIn("mill_tight_to_town_center", review["checks"])
-        self.assertFalse(needs_site_review(review, review, True))
-        selected = resolve_build_site(request, view.entities, view, self.size, {})
-        improved = build_site_review(dict(selected, **site_context(selected, view, self.size)))
-        self.assertNotIn("mill_tight_to_town_center", (improved or {}).get("checks", ()))
+        cases = (("mill", "berries", {"food": 100}), ("lumber_camp", "wood", {"wood": 100}),
+                 ("mining_camp", "gold", {"wood": 100}), ("mining_camp", "stone", {"food": 100}))
+        for building, kind, amount in cases:
+            with self.subTest(building=building, kind=kind):
+                sources = [entity(42 + i, kind, position=(19.5 + i, 91.5, 0), **amount) for i in range(2)]
+                view = replace(sample(30, center, worker, *sources), camera=(24, 94, 0))
+                request = dict(action="build", building=building, actors=[11], resource_id=42)
+                manual = dict(request, point=[20, 94], accept_site_tradeoff=True)
+                with self.assertRaises(ActionCheckError) as refused:
+                    self.resolve(view, manual)
+                self.assertEqual(refused.exception.reason_code, "resource_building_too_close_to_town_center")
+                self.assertEqual(refused.exception.details["town_center_spacing"],
+                                 dict(town_center_id=10, gap_tiles=1, minimum_gap_tiles=3))
+                self.assertEqual(refused.exception.details["same_area_candidate"]["resource_id"], 42)
+                with patch("aoe2_pilot.adapters.aoe2.xs.actions.build_site.nearby_points",
+                           return_value=[(20, 94), (18, 94)]):
+                    selected = self.resolve(view, request)
+                self.assertEqual(selected["point"], [18, 94])
+                self.assertEqual(selected["site_grounding"]["rejected"][refused.exception.reason_code], 1)
+                self.assertEqual(map_command(selected, view, view, self.size), 3)
+                with patch("aoe2_pilot.adapters.aoe2.xs.actions.build_site.nearby_points", return_value=[(20, 94)]):
+                    with self.assertRaises(ActionCheckError) as no_space:
+                        self.resolve(view, request)
+                self.assertEqual(no_space.exception.reason_code, refused.exception.reason_code)
+                self.assertIn("相隔不足 3 格", str(no_space.exception))
+
+    def test_farm_area_mill_rechecks_clearance_against_new_town_center(self):
+        center = entity(10, "town_center", position=(35, 94, 0))
+        next_center = entity(12, "town_center", position=(24, 94, 0))
+        worker = entity(11, position=(20, 92, 0))
+        view = replace(sample(30, center, worker), camera=(24, 94, 0))
+        request = dict(action="build", building="mill", point=[20, 94], actors=[11], unbound_purpose="farm_area")
+        decision = self.resolve(view, request)
+        self.assertEqual(map_command(decision, view, view, self.size), 3)
+        current = replace(view, game_s=31, entities={**view.entities, 12: next_center})
+        with self.assertRaises(ActionCheckError) as refused:
+            map_command(decision, view, current, self.size)
+        self.assertEqual(refused.exception.reason_code, "resource_building_too_close_to_town_center")
+        self.assertEqual(refused.exception.details["town_center_spacing"]["town_center_id"], 12)
 
     def test_mill_compares_town_center_and_camp_with_no_visible_trees_shows_recheck(self):
         center = entity(10, "town_center", position=(24, 94, 0))
@@ -342,6 +373,72 @@ class BuildSiteTests(unittest.TestCase):
         self.assertTrue(checked_camp["requires_confirmation"])
         self.assertEqual(checked_camp["resource_options"], [dict(choice, stock="wood")])
         self.assertFalse(needs_site_review(checked_camp, checked_camp, True))
+
+    def test_shared_delivery_tile_does_not_make_the_mill_an_improvement(self):
+        center = entity(10, "town_center", position=(78, 13, 0))
+        sheep = entity(21, "livestock", food=72, position=(75.4, 13.415, 0))
+        snapshot = replace(sample(20, center, sheep), camera=(77, 13, 0))
+        proposal = dict(building="mill", point=[74, 14], resource_id=21)
+        review = build_site_review(dict(proposal, **site_context(proposal, snapshot, self.size)))
+        group = review["site_resource"]
+        self.assertEqual(group["existing_median_tiles"], 0.1)
+        self.assertEqual(group["median_tiles"], 0.1)
+        self.assertEqual(group["median_tiles_saved"], 0)
+        self.assertIn("does_not_shorten_dropoff", review["checks"])
+        feedback = site_review_feedback(review)
+        self.assertTrue(any("剩余 72" in line and "预计交付距离相同" in line for line in feedback.splitlines()))
+        self.assertTrue(needs_site_review(review, None, False))
+        self.assertFalse(needs_site_review(review, review, True))
+
+    def test_redundant_dropoff_requires_an_observed_delivery_for_the_bound_group(self):
+        center = entity(10, "town_center", position=(20, 20, 0))
+        builder = entity(11, position=(27, 22, 0))
+        cases = (("mill", "berries", "food"), ("lumber_camp", "wood", "wood"),
+                 ("mining_camp", "gold", "gold"))
+        for building, kind, stock in cases:
+            with self.subTest(building=building):
+                quantity = {"food": 100} if kind == "berries" else {"wood": 100}
+                sources = [entity(30 + i, kind, position=(22.5 + i, 20.5, 0), **quantity) for i in range(2)]
+                carrier = dict(entity(12, target=30, position=(21, 20, 0)), **{stock: 10})
+                unloaded = dict(carrier, **{stock: 0})
+                before = replace(sample(19, center, builder, carrier, *sources,
+                                        wood=140 if stock == "wood" else 150, food=40 if stock == "food" else 50),
+                                 camera=(24, 20, 0), minerals={"gold": 50})
+                view = replace(sample(20, center, builder, unloaded, *sources), camera=before.camera,
+                               minerals={"gold": 60 if stock == "gold" else 50})
+                request = dict(action="build", building=building, actors=[11], resource_id=30, point=[28, 20],
+                               accept_site_tradeoff=True)
+                decision = self.resolve(view, request)
+                both = (before, view)
+                with self.assertRaises(ActionCheckError) as checked:
+                    map_command(decision, view, view, self.size, samples=both)
+                self.assertEqual(checked.exception.reason_code, "redundant_resource_dropoff")
+                self.assertEqual(checked.exception.details["redundant_dropoff"]["existing_dropoff"], "T10")
+                with self.assertRaises(ActionCheckError) as early:
+                    resolve_build_site(request, view.entities, view, self.size, {}, samples=both)
+                self.assertEqual(early.exception.reason_code, checked.exception.reason_code)
+
+                new_source = entity(40, kind, position=(24.5, 20.5, 0), **quantity)
+                mixed = replace(view, entities={**view.entities, 40: new_source})
+                partial = resolve_build_site(request, mixed.entities, mixed, self.size, {}, samples=(before, mixed))
+                self.assertIn(40, partial["site_grounding"]["source_ids"])
+                if stock == "gold":
+                    stone = entity(41, "stone", food=300, position=(30.5, 20.5, 0))
+                    dual = replace(view, entities={**view.entities, 41: stone})
+                    kept = resolve_build_site(request, dual.entities, dual, self.size, {}, samples=(before, dual))
+                    self.assertEqual(kept["site_grounding"]["source_ids"], [30, 31])
+
+    def test_delivery_distance_avoids_approach_tiles_reserved_by_pending_builds(self):
+        center = entity(10, "town_center", position=(20, 20, 0))
+        berries = entity(21, "berries", food=125, position=(24.5, 20.5, 0))
+        snapshot = replace(sample(20, center, berries), camera=(24, 20, 0))
+        proposal = dict(building="mill", point=[26, 20], resource_id=21)
+        before = site_context(proposal, snapshot, self.size)["site_resource"]
+        pending = dict(building="house", point=[23, 21], state="sent_pending")
+        after = site_context(proposal, snapshot, self.size, (pending,))["site_resource"]
+        self.assertEqual((before["existing_median_tiles"], after["existing_median_tiles"]), (2.0, 2.2))
+        self.assertEqual(after["median_tiles"], 1.0)
+        self.assertEqual(after["median_tiles_saved"], 1.2)
 
     def test_mining_review_compares_the_selected_metal_with_its_alternatives(self):
         center = entity(10, "town_center", position=(20, 20, 0))
@@ -378,7 +475,8 @@ class BuildSiteTests(unittest.TestCase):
         completed = replace(building_site, game_s=12, entities={**first.entities, 52: dict(camp, build_points=30)})
         refreshed = refresh_dropoff_review(prior_review, completed, self.size, [first, building_site])
         self.assertEqual([row["id"] for row in refreshed["existing_dropoffs"]], [52])
-        self.assertEqual(refreshed["median_tiles_saved"], -2)
+        self.assertEqual(refreshed["median_tiles_saved"], -2.2)
+        self.assertEqual(refreshed["remaining"], 300)
         review = build_site_review(dict(proposal, **site_context(proposal, completed, self.size)))
         self.assertIn("adjacent_dropoff_serves_same_area", review["checks"])
 

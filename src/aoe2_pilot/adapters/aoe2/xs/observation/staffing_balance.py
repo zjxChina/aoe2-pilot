@@ -4,6 +4,12 @@ from ..actions.building_space import finished_dropoffs
 from ..bridge.xs_bridge import LABELS, available_worker, idle
 
 
+def staffing_candidates(entities):
+    available = {ident: row for ident, row in entities.items() if available_worker(row, reassign=True)}
+    idle_ids = {ident for ident, row in available.items() if idle(row)}
+    return idle_ids, available.keys() - idle_ids
+
+
 def staffing_balance_context(snapshot, allocation, targets):
     """Include existing jobs while there is a gap, regardless of recent orders."""
     shortages, coverage = staffing_resource_comparison(snapshot, allocation)
@@ -12,9 +18,7 @@ def staffing_balance_context(snapshot, allocation, targets):
     if not staffed:
         return None
 
-    workers = {ident: row for ident, row in targets.items() if available_worker(row, reassign=True)}
-    idle_ids = {ident for ident, row in workers.items() if idle(row)}
-    reassignable = workers.keys() - idle_ids
+    idle_ids, reassignable = staffing_candidates(targets)
     comparison = allocation["comparison"]
     covered = {}
     for stock, facts in staffed.items():
@@ -31,12 +35,11 @@ def staffing_balance_context(snapshot, allocation, targets):
         food_gap.update(open_farm_ids=[tag for tag in staffing.get("open_farm_ids", ()) if tag not in rejected],
                         **farm_build_options(staffing))
     return dict(worker_counts={stock: row["workers"] for stock, row in resources.items()},
-                idle_worker_ids=sorted(idle_ids), covered_resources=covered, shortages=gaps,
-                spending_window_game_s=comparison["window_game_s"])
+                idle_worker_ids=sorted(idle_ids), covered_resources=covered, shortages=gaps)
 
 
 def staffing_resource_comparison(snapshot, allocation):
-    """Use the same observed spending and plan costs for both kinds of staffing review."""
+    """Use the same unpaid plan costs and stockpile targets for both staffing reviews."""
     resources = allocation.get("comparison", {}).get("resources", {})
     shortages = {stock: (row, gap) for stock, row in resources.items()
                  if (gap := max(row.get("known_plan_shortfall") or 0, row.get("stockpile_shortfall") or 0)) > 0}
@@ -56,13 +59,12 @@ def shortage_options(allocation, shortages):
 
 
 def covered_costs(row):
-    costs = {key: row[key] for key in ("known_plan_cost", "stockpile_target", "confirmed_spending")
+    costs = {key: row[key] for key in ("known_plan_cost", "stockpile_target")
              if (row.get(key) or 0) > 0}
     stock = row.get("stock")
     if stock is not None and costs and stock >= max(costs.values()):
         return dict(stock=stock, **costs)
-    if (stock is not None and stock > 0 and not costs and row.get("confirmed_spending") == 0
-            and not row.get("orders_without_confirmed_cost")):
+    if stock is not None and stock > 0 and not costs and not row.get("orders_without_confirmed_cost"):
         return dict(stock=stock, demand="not_observed")
     return None
 
@@ -88,3 +90,12 @@ def farm_build_options(staffing):
     sites = farm.get("dropoff_sites", ())
     return dict(farm_builds=[dict(action="build", building="farm", site=site) for site in sites],
                 **({"farm_wood_cost": farm["wood_cost"]} if sites else {}))
+
+
+def villager_job_options(allocation):
+    """Use the currently actionable jobs already offered by the staffing observation."""
+    staffing = allocation["staffing"]
+    rejected = set(allocation["resources"]["food"].get("recently_rejected_targets", ()))
+    return dict(gather_targets=staffing["current_gather_targets"],
+                open_farm_ids=[tag for tag in staffing["open_farm_ids"] if tag not in rejected],
+                **farm_build_options(staffing))

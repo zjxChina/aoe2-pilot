@@ -60,6 +60,8 @@ class BuildPreviewTests(TestCase):
         self.assertEqual(events[0]["event"], "build_preview")
         row = events[0]["result"]["candidates"][0]
         self.assertEqual(row["proposal"]["site"], site)
-        self.assertIn("existing_median_tiles", row["delivery"])
+        self.assertEqual(row["delivery"]["remaining"], 250)
+        self.assertEqual(row["delivery"]["distance_basis"], "open_dropoff_tiles")
+        self.assertGreater(row["delivery"]["median_tiles_saved"], 0)
         self.assertIn("当前建造选址预览", model.ask.call_args.kwargs["prompt"])
         self.assertEqual(context.construction, [])

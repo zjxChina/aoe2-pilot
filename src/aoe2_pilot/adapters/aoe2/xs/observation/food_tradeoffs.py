@@ -1,16 +1,33 @@
 """Present current resource options for pending reviews and food tradeoffs."""
 
 import json
+from math import dist
 
 from ..actions.building_space import existing_delivery
 from ..bridge.xs_bridge import LABELS
-from .economy_knowledge import FOOD_TRANSITION_EXPERIENCE
+from .production import villager_tasks_covered
 from .resource_report import dropoff_site_option
-from .staffing_balance import farm_build_options
+from .staffing_balance import farm_build_options, staffing_candidates
+from .work_area import WORK_AREA_TILES
 
 
 RESOURCE_REVIEW_HEADING = "到期待办可用的资源操作"
 FOOD_TRADEOFF_HEADING = "食物接续、木材与出村取舍"
+
+
+def new_livestock_return_options(snapshot, previous, continuity, pending_moves):
+    """Offer newly owned livestock outside the existing delivery areas once per observation change."""
+    if previous is None or not (dropoffs := continuity.get("livestock_dropoffs")):
+        return {}
+    new = snapshot.owned_livestock.keys() - previous.owned_livestock.keys() - pending_moves
+    if not new:
+        return {}
+    assigned = {target for row in snapshot.records("worker").values()
+                for target in (row.get("target"), row.get("secondary_target"))}
+    available = new - assigned
+    actors = sorted(row["id"] for row in continuity["owned_livestock"] if row["id"] in available
+                    and row["straight_tiles"] > WORK_AREA_TILES)
+    return dict(actors=actors, dropoff_targets=[row["tag"] for row in dropoffs]) if actors else {}
 
 
 def livestock_dropoffs(snapshot, main_area):
@@ -52,7 +69,7 @@ def berry_supply_time(site, targets, trends, game_s):
 
 def food_tradeoff_context(snapshot, facts, allocation, production, training_progress, *,
                           remaining_trends, lumber_camp_state, food_goal, due_items,
-                          recent_reassignments=(), food_area=None):
+                          recent_reassignments=(), food_area=None, livestock_returns=None, livestock_routes=None):
     food = facts["food"]
     resource_report = allocation["resource_report"]
     food_report = resource_report["food"]
@@ -89,7 +106,15 @@ def food_tradeoff_context(snapshot, facts, allocation, production, training_prog
                      and (site.get("camera_action") or site.get("scout_action") or site.get("scout_state")
                           or (site.get("last_seen_remaining") or 0) > 0)]
     sheep_delivery = livestock_dropoffs(snapshot, food_area)
+    returning = {}
+    for actor, (order, state) in (livestock_routes or {}).items():
+        target = order["target"]
+        row = returning.setdefault((target, tuple(order["point"]), state), dict(
+            actors=[], target=target, point=order["point"], state=state))
+        row["actors"].append(actor)
     tradeoffs = dict(
+        **({"livestock_return_options": livestock_returns} if livestock_returns else {}),
+        **({"livestock_on_route": list(returning.values())} if returning else {}),
         food=dict(stock=food["stock"], stock_goal=food_goal, observed_income_by_source=food["observed_income_by_source"],
                   observed_spending=food["observed_spending"], window_game_s=facts["window_game_s"],
                   current_sources=sources, gather_targets=food_report["ordinary_targets"],
@@ -106,22 +131,36 @@ def food_tradeoff_context(snapshot, facts, allocation, production, training_prog
     )
     if recent_reassignments:
         tradeoffs["recent_reassignments"] = recent_reassignments
+    training_note = ""
+    if villager_tasks_covered(training_progress):
+        _, reassignable = staffing_candidates(snapshot.records("worker"))
+        tradeoffs["training"]["reassign_worker_ids_by_resource"] = {
+            stock: ids for stock, balance in allocation["resources"].items()
+            if stock != "food" and (ids := sorted(reassignable.intersection(balance["worker_ids"])))
+        }
+        training_note = ("村民任务已有在场或待出生的人覆盖。比较调现有人手和再出村。"
+                         "reassign_worker_ids_by_resource 是可考虑离开原岗位的村民。"
+                         "可接手空田、采食目标和新田费用见本段。再排村民先付食物，"
+                         "还要等队首处理、新人出生和上岗。结合本轮岗位与支出决定是否继续出村。")
     reassign_note = ("可用 temporary_work.action_id 把 recent_reassignments 中已受理的改派关联到待办，"
                      "回查条件由你用 review_if 填写。" if recent_reassignments else "")
-    lookup = dict(action="consult_knowledge", question="当前要比较的食物或出村问题",
-                  cards=[FOOD_TRANSITION_EXPERIENCE])
+    livestock_note = ("livestock_return_options 列出本轮新归己方、仍在交粮区外且无人采集的活家畜。"
+                      "可用 move，从 dropoff_targets 选交粮点。何时送、送去哪由你决定。" if livestock_returns else "")
+    if returning:
+        livestock_note += ("livestock_on_route 中 in_transit 表示位置已变化、正在赶路，"
+                           "movement_unconfirmed 表示刚下令，位置待更新。需要改去另一处时可指定新目的地。")
     prompt = (f"{FOOD_TRADEOFF_HEADING}\n" + json.dumps(tradeoffs, ensure_ascii=False, separators=(",", ":"))
-              + "\nremaining_trends 按同一目标列出近期实测余量，unknown 表示样本不足或本轮余量不可见。"
-              "磨坊服务区比较。livestock_dropoffs 给出当前羊区的余量、已有交粮点和直线格数，"
-              "其中 recent_area_delivery 为已观察交粮。visible_berry_sites 给出可接续的果区、可采余量和最近交粮点（直线距离）。"
+              + "\n" + livestock_note
+              + "remaining_trends 按同一目标列出近期实测余量，unknown 表示样本不足或本轮余量不可见。"
+              "磨坊服务区比较。livestock_dropoffs 给出当前羊区的余量、已有交粮点和到可用交付格的距离估算，"
+              "其中 recent_area_delivery 为已观察交粮。visible_berry_sites 给出可接续的果区、可采余量和最近交粮点。"
               "estimated_game_s_at_observed_rate 是按同一批果丛近期消耗估计的剩余游戏秒数，null 为暂无可估算的消耗。"
               "berry_rechecks 里的 camera_action 用于回看，scout_action 用于补视野。派工用新观察确认的编号。"
               "mill_and_lumber_camp 给出若同时新建磨坊和伐木场的总木耗及当前缺口。"
               "open_farms 是本轮确认可接手的空田。build_options 是可尝试的新田选址，建造者由你选。"
               "结合采食来源、木材和队列决定取舍。若把食物接续或开田延到后面，"
               "用 pending_items 记下下一步和 review_if。临时改派可在同一待办写 temporary_work，由派工回执提供实际人选。"
-              + reassign_note + "可选经验卡《开局食物接续与留粮经验》。如需查阅，可提交 "
-              + json.dumps(lookup, ensure_ascii=False, separators=(",", ":")) + "。\n")
+              + reassign_note + training_note + "\n")
     if due_items:
         current_targets = {stock: [tag for tag in balance["current_targets"]
                                    if tag not in balance.get("recently_rejected_targets", ())]

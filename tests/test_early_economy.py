@@ -256,7 +256,7 @@ class EarlyEconomyTests(TestCase):
     def test_accepted_queue_covers_villager_objective_before_any_new_birth(self):
         center = entity(10, "town_center")
         workers = [entity(ident) for ident in range(100, 120)]
-        before = replace(sample(612, center, *workers), created=20)
+        before = replace(sample(612, center, *workers), created=20, population=20, cap=21)
         after = replace(before, game_s=613)
         accepted = dict(action="train", code=2, game_s=613, target=10)
         queue = town_center_production(after, [before, after], [accepted])
@@ -271,22 +271,29 @@ class EarlyEconomyTests(TestCase):
         panel = read_task_panel(EARLY_ECONOMY, {"screen_tasks": [dict(text="已训练 20/21 个村民。", checked=False)]},
                                 after.game_s)
         prompt, state = task_turn_context(EARLY_ECONOMY, after, [before], production=queue, foundations=(), panel=panel)
-        self.assertIn("已出生并在场 20 名，已受理待出生至少 1 名", prompt)
-        self.assertIn("还有 1 名等出生，为这个任务还需排 0 单。是否为发展经济多出村，由你决定。", prompt)
+        self.assertIn("当前空位 1。已受理待出生至少 1 名。", prompt)
+        self.assertIn("村民任务目标 21 名，按已受理队列还需为任务排 0 单。", prompt)
         self.assertIn("villagers", state["task_progress"]["remaining_tasks"])
         self.assertNotIn(train, state["task_actions"])
 
         higher_panel = dict(panel, rows=[dict(panel["rows"][0], target=22)])
-        prompt, state = task_turn_context(EARLY_ECONOMY, after, [before], production=queue, foundations=(),
-                                          panel=higher_panel)
+        expanded = replace(after, cap=26)
+        expanded_queue = town_center_production(expanded, [before, expanded], [accepted])
+        prompt, state = task_turn_context(EARLY_ECONOMY, expanded, [before], production=expanded_queue,
+                                          foundations=(), panel=higher_panel, planned_villager_target=23)
         self.assertIn("按已受理队列还需为任务排 1 单。", prompt)
+        self.assertIn("还计划额外排 1 单", prompt)
+        self.assertIn("已排及上述待排村民都出生后，至多还剩 3 个空位", prompt)
         self.assertIn(train, state["task_actions"])
 
         unknown = town_center_production(after, [], [accepted])
         self.assertIsNone(unknown["accepted_pending_birth_at_least"])
         self.assertFalse(task_training_progress(EARLY_ECONOMY, unknown)["villagers"]["covered_by_accepted_orders"])
         prompt, state = task_turn_context(EARLY_ECONOMY, after, [before], production=unknown, foundations=(), panel=panel)
-        self.assertIn("待出生人数未确认。还需排几单待核对。", prompt)
+        self.assertIn("待出生人数未确认。", prompt)
+        self.assertIn("村民任务目标 21 名，还需排几单待核对。", prompt)
+        self.assertIn("出生后的空位未确认", prompt)
+        self.assertNotIn("已排村民会用完所有空位", prompt)
         self.assertIn(train, state["task_actions"])
 
     def test_task_matching_uses_current_goals_and_can_configure_a_different_objective(self):

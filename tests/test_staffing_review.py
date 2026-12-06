@@ -12,6 +12,7 @@ from PIL import Image
 from aoe2_pilot.adapters.aoe2.xs.observation.pending_item import (
     PENDING_ITEMS_SCHEMA, keep_food_recovery_work, pending_item_view, review_pending_items, update_pending_items,
 )
+from aoe2_pilot.adapters.aoe2.xs.observation.production import PRODUCTION_SUMMARY_HEADING
 from aoe2_pilot.adapters.aoe2.xs.observation.staffing_balance import staffing_balance_context
 from aoe2_pilot.adapters.aoe2.xs.observation.staffing_review import StaffingReview
 from aoe2_pilot.adapters.aoe2.xs.observation.task_observation import read_task_panel, task_instructions
@@ -37,6 +38,45 @@ def allocation(*, food_workers=(), targets=(), idle=(), pending=0):
 
 
 class StaffingReviewTests(unittest.TestCase):
+    def test_rally_recheck_waits_for_changed_needs_and_is_delivered_once(self):
+        center = entity(10, "town_center")
+        low = replace(sample(30, center, wood=15), farm_available=True)
+        state = allocation()
+        state["comparison"] = {"resources": {
+            "wood": dict(stock=15), "food": dict(stock=50, stockpile_target=500, stockpile_shortfall=450),
+        }}
+        rally = dict(id=10, tag="T10", game_readback=(20, 20, 31), accepted_pending_birth_at_least=1,
+                     new_villager_assignment=dict(action="gather", resource="wood", target="W31"))
+        tracker = StaffingReview()
+        self.assertNotIn("rally_recheck", tracker.observe(low, state, {}, (), turn=1, rallies=[rally]))
+
+        enough = replace(low, game_s=40, wood=75)
+        state["comparison"]["resources"]["wood"]["stock"] = 75
+        notice, = tracker.observe(enough, state, {}, (), turn=2, rallies=[rally])["rally_recheck"]
+        self.assertEqual(notice["shortages"], [dict(resource="food", stock=50, shortfall=450)])
+        self.assertEqual(notice["coverage"], dict(stock=75, demand="not_observed"))
+
+        restored = StaffingReview(json.loads(json.dumps(tracker.state())))
+        no_births = dict(rally, accepted_pending_birth_at_least=0)
+        self.assertNotIn("rally_recheck", restored.observe(replace(enough, game_s=50), state, {}, (),
+                                                           turn=3, rallies=[no_births]))
+        state["comparison"]["resources"]["food"].update(stock=60, stockpile_shortfall=440)
+        retry, = restored.observe(replace(enough, game_s=60), state, {}, (), turn=4, rallies=[rally])["rally_recheck"]
+        self.assertEqual(retry["notice_ids"], notice["notice_ids"])
+        self.assertEqual(retry["shortages"][0]["shortfall"], 440)
+        self.assertEqual(restored.acknowledge(), notice["notice_ids"])
+        self.assertNotIn("rally_recheck", restored.observe(replace(enough, game_s=70), state, {}, (),
+                                                           turn=5, rallies=[rally]))
+
+        state["comparison"]["resources"]["gold"] = dict(stock=0, known_plan_cost=200, known_plan_shortfall=200)
+        next_notice, = restored.observe(replace(enough, game_s=80), state, {}, (), turn=6,
+                                        rallies=[rally])["rally_recheck"]
+        self.assertEqual([row["resource"] for row in next_notice["shortages"]], ["food", "gold"])
+        regroup = dict(rally, game_readback=(20, 20, 0),
+                       new_villager_assignment=dict(action="move", point=[20, 20]))
+        self.assertNotIn("rally_recheck", restored.observe(replace(enough, game_s=90), state, {}, (),
+                                                           turn=7, rallies=[regroup]))
+
     def test_staffing_balance_includes_existing_workers_for_all_four_resources(self):
         actors = list(range(11, 19))
         workers = [entity(ident, action=609, target=21) for ident in actors]
@@ -54,7 +94,8 @@ class StaffingReviewTests(unittest.TestCase):
                 recheck = dict(action="camera", site=f"{gap}-1")
                 state["resource_report"][gap] = dict(sites=[dict(camera_action=recheck)])
                 state["comparison"] = dict(window_game_s=180, resources={
-                    stocked: dict(stock=250, confirmed_spending=100, orders_without_confirmed_cost={"build": 1}),
+                    stocked: dict(stock=250, known_plan_cost=100, confirmed_spending=400,
+                                  orders_without_confirmed_cost={"build": 1}),
                     gap: dict(stock=20, stockpile_target=100, stockpile_shortfall=80),
                 })
                 tracker = StaffingReview()
@@ -66,6 +107,7 @@ class StaffingReviewTests(unittest.TestCase):
                 self.assertEqual(result["worker_counts"][stocked], len(actors) + 1)
                 self.assertEqual(result["idle_worker_ids"], [20])
                 coverage = result["covered_resources"][stocked]
+                self.assertEqual(coverage["coverage"], {"stock": 250, "known_plan_cost": 100})
                 self.assertEqual(coverage["reassign_worker_ids"], actors)
                 self.assertEqual(coverage["orders_without_confirmed_cost"], {"build": 1})
                 shortage, = result["shortages"]
@@ -82,7 +124,8 @@ class StaffingReviewTests(unittest.TestCase):
         worker = entity(12, position=(20, 21, 0))
         gold = entity(32, "gold", wood=800, position=(21, 19, 0))
         snapshot = replace(sample(20, center, wood, lumberjack, worker, gold),
-                           camera=(20, 20, 0), age=0, feudal_state=0, farm_available=True)
+                           camera=(20, 20, 0), age=0, feudal_state=0, farm_available=True,
+                           rally_points={99: (22, 21, 31)})
         samples = [snapshot]
         view = observe_turn(snapshot, Image.new("RGB", (1200, 675)), samples, (), (),
                             feudal_trial=True, map_actions=True)
@@ -104,8 +147,8 @@ class StaffingReviewTests(unittest.TestCase):
         self.assertEqual((normal_views, normal_cards), (lesson_views, lesson_cards))
         for instructions in (opening_instructions(), task_instructions(EARLY_ECONOMY)):
             self.assertTrue(instructions.endswith(opening_tool_instructions()))
-        self.assertEqual(set(json.loads(lesson.splitlines()[1])),
-                         {"task_progress", "task_training_progress", "task_actions"})
+        task_line = next(line for line in lesson.splitlines() if line.startswith('{"task_progress":'))
+        self.assertEqual(set(json.loads(task_line)), {"task_progress", "task_training_progress", "task_actions"})
 
         def section(prompt, heading):
             return json.loads(next(line[len(heading):] for line in prompt.splitlines() if line.startswith(heading)))
@@ -117,6 +160,15 @@ class StaffingReviewTests(unittest.TestCase):
         blocks = [economy.pop("staffing_balance") for economy in (normal_economy, lesson_economy)]
         self.assertEqual(normal_economy, lesson_economy)
         self.assertIn("G32", lesson_economy["resources"]["gold"]["current_targets"])
+        for prompt in (normal, lesson):
+            _, summary = prompt.split(PRODUCTION_SUMMARY_HEADING + "\n", 1)
+            rally = next(line for line in summary.splitlines() if line.startswith('{"production_rallies"'))
+            production = json.loads(rally)
+            self.assertEqual(prompt.count('"production_rallies"'), 1)
+            self.assertEqual(production["production_rallies"][0]["new_villager_assignment"],
+                             dict(action="gather", resource="wood", target="W31"))
+            self.assertEqual(production["available_villager_jobs"]["gather_targets"]["gold"], ["G32"])
+            self.assertIn("T99", [farm["site"] for farm in production["available_villager_jobs"]["farm_builds"]])
         for block in blocks:
             self.assertEqual(block["covered_resources"]["wood"], dict(
                 coverage=dict(stock=150, demand="not_observed"), reassign_worker_ids=[11]))
@@ -137,7 +189,7 @@ class StaffingReviewTests(unittest.TestCase):
                 state["resources"][gap] = dict(worker_ids=[], workers=0, current_targets=["fresh"])
                 state["resource_report"][gap] = {"sites": [{"camera_action": {"action": "camera", "site": f"{gap}-1"}}]}
                 state["comparison"] = dict(window_game_s=180, resources={
-                    stock: dict(stock=250, confirmed_spending=100),
+                    stock: dict(stock=250, confirmed_spending=350),
                     gap: dict(stock=20, known_plan_cost=100, known_plan_shortfall=80),
                 })
                 tracker = StaffingReview()
@@ -155,7 +207,7 @@ class StaffingReviewTests(unittest.TestCase):
                 self.assertEqual(reminder["dispatch_turns"], [1, 2])
                 self.assertEqual(reminder["observed_resource_assignment_ids"], [11])
                 self.assertEqual(reminder["worker_source_status"], {"target_depleted": [11]})
-                self.assertEqual(reminder["coverage"], {"stock": 250, "confirmed_spending": 100})
+                self.assertEqual(reminder["coverage"], {"stock": 250, "demand": "not_observed"})
                 shortage, = reminder["shortages"]
                 self.assertEqual((shortage["resource"], shortage["shortfall"]), (gap, 80))
                 self.assertEqual(shortage["current_target_examples"], ["fresh"])
@@ -217,7 +269,7 @@ class StaffingReviewTests(unittest.TestCase):
         self.assertFalse(tracker.observe(current, state, {}, (), turn=7))
         self.assertEqual(tracker.state()["recent_dispatches"], {})
 
-    def test_wood_short_for_a_farm_is_not_reported_as_covered_by_recent_spending(self):
+    def test_wood_short_for_a_farm_is_not_reported_as_covered(self):
         current = replace(sample(10, entity(11, action=609, target=21), entity(99, "town_center"), wood=49),
                           farm_available=True)
         state = allocation()
@@ -232,9 +284,9 @@ class StaffingReviewTests(unittest.TestCase):
         self.assertNotIn("stocked_dispatches", tracker.observe(current, state, {}, [action], turn=125))
         self.assertIsNone(staffing_balance_context(current, state, current.entities))
 
-    def test_missing_or_uncovered_spending_evidence_does_not_trigger_group_review(self):
+    def test_unknown_or_uncovered_upcoming_costs_do_not_trigger_group_review(self):
         current = sample(10, entity(11), entity(12))
-        for wood in (dict(stock=150), dict(stock=150, confirmed_spending=0, orders_without_confirmed_cost={"build": 1}),
+        for wood in (dict(stock=0), dict(stock=150, confirmed_spending=0, orders_without_confirmed_cost={"build": 1}),
                      dict(stock=None, confirmed_spending=50),
                      dict(stock=150, known_plan_cost=200, confirmed_spending=50)):
             with self.subTest(wood=wood):

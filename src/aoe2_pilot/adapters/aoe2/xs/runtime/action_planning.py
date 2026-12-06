@@ -25,6 +25,10 @@ def resolve_action(request, view, economy, samples, commands, sent, *, farm_fail
         decision = resolve_build_site(request, view.targets, observed, view.capture_size, economy.work_areas, placements,
                                       samples=samples, farm_failures=farm_failures,
                                       resource_report=economy.allocation["resource_report"])
+        if decision is None:
+            raise ActionCheckError("invalid_parameters",
+                                   "新建需指定可用建筑类型和落点或选址范围。续建已有地基请用 continue_build，并填写 target。",
+                                   stage="site_resolution")
     elif feudal and (name == "move" or name in UNIT_ACTIONS):
         decision = parse_unit_order(game_request, observed)
         name = decision["action"]

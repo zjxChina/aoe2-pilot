@@ -64,7 +64,7 @@ class ProductionRallyTests(TestCase):
         berries = entity(21, "berries", food=90, position=(8, 6, 0))
         first = replace(sample(20, center, old, berries), rally_points={10: None})
         order = dict(action="set_rally", sequence=1, game_s=20, target=10, production_kind="town_center",
-                     rally_target=21, rally_resource="food", actors=[])
+                     rally_target=21, resource="berries", rally_resource="food", actors=[])
         midway = replace(first, game_s=21, rally_points={10: (8, 6, 21)})
         born = entity(12, target=21, position=(5, 5, 0))
         later = replace(midway, game_s=22, created=midway.created + 1, entities={**midway.entities, 12: born})
@@ -73,6 +73,11 @@ class ProductionRallyTests(TestCase):
         self.assertEqual((verified["state"], verified["new_units_at_rally"]), ("rally_setting_observed", []))
         summary, = production_rallies(later, [first, midway], [order])
         self.assertEqual(summary["new_units_at_rally"], [dict(id=12, first_seen_game_s=22, state="target_observed")])
+        self.assertEqual(summary["new_villager_assignment"], dict(action="gather", resource="food", target="B21"))
+        offscreen = replace(later, entities={10: center, 11: old, 12: born})
+        self.assertEqual(production_rallies(offscreen, commands=[order])[0]["new_villager_assignment"],
+                         summary["new_villager_assignment"])
+        self.assertEqual(production_rallies(offscreen)[0]["new_villager_assignment"], dict(action="unknown", target=21))
         gathering = replace(later, game_s=23, entities={**later.entities, 12: dict(born, food=2)})
         self.assertEqual(rally_evidence(order, gathering, [first, midway, later], [order])
                          ["new_units_at_rally"][0]["state"], "carrying_resource")

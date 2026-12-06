@@ -65,7 +65,7 @@ OPENING_OBSERVATION_GUIDE = (
     "\n工作区按村民的目标汇总。assigned_count 含已分派且目标可定位的人，on_site_worker_ids 已在资源附近，"
     "off_site_worker_ids 可含赶路和交付。outside_main_worker_ids 是主区以外的人，moved_workers 记录位置明显变化。"
     "other_area 是主区以外最大的一组。current_resource_ids 和 current_resource_remaining 是本轮确认的对象及余量。"
-    "confirmed_delivery 是已观察到的交付，nearest_dropoff 是就近估算，两者距离均为直线格数。"
+    "confirmed_delivery 是已观察到的交付，nearest_dropoff 是就近估算，距离按已知占地估算到可用交付格。"
     "mining_areas 分列金矿与石矿，carried_units 是未交的量，returning_worker_ids 已观察到交付目标。"
     "\nobserved_span_game_s 是首末两次获证之间的游戏秒数，nearest_other_dropoffs 是其他最近的完工交付点。"
     "visible_sites、nearby_resource_site 和 can_recheck 中用 site 指向 resource_report 对应资源的 sites。"
@@ -424,7 +424,7 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
         decision_focus += "\n待办更新结果：" + json.dumps(update_results, ensure_ascii=False)
     if site_review_updates:
         decision_focus += ("\n这些选址旧复核已失效。当前可见的同片资源已有新的交付证据或覆盖。"
-                           "median_tiles_saved 是相对当前交付点的单程直线收益。"
+                           "remaining 是所选资源余量。median_tiles_saved 是按可用交付格估算的单程距离差。"
                            + json.dumps(site_review_updates, ensure_ascii=False))
     decision_focus += site_review_feedback(site_review)
     latest_action = next((row for row in reversed(action_summary)

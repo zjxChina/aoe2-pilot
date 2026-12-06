@@ -4,7 +4,8 @@ from collections import Counter
 from itertools import pairwise
 from math import dist, floor
 
-from ..trials.build_evidence import STOCKS, available_dropoff, complete, iter_deposits
+from ..actions.building_space import delivery_occupancy, finished_dropoffs, nearby_dropoffs
+from ..trials.build_evidence import STOCKS, complete, iter_deposits
 from ..bridge.xs_bridge import available_worker
 from .game_observation import RESOURCE_QUANTITY
 from .resource_ledger import carried_drops, stocks
@@ -121,7 +122,8 @@ def resource_work_area(snapshot, samples, actionable, previous=None, *, resource
     anchor = max(groups, key=lambda ident: (sum(on_site_counts[target] for target in groups[ident]),
                                            sum(counts[target] for target in groups[ident]),
                                            len(groups[ident]), sources[ident][0]))
-    dropoffs = [row for row in snapshot.entities.values() if available_dropoff(row, resource)]
+    dropoffs = finished_dropoffs(snapshot, resource)
+    occupied = delivery_occupancy(snapshot) if dropoffs else set()
     delivery_intervals = reconciled_delivery_intervals(recent, resource) if dropoffs else set()
     site, building = WORK_AREAS[resource]
     cost = snapshot.building_cost(building)
@@ -168,19 +170,19 @@ def resource_work_area(snapshot, samples, actionable, previous=None, *, resource
                                                     {row["target"], row.get("secondary_target")} & dropoff_ids))
         if area_anchor in estimates:
             area["estimated_tile"] = True
-        if nearby:
-            facilities = [dict(id=row["id"], kind=row["kind"], straight_tiles=round(dist(point, row["position"][:2]), 1))
-                          for row in nearby]
+        facilities = nearby_dropoffs(point, dropoffs, occupied)
+        if facilities:
             area["nearest_dropoff"] = facilities[0]
             primary = delivery["building_id"] if delivery else facilities[0]["id"]
             area["nearest_other_dropoffs"] = [row for row in facilities if row["id"] != primary][:2]
         area["delivery_history"] = dict(window_game_s=DELIVERY_HISTORY_GAME_S, by_dropoff=delivery_sites)
         if delivery is not None:
+            measured = next((row["straight_tiles"] for row in facilities if row["id"] == delivery["building_id"]), None)
             area["confirmed_delivery"] = dict(id=delivery["building_id"],
                                               kind=snapshot.entities[delivery["building_id"]]["kind"],
                                               worker_id=delivery["worker_id"],
                                               game_s=delivery["game_s"],
-                                              straight_tiles=round(dist(point, delivery["building_position"][:2]), 1))
+                                              straight_tiles=measured)
         if not area["camera_reachable"] and camera_steps:
             area["toward"] = min(camera_steps, key=lambda direction: dist(point, camera_steps[direction]))
         return area

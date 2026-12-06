@@ -35,7 +35,8 @@ def preview_build(request, view, context, samples):
             if recent and overlaps_resource_tiles(point, building, recent):
                 raise ActionCheckError("recently_observed_resource_occupancy", "该点与近期观察到的树木或矿物重叠。")
             facts = site_context(choice, snapshot, size, placements, construction=construction)
-            review = build_site_review(dict(choice, **facts), resource_report=report) or {}
+            review = build_site_review(dict(choice, **facts), resource_report=report,
+                                       snapshot=snapshot, placements=placements) or {}
             space = facts["site_space"]
             action = {key: choice[key] for key in ("action", "building", "point", "unbound_purpose") if key in choice}
             if choice["actors"]:
@@ -50,7 +51,8 @@ def preview_build(request, view, context, samples):
                 if space.get(key):
                     row[key] = space[key][:3]
             if group := facts.get("site_resource"):
-                row["delivery"] = {key: group.get(key) for key in ("median_tiles", "existing_median_tiles",
+                row["delivery"] = {key: group.get(key) for key in ("remaining", "distance_basis", "median_tiles",
+                                                                 "existing_median_tiles", "median_tiles_saved",
                                                                  "existing_dropoffs", "same_area_buildings")}
             elif facts.get("site_dropoff"):
                 row["delivery"] = facts["site_dropoff"]

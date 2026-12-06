@@ -2,6 +2,7 @@ from dataclasses import replace
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 
 from PIL import Image
@@ -12,6 +13,8 @@ from aoe2_pilot.adapters.aoe2.xs.actions.build_site import resolve_build_site
 from aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch import command_from
 from aoe2_pilot.adapters.aoe2.xs.actions.map_action_checks import build_site_review, map_command, site_context
 from aoe2_pilot.adapters.aoe2.xs.actions.resource_orders import resolve_gather_site
+from aoe2_pilot.adapters.aoe2.xs.actions.unit_orders import active_livestock_routes, parse_unit_order
+from aoe2_pilot.adapters.aoe2.xs.bridge.xs_bridge import SCOUT_MOVE
 from aoe2_pilot.adapters.aoe2.xs.observation.food_tradeoffs import (
     FOOD_TRADEOFF_HEADING, RESOURCE_REVIEW_HEADING, berry_supply_time,
 )
@@ -28,6 +31,42 @@ from xs_fixtures import entity, sample
 
 
 class ResourceReportTests(unittest.TestCase):
+    def test_rechecked_empty_resource_prefers_scouting_until_new_evidence(self):
+        size = (1616, 909)
+        scout = entity(50, "scout", position=(35, 32, 0))
+        worker = entity(11, position=(25, 25, 0))
+        current = replace(sample(30, scout, worker), camera=(25, 25, 0), view_scope="full")
+        view = observe_turn(current, Image.new("RGB", size), (), (), (), feudal_trial=True, map_actions=True)
+        for stock, kind, tag in (("food", "berries", "berries-31"), ("wood", "wood", "forest-31"),
+                                 ("gold", "gold", "gold-31"), ("stone", "stone", "stone-31")):
+            with self.subTest(stock=stock):
+                camera = dict(action="camera", site=tag)
+                site = dict(site=tag, state="reviewed_no_current_target", last_checked_game_s=25,
+                            sighting_game_s=[20, 20], resource_kind=kind, tile=[32, 25],
+                            camera_reachable=True, camera_action=camera, source_ids=[31])
+                context = SimpleNamespace(allocation={"resource_report": {stock: {"sites": [site]}}}, work_areas={})
+                request = dict(action="gather", site=tag, resource=kind, actors=[11])
+
+                with self.assertRaises(ActionCheckError) as blocked:
+                    resolve_gather_site(request, view, context, ())
+                recovery = blocked.exception.details
+                self.assertEqual(blocked.exception.reason_code, "site_without_gather_target")
+                self.assertNotIn("camera_action", recovery)
+                self.assertEqual(recovery["scout_action"]["action"], "move")
+                move = parse_unit_order(recovery["scout_action"], current)
+                self.assertEqual(map_command(move, current, current, size), SCOUT_MOVE)
+
+                site["sighting_game_s"] = [20, 28]
+                with self.assertRaises(ActionCheckError) as new_sighting:
+                    resolve_gather_site(request, view, context, ())
+                self.assertEqual(new_sighting.exception.details, dict(site=tag, camera_action=camera))
+
+                site["sighting_game_s"] = [20, 20]
+                without_scout = replace(view, snapshot=replace(current, entities={11: worker}))
+                with self.assertRaises(ActionCheckError) as no_scout:
+                    resolve_gather_site(request, without_scout, context, ())
+                self.assertEqual(no_scout.exception.details, dict(site=tag, scout_state="no_available_move"))
+
     def test_inspection_and_dispatch_share_the_area_and_keep_hidden_quantities_historical(self):
         center = entity(10, "town_center", position=(20, 20, 0))
         worker = entity(11, position=(22, 21, 0))
@@ -122,18 +161,23 @@ class ResourceReportTests(unittest.TestCase):
         report = context.allocation["resource_report"]
         berry_site, = report["food"]["sites"]
         self.assertEqual((berry_site["build_anchor"], berry_site["current_remaining"]), ("B31", 125))
-        proposal = dict(action="build", building="mill", actors=[11], site="F1", point=[23, 23])
+        proposal = dict(action="build", building="mill", actors=[11], site="F1", point=[26, 23])
         order = resolve_build_site(proposal, view.targets, snapshot, size, context.work_areas, resource_report=report)
-        review = build_site_review(dict(order, **site_context(order, snapshot, size)), resource_report=report)
+        review = build_site_review(dict(order, **site_context(order, snapshot, size)), resource_report=report,
+                                   snapshot=snapshot)
         self.assertEqual(review["site_resource"]["source_kinds"], {"livestock": 1})
-        self.assertEqual(review["resource_options"], [dict(resource_report_for_prompt(report)["food"]["sites"][0],
-                                                          stock="food", proposed_mill_straight_tiles=4.3)])
+        option, = review["resource_options"]
+        self.assertEqual({key: value for key, value in option.items() if key != "mill_delivery_estimate"},
+                         dict(resource_report_for_prompt(report)["food"]["sites"][0],
+                              stock="food", proposed_mill_delivery_tiles=1.0))
+        self.assertEqual(option["mill_delivery_estimate"]["existing_median_tiles"],
+                         berry_site["nearest_dropoff"]["straight_tiles"])
         feedback = site_review_feedback(review)
         self.assertIn("拟服务区 F1", feedback)
         self.assertIn("实际绑定 家畜 1", feedback)
         self.assertIn(f"{berry_site['site']}（浆果）", feedback)
-        self.assertIn("资源区到已知交付点 town_center 10", feedback)
-        self.assertIn("到这次拟建磨坊约 4.3 格直线距离", feedback)
+        self.assertIn("现有交付点 town_center 10", feedback)
+        self.assertIn("若交给拟建建筑约 1 格", feedback)
         self.assertIn("记录时可用 resource_id B31", feedback)
         with TemporaryDirectory() as tmp:
             log = Path(tmp) / "actions.jsonl"
@@ -163,7 +207,7 @@ class ResourceReportTests(unittest.TestCase):
         self.assertEqual(sheep_delivery, dict(
             site="F1", assigned_workers=1, current_remaining=3,
             nearest_completed_dropoffs=[dict(id=10, kind="town_center", nearest_for_sources=1)],
-            median_straight_tiles=2.5,
+            median_straight_tiles=0.0,
         ))
         for text in (initial_prompt, prompt):
             lines = text.splitlines()
@@ -173,9 +217,13 @@ class ResourceReportTests(unittest.TestCase):
         presented = json.loads(next(line.split("：", 1)[1] for line in initial_prompt.splitlines()
                                     if line.startswith("交付点比较：")))["food"]["visible_sites"]
         self.assertEqual(presented, [dict(site=berry_site["site"], new_dropoff=visible["new_dropoff"])])
-        self.assertIn(feedback, prompt)
+        self.assertIn("磨坊服务区对照。", prompt)
+        self.assertIn("F1（本轮羊区）可见余量 3", prompt)
+        self.assertIn(f"{berry_site['site']}（浆果）", prompt)
+        self.assertIn("当前可用 resource_id B31", prompt)
         self.assertNotIn('"site_review":', prompt)
-        self.assertEqual(journal["site_review"], review)
+        self.assertEqual(journal["site_review"]["current_livestock_dropoffs"], [sheep_delivery])
+        self.assertEqual(journal["site_review"]["resource_options"], review["resource_options"])
         alternative = resolve_build_site(dict(proposal, site=berry_site["site"]), view.targets, snapshot, size,
                                          context.work_areas, resource_report=report)
         self.assertEqual(alternative["site_grounding"]["source_ids"], [31])
@@ -245,16 +293,17 @@ class ResourceReportTests(unittest.TestCase):
         self.assertNotIn("build_anchor", site)
         self.assertIsNone(site.get("current_remaining"))
 
-        decision = resolve_build_site(dict(action="build", building="mill", actors=[11], site="F1", point=[74, 15]),
+        decision = resolve_build_site(dict(action="build", building="mill", actors=[11], site="F1", point=[72, 15]),
                                       view.targets, current, size, context.work_areas, resource_report=report)
-        review = build_site_review(dict(decision, **site_context(decision, current, size)), resource_report=report)
+        review = build_site_review(dict(decision, **site_context(decision, current, size)), resource_report=report,
+                                   snapshot=current)
         self.assertIn("does_not_shorten_dropoff", review["checks"])
         feedback = site_review_feedback(review)
         self.assertIn("当前可采编号和余量待确认", feedback)
         self.assertIn("先向上接近", feedback)
-        self.assertIn("直线距离中位数增加 0.8 格", feedback)
+        self.assertIn("预计反而多走 2.2 格", feedback)
         fruit = next(row for row in review["resource_options"] if row["site"] == "S1")
-        self.assertGreater(fruit["proposed_mill_straight_tiles"], fruit["nearest_dropoff"]["straight_tiles"])
+        self.assertGreater(fruit["proposed_mill_delivery_tiles"], fruit["nearest_dropoff"]["straight_tiles"])
         self.assertNotIn("build_anchor", fruit)
 
         with TemporaryDirectory() as tmp:
@@ -263,9 +312,13 @@ class ResourceReportTests(unittest.TestCase):
             for profile in (None, EARLY_ECONOMY):
                 prompt = prepare_opening_prompt(
                     view, context, {}, (), None, action_failures=(), auto_scout_result=None, resource_views=(),
-                    pending_site_review=None, last_model_choice=None,
+                    pending_site_review=review, last_model_choice=None,
                     post_feudal=False, log=log, turn=1, task_profile=profile)[0]
                 lines = prompt.splitlines()
+                block = lines[lines.index("磨坊服务区对照。"):]
+                self.assertTrue(any("本轮羊区" in line and "余量 100" in line for line in block))
+                self.assertTrue(any("S1（浆果）" in line and "当前可采编号和余量待确认" in line
+                                    and '"action":"camera"' in line for line in block))
                 tradeoffs = json.loads(lines[lines.index(FOOD_TRADEOFF_HEADING) + 1])
                 reminder, = tradeoffs["food"]["berry_rechecks"]
                 self.assertEqual(reminder["camera_action"], dict(action="camera", site="S1"))
@@ -281,7 +334,7 @@ class ResourceReportTests(unittest.TestCase):
         self.assertEqual(comparison["current_delivery"][0]["dropoff"]["id"], 10)
         berry_option = comparison["can_recheck"][0]
         self.assertEqual(berry_option, dict(site="S1", last_seen_sources=4, nearest_dropoff={
-            "id": 10, "kind": "town_center", "straight_tiles": 14.1}, camera_action={"action": "camera", "site": "S1"},
+            "id": 10, "kind": "town_center", "straight_tiles": 11.2}, camera_action={"action": "camera", "site": "S1"},
             toward="up"))
         look = parse_decision(berry_option["camera_action"], view.targets, map_actions=True, feudal=True,
                               survey_sites=context.survey_sites, camera_steps=view.look_options)
@@ -301,7 +354,7 @@ class ResourceReportTests(unittest.TestCase):
         continuity = context.food["continuity"]
         self.assertEqual(continuity["current_work"]["B21"]["remaining"], 75)
         self.assertEqual(continuity["owned_livestock"], [dict(
-            id=42, tile=(75, 24), food=100, nearest_dropoff="T10", straight_tiles=50)])
+            id=42, tile=(75, 24), food=100, nearest_dropoff="T10", straight_tiles=47.5)])
         self.assertEqual(continuity["livestock_dropoffs"], [dict(tag="T10", tile=(25, 24), on_screen=True)])
         self.assertEqual(continuity["new_farm_sites"], ["T10"])
         self.assertNotIn(42, view.targets)
@@ -315,6 +368,48 @@ class ResourceReportTests(unittest.TestCase):
                     post_feudal=False, log=log, turn=1, task_profile=profile)
                 self.assertIn(json.dumps(continuity, ensure_ascii=False), prompt)
                 self.assertEqual(prompt.count('"owned_livestock":'), 1)
+
+    def test_new_remote_livestock_offer_precedes_food_facts_and_skips_past_or_assigned_units(self):
+        size = (1616, 909)
+        center = entity(10, "town_center", position=(25, 24, 0))
+        mill = dict(entity(20, "mill", position=(55, 24, 0)), build_points=35, required_points=35,
+                    hit_points=660, max_hit_points=660)
+        foundation = dict(entity(21, "mill", position=(45, 24, 0)), build_points=7, required_points=35,
+                          hit_points=120, max_hit_points=660)
+        worker = dict(entity(11, target=10, food=5, position=(25, 25, 0)), secondary_target=44)
+        herd = {ident: entity(ident, "livestock", food=100, position=(x, 24, 0))
+                for ident, x in ((41, 72), (42, 75), (43, 28), (44, 71), (45, 69), (46, 73))}
+        before = replace(sample(30, center, worker), owned_livestock={41: herd[41]})
+        observed = replace(sample(40, center, mill, foundation, worker, herd[46]), camera=(25, 24, 0),
+                           owned_livestock={ident: herd[ident] for ident in (41, 42, 43, 44, 45)})
+        move = dict(action="bring_livestock", actors=[45], point=[27.5, 24.5], target=10,
+                    game_s=39, sequence=1, turn=1, code=13)
+        history = (before, observed)
+        view = observe_turn(observed, Image.new("RGB", size), history, {11}, [move], feudal_trial=True, map_actions=True)
+        context = describe_feudal_turn(view, history, [move], (), {}, None, post_feudal=False)
+
+        with TemporaryDirectory() as tmp:
+            log = Path(tmp) / "actions.jsonl"
+            for profile in (None, EARLY_ECONOMY):
+                for prior, expected in ((before, {"actors": [42], "dropoff_targets": ["T10", "M20"]}),
+                                        (observed, None)):
+                    prompt = prepare_opening_prompt(
+                        view, context, {}, [move], None, action_failures=(), auto_scout_result=None,
+                        resource_views=(), pending_site_review=None, last_model_choice=None,
+                        post_feudal=False, log=log, turn=2, task_profile=profile,
+                        samples=history, previous_observation=prior)[0]
+                    lines = prompt.splitlines()
+                    tradeoffs = json.loads(lines[lines.index(FOOD_TRADEOFF_HEADING) + 1])
+                    self.assertEqual(tradeoffs.get("livestock_return_options"), expected)
+                    self.assertEqual(next(iter(tradeoffs)), "livestock_return_options" if expected else "livestock_on_route")
+                    self.assertEqual(tradeoffs["livestock_on_route"], [dict(
+                        actors=[45], target=10, point=move["point"], state="movement_unconfirmed")])
+
+        self.assertEqual(active_livestock_routes(observed, history, [move]), {45: (move, "movement_unconfirmed")})
+        arrived = replace(observed, game_s=90, owned_livestock={**observed.owned_livestock,
+                          45: dict(herd[45], position=(27.5, 24.5, 0))})
+        later = replace(observed, game_s=120)
+        self.assertEqual(active_livestock_routes(later, (*history, arrived), [move]), {})
 
     def test_due_food_review_offers_camera_and_rebuilds_gather_targets_from_the_new_view(self):
         image = Image.new("RGB", (1616, 909))

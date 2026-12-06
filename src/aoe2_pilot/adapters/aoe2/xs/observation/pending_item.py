@@ -19,13 +19,17 @@ OPEN_STATUSES = ("active", "deferred")
 CLOSED_STATUSES = ("completed", "closed")
 MAX_PENDING_ITEMS = 3
 ITEM_FIELDS = ("purpose", "next_step", "site", "temporary_work", "staffing_intent", "after_delivery",
-               "review_if", "planned_buildings", "search_for", "food_recovery_work")
+               "review_if", "planned_buildings", "planned_villager_target", "search_for", "food_recovery_work")
 PENDING_ITEMS_SCHEMA = 3
 STAGE_NAMES = ("黑暗", "封建", "城堡", "帝王")
 STAGE_PURPOSE = re.compile(
     r"(?:升(?:级)?(?:到|至)?|进入|到达|迈入|研发|研究)\s*(封建|城堡|帝王)(?:时代)?"
     r"|(黑暗|封建|城堡|帝王)(?:时代)?前置"
 )
+VILLAGER_TRAINING_STEP = re.compile(
+    r"出村(?:民)?|续训(?:村民)?|(?:训练|续排|补排|追加|出)\s*(?:(?:下一|[0-9一二两三四五六七八九十]+)\s*[名个]?\s*)?新?村民"
+)
+TRAINING_STOP = re.compile(r"暂停|停止|暂缓|避免|无需|不用|不必|不再|暂时不|暂不|先不|取消")
 
 
 def purpose_key(purpose):
@@ -63,19 +67,30 @@ def keep_food_recovery_work(items, episode):
 
 def update_pending_items(answer, items, sites, turn, *, worker_ids=None, game_s=None, snapshot=None, commands=()):
     """Apply explicit changes in order and return a result for every proposed change."""
+    field = "planned_villager_target"
+    misplaced = ["回复顶层"] if field in answer else []
+    if answer.get("action") == "batch" and isinstance(actions := answer.get("actions"), list):
+        misplaced.extend(f"actions[{index}]" for index, action in enumerate(actions)
+                         if isinstance(action, dict) and field in action)
+    feedback = []
+    if misplaced:
+        locations = "、".join(misplaced)
+        feedback.append(dict(status="invalid",
+                             reason=f"{locations}的 {field} 未保存，请填写在 pending_items 列表的对应事项中。"))
     updates = answer.get("pending_items")
     if "pending_items" not in answer:
         if "pending_item" not in answer:
-            return items, []
+            return items, feedback
         if len(items) > 1:
-            return items, [dict(status="invalid", reason="请用 pending_items 和事项编号更新。")]
+            feedback.append(dict(status="invalid", reason="请用 pending_items 和事项编号更新。"))
+            return items, feedback
         old_id = next(iter(items), None)
         request = answer["pending_item"]
         updates = [dict(request, id=old_id) if isinstance(request, dict) else request]
     if not isinstance(updates, list) or len(updates) > MAX_PENDING_ITEMS:
-        return items, [dict(status="invalid", reason="pending_items 必须是最多三条更新的列表。")]
+        feedback.append(dict(status="invalid", reason="pending_items 必须是最多三条更新的列表。"))
+        return items, feedback
     result = dict(items)
-    feedback = []
     for index, request in enumerate(updates, 1):
         path = f"pending_items[{index - 1}]"
         if not isinstance(request, dict):
@@ -263,6 +278,11 @@ def parse_pending_item(request, previous, sites, *, worker_ids=None, game_s=None
         if not valid_planned_buildings(buildings):
             return None, "planned_buildings 需用列表填写最多六座支持的建筑，或用 null 清除"
         item["planned_buildings"] = list(buildings)
+    villager_target = request.get("planned_villager_target", (current or {}).get("planned_villager_target"))
+    if villager_target is not None:
+        if type(villager_target) is not int or villager_target < 0:
+            return None, "planned_villager_target 需为非负整数，或用 null 清除"
+        item["planned_villager_target"] = villager_target
     site = request.get("site", (current or {}).get("site"))
     if site is not None:
         if not isinstance(site, str) or not 1 <= len(site.strip()) <= 32:
@@ -511,22 +531,37 @@ def pending_target_age(item):
     return max(stages, default=None)
 
 
+def plans_villager_training(next_step):
+    """Recognize a planned order in an existing free-text step."""
+    for clause in re.split(r"[,，。；;]", unicodedata.normalize("NFKC", next_step)):
+        for match in VILLAGER_TRAINING_STEP.finditer(clause):
+            after = clause[match.end():].lstrip()
+            if (not TRAINING_STOP.search(clause[:match.start()])
+                    and not after.startswith(("后", "以后", "之后", "完成后", "队列", "所需", "开销", "空位"))):
+                return True
+    return False
+
+
 def pending_item_view(item, sites, *, snapshot=None, allocation=None, samples=(), review=None, linked_actions=None,
-                      jobs=None, resource_search=None):
+                      jobs=None, resource_search=None, training_covered=False):
     if not item or item["status"] not in OPEN_STATUSES:
         return None
     site = pending_item_site(item, sites) if "site" in item else None
-    result = dict(item)
+    result = dict(item, last_action=item.get("last_action"))
     result.pop("stage_review", None)
+    result.pop("training_review", None)
+    if training_covered and plans_villager_training(item["next_step"]):
+        result["training_review"] = dict(status="needs_update", reason_code="villager_task_covered")
     recovery = result.pop("food_recovery_work", {})
     if review is not None:
         result["review"] = review
     if resource_search is not None and "search_for" in item:
         result["search_review"] = resource_search_evidence(resource_search, item["search_for"])
     if (link := item.get("last_action")) and (action := (linked_actions or {}).get(link["action_id"])):
-        result["last_action"] = dict(link, **{key: action[key] for key in (
-            "action", "status", "reason_code", "delivery", "receipt_status", "awaiting_evidence", "observed",
-        ) if action.get(key) is not None})
+        fields = ("action", "status", "reason_code", "delivery", "receipt_status", "awaiting_evidence", "observed")
+        if action.get("action") == "scout":
+            fields += ("sequence", "target", "point", "game_s")
+        result["last_action"] = dict(link, **{key: action[key] for key in fields if action.get(key) is not None})
     if snapshot is not None and snapshot.age is not None and 0 <= snapshot.age < len(STAGE_NAMES):
         target_age = pending_target_age(item)
         if target_age is not None and target_age <= snapshot.age:

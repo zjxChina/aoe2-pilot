@@ -138,6 +138,15 @@ class BatchPreviewTests(TestCase):
     def preview(self, actions, **kwargs):
         return batch_preview(dict(actions=actions), self.view, self.context, (), [], turn=4, site_reviews={}, **kwargs)
 
+    def test_build_with_only_a_foundation_target_does_not_stop_independent_actions(self):
+        house = dict(action="build", building="house", actors=[30], target=51)
+        move = dict(action="move", actors=[31], point=[30, 25])
+        result = self.preview([house, move])
+        rejected, independent = result["actions"]
+        self.assertEqual(rejected["reason_code"], "invalid_parameters")
+        self.assertIn("continue_build", rejected["message"])
+        self.assertEqual(independent["status"], "ready_to_attempt")
+
     def test_grouped_farm_preview_reserves_distinct_tiles_without_changing_observations(self):
         farm = dict(action="build", building="farm", actors=[30, 31, 32], site="T10")
         train = dict(action="production", operation="train", item="villager", target="T10")

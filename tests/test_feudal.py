@@ -279,15 +279,15 @@ class FeudalTests(unittest.TestCase):
         completed = dict(build_points=15, required_points=15, hit_points=480, max_hit_points=480)
         farm = dict(entity(11, "farm", position=(6, 5, 0)), **completed)
         mill = dict(entity(12, "mill", position=(5, 7, 0)), **completed)
-        camp = dict(entity(13, "lumber_camp", position=(6, 5, 0)), **completed)
-        tree = entity(20, "wood", wood=100, position=(7, 5, 0))
+        camp = dict(entity(13, "lumber_camp", position=(10, 5, 0)), **completed)
+        tree = entity(20, "wood", wood=100, position=(11, 5, 0))
         farmer = entity(21, action=609, target=11)
         snapshot = replace(sample(30, center, farm, mill, camp, tree, farmer), age=0, feudal_state=1)
         _, _, descriptions = build_observation(snapshot, Image.new("RGB", (800, 600)), [], map_actions=True)
         rows = {row["id"]: row for row in descriptions}
         self.assertEqual(rows[11]["assigned_workers"], [21])
         self.assertEqual(rows[20]["nearby_trees"], 1)
-        self.assertEqual(rows[20]["nearest_dropoff"], {"id": 13, "kind": "lumber_camp", "tiles": 1.0})
+        self.assertEqual(rows[20]["nearest_dropoff"], {"id": 13, "kind": "lumber_camp", "tiles": 0.7})
         prompt = feudal_prompt(snapshot, [], {}, descriptions, None)
         self.assertIn('"completed": {"lumber_camp": 1, "mill": 1', prompt)
 

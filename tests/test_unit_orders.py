@@ -5,7 +5,7 @@ from unittest.mock import Mock
 import time
 
 from aoe2_pilot.adapters.aoe2.xs.actions.action_feedback import ActionCheckError
-from aoe2_pilot.adapters.aoe2.xs.actions.action_preflight import validate_action
+from aoe2_pilot.adapters.aoe2.xs.actions.action_preflight import check_action_snapshot, validate_action
 from aoe2_pilot.adapters.aoe2.xs.actions.unit_orders import military_observation, parse_unit_order
 from aoe2_pilot.adapters.aoe2.xs.bridge.xs_bridge import (
     ARMY_MOVE, END, HERD_MOVE, MAGIC, MILITARY_TRAIN, PACKET, ROW, SCOUT_MOVE, decode, encode, encode_command,
@@ -114,6 +114,40 @@ class UnitOrderTests(TestCase):
         with self.assertRaises(ActionCheckError) as stale:
             validate_action(decision, view, collector, time.monotonic() + 1)
         self.assertEqual(stale.exception.reason_code, "livestock_dropoff_unavailable")
+
+    def test_herd_on_the_way_skips_the_same_dropoff_and_can_change_destination(self):
+        center = entity(42, "town_center", position=(40, 40, 0))
+        mill = dict(entity(43, "mill", position=(52, 40, 0)), build_points=35, required_points=35)
+        herd = {20: dict(position=(60, 40, 0)), 21: dict(position=(62, 40, 0))}
+        initial = replace(sample(11, center, mill), owned_livestock=herd)
+        request = dict(action="move", actors=[20, 21], target="T42")
+
+        def preflight(snapshot, proposal, history, commands):
+            view = SimpleNamespace(snapshot=snapshot, capture_size=(1616, 909))
+            order = parse_unit_order(proposal, snapshot)
+            self.assertEqual(check_action_snapshot(order, view, snapshot, samples=history, commands=commands), HERD_MOVE)
+            return dict(order, game_s=snapshot.game_s)
+
+        sent = preflight(initial, request, (), ())
+        recent = replace(initial, game_s=19)
+        moving = replace(recent, game_s=20, owned_livestock={
+            actor: dict(position=(unit["position"][0] - 0.3, 40, 0)) for actor, unit in herd.items()})
+        with self.assertRaisesRegex(ActionCheckError, "正在赶路") as duplicate:
+            preflight(moving, dict(request, actors=[21, 20], target=42), (recent,), (sent,))
+        self.assertEqual(duplicate.exception.reason_code, "livestock_already_en_route")
+        self.assertEqual(duplicate.exception.details["livestock_route"]["in_transit_ids"], [21, 20])
+
+        rerouted = preflight(moving, dict(request, target="M43"), (recent,), (sent,))
+        after_reroute = replace(moving, game_s=21)
+        preflight(after_reroute, request, (recent, moving), (sent, rerouted))
+        with self.assertRaisesRegex(ActionCheckError, "位置仍待更新"):
+            preflight(after_reroute, dict(request, target=43), (recent, moving), (sent, rerouted))
+
+        stationary = replace(moving, game_s=27)
+        preflight(stationary, request, (recent, moving), (sent,))
+        arrived = replace(moving, game_s=24, owned_livestock={
+            actor: dict(position=(*sent["point"], 0)) for actor in herd})
+        preflight(stationary, request, (recent, moving, arrived), (sent,))
 
     def test_common_move_uses_the_existing_scout_army_and_objective_paths(self):
         scout = entity(42, "scout")

@@ -3,7 +3,7 @@
 from collections import Counter, defaultdict
 from math import dist, floor
 
-from ..actions.building_space import finished_dropoffs
+from ..actions.building_space import delivery_occupancy, finished_dropoffs, nearby_dropoffs
 from ..bridge.xs_bridge import LABELS, STOCK_BY_SOURCE
 from .food_transition import FOOD_KINDS
 from .game_observation import RESOURCE_QUANTITY, map_point_visible
@@ -87,7 +87,7 @@ def scout_site_view(view, tile, commands):
                   and order["target"] == scout["id"]), None)
     if prior and dist(prior["point"], point) < 2 and snapshot.game_s - prior["game_s"] < 20:
         return dict(scout_state="recently_dispatched", scout_destination=prior["point"])
-    return dict(scout_action=dict(action="scout", target=scout["id"], point=list(point)),
+    return dict(scout_action=dict(action="move", actors=[scout["id"]], point=list(point)),
                 scout_waypoint=point not in adjacent)
 
 
@@ -99,7 +99,7 @@ def dropoff_focus(report, work_areas, review=None):
             if not area or not area.get("on_site_worker_ids", area["worker_ids"]):
                 continue
             dropoff = area.get("confirmed_delivery") or area.get("nearest_dropoff")
-            if dropoff is None or dropoff["straight_tiles"] > WORK_AREA_TILES:
+            if dropoff is None or dropoff.get("straight_tiles") is None or dropoff["straight_tiles"] > WORK_AREA_TILES:
                 focus.add(stock)
             elif (stock == "wood" and len(area["current_resource_ids"]) < MIN_FOREST_TREES
                   and any(site.get("camera_action") or site.get("build_anchor") for site in report[stock]["sites"])):
@@ -231,14 +231,11 @@ def site_option_for_prompt(option, sites):
     return without_repeated_fields(option, repeated)
 
 
-def nearest_site_dropoff(point, dropoffs):
-    nearest = min(dropoffs, key=lambda row: dist(point, row["position"][:2]), default=None)
-    if nearest is not None:
-        return dict(id=nearest["id"], kind=nearest["kind"], straight_tiles=round(dist(point, nearest["position"][:2]), 1))
-    return None
+def nearest_site_dropoff(point, dropoffs, occupied):
+    return next(iter(nearby_dropoffs(point, dropoffs, occupied)), None)
 
 
-def merge_scouted_berries(sites, scout_sites, dropoffs):
+def merge_scouted_berries(sites, scout_sites, dropoffs, occupied):
     """Keep one choice per berry group, using shared game object IDs as evidence."""
     for scout in scout_sites:
         aliases = {f"berries-{ident}" for ident in scout.get("source_ids", ())}
@@ -259,7 +256,7 @@ def merge_scouted_berries(sites, scout_sites, dropoffs):
         option.update(resource_kind="berries", current_target_count=0, current_remaining=None)
         if aliases:
             option["aliases"] = sorted(aliases)
-        if nearest := nearest_site_dropoff(scout["tile"], dropoffs):
+        if nearest := nearest_site_dropoff(scout["tile"], dropoffs, occupied):
             option["nearest_dropoff"] = nearest
         if fresh and (scout["camera_reachable"] or scout.get("toward")):
             option["camera_action"] = dict(action="camera", site=scout["site"])
@@ -280,16 +277,19 @@ def resource_report(snapshot, samples, current_targets, descriptions, food, farm
                 if kind in known and row.get(RESOURCE_QUANTITY[kind], -1) >= 0:
                     known[kind][ident] = (sample.game_s, row)
     states = Counter(row["work_state"] for row in descriptions if row["kind"] == "farm")
+    occupied = delivery_occupancy(snapshot)
     food_sites = [site for kind in FOOD_KINDS
-                  for site in observed_sites(snapshot, kind, known[kind], current_targets, camera_steps, full_views)
+                  for site in observed_sites(snapshot, kind, known[kind], current_targets, camera_steps, full_views,
+                                             occupied=occupied)
                   if kind == "berries" or site.get("camera_action")]
     if scout_sites := food["scout_berry_sites"]:
-        merge_scouted_berries(food_sites, scout_sites, finished_dropoffs(snapshot, "food"))
+        merge_scouted_berries(food_sites, scout_sites, finished_dropoffs(snapshot, "food"), occupied)
     report = {"food": dict(**food["food_choices"], farms_open_in_view=len(farm_targets),
                            farms_in_construction=states["under_construction"], farms_occupied=states["occupied"],
                            sites=food_sites)}
     for kind in other_stocks:
-        report[kind] = dict(sites=observed_sites(snapshot, kind, known[kind], current_targets, camera_steps, full_views))
+        report[kind] = dict(sites=observed_sites(snapshot, kind, known[kind], current_targets, camera_steps, full_views,
+                                                occupied=occupied))
     for kind, area in work_areas.items():
         remaining = area["current_resource_remaining"]
         report[kind]["current_work_area"] = dict(
@@ -299,7 +299,7 @@ def resource_report(snapshot, samples, current_targets, descriptions, food, farm
     return report
 
 
-def observed_sites(snapshot, kind, last_seen, current_targets, camera_steps, full_views=()):
+def observed_sites(snapshot, kind, last_seen, current_targets, camera_steps, full_views=(), *, occupied=None):
     """Use remembered objects to locate a site and fresh targets to make it actionable."""
     quantity = RESOURCE_QUANTITY[kind]
     objects = {ident: row for ident, (_, row) in last_seen.items() if row[quantity] > 0}
@@ -317,6 +317,8 @@ def observed_sites(snapshot, kind, last_seen, current_targets, camera_steps, ful
                           if dist(points[anchor], points[ident]) <= WORK_AREA_TILES}
 
     dropoffs = finished_dropoffs(snapshot, STOCK_BY_SOURCE[kind])
+    if occupied is None:
+        occupied = delivery_occupancy(snapshot)
     minimum = MIN_FOREST_TREES if kind == "wood" else 1
     prefix = "forest" if kind == "wood" else kind
     sites, covered = [], set()
@@ -345,7 +347,7 @@ def observed_sites(snapshot, kind, last_seen, current_targets, camera_steps, ful
             site["historical_mine_ids"] = sorted(group)
         elif kind == "berries" and len(group) > 1:
             site["aliases"] = [f"berries-{ident}" for ident in sorted(group - {anchor})]
-        if nearest := nearest_site_dropoff(point, dropoffs):
+        if nearest := nearest_site_dropoff(point, dropoffs, occupied):
             site["nearest_dropoff"] = nearest
         if not reachable and camera_steps:
             site["toward"] = min(camera_steps, key=lambda direction: dist(point, camera_steps[direction]))

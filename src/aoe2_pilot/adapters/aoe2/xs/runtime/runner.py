@@ -135,6 +135,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                                                instructions=instructions, pinned_cards=(BASE_ECONOMY_CARD,))
     assessments = None
     model_timeouts = 0
+    previous_observation = collector.samples()[-1] if feudal_trial else None
     site_reviews = dict(restored_site_reviews or {})
     pending_items = dict(pending_items or {})
     resolver = WindowCapture(Win32CaptureBackend(), clock)
@@ -321,7 +322,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                     raise ActionCheckError("placement_pending", f"该村民的同点建造仍等地基（上次发送于游戏 {pending['last_sent_game_s']} 秒）")
             check_window()
             verb, current = validate_action(decision, view, collector, deadline, placements=placements,
-                                            queue_predecessor=predecessor)
+                                            queue_predecessor=predecessor, commands=commands)
             if name == "build":
                 site_key = site_review_key(decision)
                 report = economy_observation.allocation["resource_report"] if feudal_trial else None
@@ -376,7 +377,8 @@ def play(args, collector, model, initial_snapshot, deadline, *,
         except (ValueError, TimeoutError) as error:
             reason = getattr(error, "reason_code", "invalid_parameters" if decision is None else "action_check_failed")
             if (feudal_trial and decision is not None
-                    and reason in ("resource_footprint_occupied", "building_footprint_occupied")):
+                    and reason in ("resource_footprint_occupied", "building_footprint_occupied",
+                                   "resource_building_too_close_to_town_center")):
                 site_snapshot = getattr(error, "snapshot", observed)
                 explain_footprint_conflict(error, request, decision, view.targets, site_snapshot, view.capture_size,
                                            economy_observation.work_areas, placements, samples=samples,
@@ -528,7 +530,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                     pending_reviews=pending_reviews, pending_feedback=pending_feedback,
                     site_review_updates=site_review_updates, samples=samples,
                     staffing_review=staffing_review, task_profile=task_profile, task_panel=task_panel,
-                    task_green_marks=task_green_marks, food_facts=facts)
+                    task_green_marks=task_green_marks, food_facts=facts, previous_observation=previous_observation)
                 if updated is not pending_items:
                     pending_items = updated
                     save_pending_items()
@@ -573,6 +575,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                                 match_tasks=partial(match_remaining_tasks, action_samples=samples, snapshot=observed)
                                 if task_profile is not None else None),
                         })
+                    previous_observation = observed
                 else:
                     answer = requests.ask(images=images, prompt=prompt, timeout_seconds=model_budget, record_usage=record)
                 model_timeouts = 0

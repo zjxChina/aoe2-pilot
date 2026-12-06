@@ -2,6 +2,7 @@
 
 import json
 
+from ..actions.building_space import DELIVERY_DISTANCE_BASIS
 from ..bridge.xs_bridge import RESOURCES
 
 
@@ -55,20 +56,20 @@ def resource_area_text(group, site=None):
 
 
 def dropoff_distance_text(group):
+    if group.get("distance_basis") != DELIVERY_DISTANCE_BASIS:
+        return "这份旧记录的可用交付格距离待重新核对。"
     existing = group.get("existing_median_tiles")
-    new = f"拟建点到所选资源的直线距离中位数 {group['median_tiles']} 格"
-    if existing is None:
-        distance = "现有交付点未确认，" + new
-    else:
-        references = "、".join(f"{row['kind']} {row['id']}" for row in group.get("existing_dropoffs", ()))
-        distance = f"现有交付点 {references} 对同片资源为 {existing} 格，{new}"
-        reduction = existing - group["median_tiles"]
-        if reduction:
-            change = "减少" if reduction > 0 else "增加"
-            distance += f"，直线距离中位数{change} {abs(reduction):.1f} 格"
-        else:
-            distance += "，直线距离中位数相同"
-    return f"{distance}。"
+    proposed = group.get("median_tiles")
+    references = "、".join(f"{row['kind']} {row['id']}" for row in group.get("existing_dropoffs", ()))
+    current = f"现有交付点 {references} 约 {existing:g} 格" if existing is not None else "现有可用交付格待确认"
+    new = f"若交给拟建建筑约 {proposed:g} 格" if proposed is not None else "拟建点的可用交付格待确认"
+    distance = f"按已知占地估算到可用交付格的单程直线中位数，{current}，{new}。"
+    saved = group.get("median_tiles_saved")
+    if saved is None:
+        return distance
+    if saved == 0:
+        return distance + "预计交付距离相同。"
+    return distance + (f"预计可少走 {saved:g} 格。" if saved > 0 else f"预计反而多走 {-saved:g} 格。")
 
 
 def site_options_text(options, *, current_view=False):
@@ -89,10 +90,12 @@ def site_options_text(options, *, current_view=False):
             if quantity is not None:
                 observed += f"、可见余量 {quantity:g}"
             prior += "，" + observed
-        if (dropoff := option.get("nearest_dropoff")) and (tiles := dropoff.get("straight_tiles")) is not None:
-            prior += f"，资源区到已知交付点 {dropoff['kind']} {dropoff['id']} 约 {tiles:g} 格直线距离"
-        if (tiles := option.get("proposed_mill_straight_tiles")) is not None:
-            prior += f"，到这次拟建磨坊约 {tiles:g} 格直线距离"
+        distance = option.get("mill_delivery_estimate")
+        if not distance:
+            if (dropoff := option.get("nearest_dropoff")) and (tiles := dropoff.get("straight_tiles")) is not None:
+                prior += f"，按记录位置估算到已有交付点 {dropoff['kind']} {dropoff['id']} 的可用交付格约 {tiles:g} 格"
+            if (tiles := option.get("proposed_mill_delivery_tiles")) is not None:
+                prior += f"，到这次拟建磨坊的可用交付格约 {tiles:g} 格"
         control = f"{'当前' if current_view else '记录时'}可用 resource_id {current}" if current else ""
         if (option.get("camera_action") or option.get("scout_action")) and not current and not option.get("current_target_count"):
             prior += "，当前可采编号和余量待确认"
@@ -106,7 +109,8 @@ def site_options_text(options, *, current_view=False):
         kind = option.get("resource_kind")
         resource_name = RESOURCE_NAMES.get(kind, kind) if kind else option["stock"]
         action = f"，{control}" if control else ""
-        lines.append(f"{option['site']}（{resource_name}）{prior}{action}。")
+        delivery = dropoff_distance_text(distance) if distance else ""
+        lines.append(f"{option['site']}（{resource_name}）{prior}{action}。{delivery}")
     return "\n".join(lines)
 
 
@@ -116,18 +120,36 @@ def site_review_feedback(review):
     building = review["building"]
     lines = [f"待复核的落点是 {building} {review['point']}。尚未发送建造指令。"]
     group = review.get("site_resource")
+    options = review.get("resource_options", ())
+    current_view = "resource_options_game_s" in review
+    history = None
+    if building == "mill":
+        lines.append("磨坊服务区对照。")
     if group:
         site = (review.get("site_grounding") or {}).get("site")
-        lines.append(resource_area_text(group, site))
-        if history := group.get("area_history"):
-            lines.append("该服务区的历史观察。\n" + site_options_text([dict(history, stock=group["stock"])]))
+        if building == "mill" and current_view:
+            lines.append("原提案的选址证据。")
+        lines.append(resource_area_text(group, site) + " " + dropoff_distance_text(group))
+        history = group.get("area_history")
     elif review.get("unbound_purpose"):
         purpose = "在拟建磨坊周围发展农田"
         lines.append(f"这座磨坊暂未指定服务区，声明用途为{purpose}。")
     elif building in RESOURCES:
         lines.append("这个落点的拟服务资源仍待确认。")
-    if options := review.get("resource_options"):
-        current_view = "resource_options_game_s" in review
+    if building == "mill":
+        for area in review.get("current_livestock_dropoffs", ()):
+            sites = "、".join(f"{row['kind']} {row['id']}" for row in area["nearest_completed_dropoffs"])
+            tiles = area["median_straight_tiles"]
+            delivery = (f"已有交粮点 {sites}，到可用交付格的单程直线中位数约 {tiles:g} 格"
+                        if tiles is not None else "已有交粮点距离待确认")
+            lines.append(f"{area['site']}（本轮羊区）可见余量 {area['current_remaining']:g}，{delivery}。")
+        food_options = [row for row in options if row.get("resource_kind") in ("berries", "livestock")]
+        if food_options:
+            lines.append(site_options_text(food_options, current_view=current_view))
+        options = [row for row in options if row.get("resource_kind") not in ("berries", "livestock")]
+    if history:
+        lines.append("该服务区的历史观察。\n" + site_options_text([dict(history, stock=group["stock"])]))
+    if options:
         label = f"根据游戏 {review['resource_options_game_s']} 秒的观察更新的其他资源区。" if current_view else "其他已知资源区。"
         lines.append(label + "\n" + site_options_text(options, current_view=current_view))
     elif sites := review.get("other_forest_sites"):
@@ -139,17 +161,17 @@ def site_review_feedback(review):
     if review["checks"]:
         lines.append("需留意的情况包括" + "、".join(CHECKS.get(check, check) for check in review["checks"]) + "。")
     if group:
-        lines.append(dropoff_distance_text(group))
         if group.get("anchor_tiles") is not None:
-            lines.append(f"拟建点到资源锚点 {group['anchor_id']} 约 {group['anchor_tiles']} 格。")
+            lines.append(f"拟建建筑中心到资源锚点 {group['anchor_id']} 约 {group['anchor_tiles']} 格。")
         if others := group.get("same_area_buildings"):
             states = {"completed": "已完工", "foundation_seen": "已有地基", "sent_pending": "已下令，地基待核对"}
             lines.append("同一区域的建筑与施工记录（未完工的不能交付）。")
             for row in others:
                 building_id = row.get("id", "")
                 relation = "，按位置估算可能覆盖这片资源" if row["relation"] == "potential_service_area" else ""
-                lines.append(f"{building} {building_id} {row['point']}，{states[row['state']]}，"
-                             f"到同片资源的距离中位数 {row['median_tiles']} 格{relation}。")
+                tiles = row.get("median_tiles") if group.get("distance_basis") == DELIVERY_DISTANCE_BASIS else None
+                delivery = f"到同片资源的可用交付格中位数约 {tiles:g} 格" if tiles is not None else "交付格距离待确认"
+                lines.append(f"{building} {building_id} {row['point']}，{states[row['state']]}，{delivery}{relation}。")
         if confirmed := group.get("confirmed_dropoffs"):
             lines.append("已观察到村民向现有交付点交付：" + "、".join(
                 f"{row['id']}（游戏 {row['game_s']} 秒）" for row in confirmed) + "。")
@@ -157,7 +179,7 @@ def site_review_feedback(review):
         label = "本次选定的" if (review.get("site_grounding") or {}).get("dropoff") else "最近的"
         lines.append(f"{label}已完工交粮点是 {dropoff['kind']} {dropoff['id']}，与农田占地边缘相隔 {dropoff['gap_tiles']} 格。")
     if dropoff := review.get("nearest_food_dropoff"):
-        lines.append(f"拟建磨坊距最近的已完工交粮点 {dropoff['kind']} {dropoff['id']} 约 {dropoff['straight_tiles']} 格。")
+        lines.append(f"拟建磨坊与最近的已完工交粮点 {dropoff['kind']} {dropoff['id']} 中心相距约 {dropoff['straight_tiles']} 格。")
     if space := review.get("site_space"):
         lines.append(f"估计地面占地 {space['bounds']}。")
         if "approach_tiles" in space:
@@ -199,8 +221,10 @@ def site_review_feedback(review):
     if option := review.get("same_area_option"):
         if option["status"] == "candidate":
             sources = "、".join(map(str, option["source_ids"]))
+            tiles = option.get("median_tiles") if option.get("distance_basis") == DELIVERY_DISTANCE_BASIS else None
+            delivery = f"可用交付格距离中位数约 {tiles:g} 格" if tiles is not None else "可用交付格距离待确认"
             lines.append(f"同一服务区的候选落点 {option['point']}，占地 {option['footprint']}。"
-                         f"按同一组资源编号 {sources} 比较，直线距离中位数 {option['median_tiles']} 格。"
+                         f"按同一组资源编号 {sources} 比较，{delivery}。"
                          "该点通过本次占地搜索。")
         elif option["status"] == "sources_changed":
             lines.append("资源对象已变化，本次无法用同一组对象比较替代点。")

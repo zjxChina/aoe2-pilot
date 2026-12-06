@@ -5,13 +5,16 @@ from math import dist, floor
 from statistics import median
 
 from ..trials.build_evidence import STOCKS, complete
-from .building_space import FOOD_BUILDINGS, FOOTPRINT_WIDTHS, OBSTACLE_QUANTITY, STATIONARY_RESOURCES
+from .building_space import DELIVERY_DISTANCE_BASIS, FOOD_BUILDINGS, FOOTPRINT_WIDTHS, MIN_TOWN_CENTER_DROPOFF_GAP_TILES
+from .building_space import OBSTACLE_QUANTITY, STATIONARY_RESOURCES, nearest_town_center_gap
 from .building_space import access_layout, farm_dropoff, finished_dropoffs, footprint_tiles, placement_geometry, placed_footprints
+from .building_space import delivery_distances, delivery_occupancy
 from .building_space import existing_delivery, footprint_bounds, footprint_obstacles, footprint_relation
 from .building_space import site_space
 from ..bridge.xs_bridge import CASTLE_BUILDINGS, RESOURCES
 from .action_protocol import entity_reference, parse_decision
 from .action_feedback import ActionCheckError
+from .dropoff_conflict import dropoff_conflict_check
 from ..observation.game_observation import RESOURCE_QUANTITY, entity_in_playfield, map_point_visible
 from ..observation.resource_report import referenced_site
 from ..observation.work_area import WORK_AREAS, WORK_AREA_TILES, connected_trees
@@ -71,12 +74,22 @@ def build_footprint_conflict(snapshot, decision, placements=()):
             "resource_footprint_occupied", "拟建占地与当前已确认的可采资源重叠，指令未发送。",
             details={"footprint_blockers": blockers})
     bounds = footprint_bounds(point, building)
-    blockers = [row for row in placed_footprints(snapshot, placements)
-                if footprint_relation(bounds, row["bounds"])[1]]
+    footprints = placed_footprints(snapshot, placements)
+    blockers = [row for row in footprints if footprint_relation(bounds, row["bounds"])[1]]
     if blockers:
         return ActionCheckError(
             "building_footprint_occupied", "拟建占地与已有建筑、地基或等待确认的占地重叠，指令未发送。",
             details={"footprint_blockers": blockers})
+    if building in RESOURCES:
+        gap, center = nearest_town_center_gap(bounds, (row for row in footprints if row["kind"] == "town_center"))
+        minimum = MIN_TOWN_CENTER_DROPOFF_GAP_TILES
+        if gap < minimum:
+            gap = round(gap, 1)
+            return ActionCheckError(
+                "resource_building_too_close_to_town_center",
+                f"资源建筑不能建得这么近。拟建占地与城镇中心 T{center} 的边缘相隔 {gap:g} 格，至少需要 {minimum} 格。"
+                "请重选落点。建造指令未发送。",
+                details={"town_center_spacing": dict(town_center_id=center, gap_tiles=gap, minimum_gap_tiles=minimum)})
     return None
 
 
@@ -123,11 +136,27 @@ def passage_risk(geometry, building):
 
 def service_area_option(area, *, infer_recheck=True):
     option = {key: area[key] for key in ("site", "tile", "state", "resource_kind", "build_anchor", "camera_action",
-                                        "known_resources", "current_target_count") if key in area}
+                                        "scout_action", "known_resources", "current_target_count") if key in area}
     if (infer_recheck and area.get("state") in (None, "reviewed_no_current_target")
             and (area.get("camera_reachable") or area.get("toward"))):
         option["camera_action"] = dict(action="camera", site=area["site"])
     return option
+
+
+def redundant_dropoff_error(comparison, known_sites=(), *, stage=None):
+    ids = {row["id"] for row in comparison["sources"]}
+    options = [service_area_option(area, infer_recheck=False) for _, area in known_sites
+               if ids.isdisjoint(area.get("source_ids", ()))
+               and (area.get("build_anchor") or area.get("camera_action") or area.get("scout_action"))]
+    details = {"redundant_dropoff": comparison}
+    if options:
+        details["resource_options"] = options
+    return ActionCheckError(
+        "redundant_resource_dropoff",
+        f"所选资源区近期已向 {comparison['existing_dropoff']} 交付。逐个比较可用交付格后，"
+        "这个落点对所选资源均未缩短交付距离，也未发现附近其他资源会受益。"
+        "请重选落点或服务区。建造指令未发送。",
+        stage=stage, details=details)
 
 
 def lumber_area_rejection(reason, message, known_sites, *, site=None, anchor_id=None, details=None):
@@ -229,16 +258,23 @@ def area_anchor(center, sources, targets):
                key=lambda row: (dist(center, row["position"][:2]), row["id"]), default=None)
 
 
-def resource_grounding(building, point, sources, snapshot):
+def resource_grounding(building, point, sources, snapshot, *, occupied=None):
     positions = [row["position"][:2] for row in sources]
-    distances = [dist(point, position) for position in positions]
     stock = "food" if building == "mill" else STOCKS[sources[0]["kind"]]
-    existing, references = existing_delivery(snapshot, stock, positions)
+    if occupied is None:
+        occupied = delivery_occupancy(snapshot)
+    distances = delivery_distances(footprint_bounds(point, building), positions, occupied)
+    proposed = round(median(distances), 1) if distances else None
+    existing, references = existing_delivery(snapshot, stock, positions, occupied=occupied)
+    existing = round(existing, 1) if existing is not None else None
+    saved = round(existing - proposed, 1) if existing is not None and proposed is not None else None
     return dict(source_ids=sorted(row["id"] for row in sources), stock=stock,
                 remaining_resource=sum(row[RESOURCE_QUANTITY[row["kind"]]] for row in sources)
                 if all(row["kind"] != "farm" for row in sources) else None,
-                nearest_tiles=round(min(distances), 1), median_tiles=round(median(distances), 1),
-                existing_median_tiles=None if existing is None else round(existing, 1),
+                # Keep the existing center-based placement preference separate from delivery distance.
+                nearest_tiles=round(min(dist(point, position) for position in positions), 1),
+                distance_basis=DELIVERY_DISTANCE_BASIS, median_tiles=proposed, existing_median_tiles=existing,
+                median_tiles_saved=saved,
                 existing_dropoffs=references)
 
 
@@ -345,6 +381,7 @@ def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(
         if site is not None and (not resource_building or anchor_id is not None):
             raise ValueError("只有资源建筑可以用 point 和 site 同时声明落点与服务区，请勿再给 resource_id。")
         decision = parse_decision(answer, targets, map_actions=True, feudal=True, site_preview=bool(preview_limit))
+        sources = []
         if unbound_mill:
             decision.update(service_area_unbound=True, unbound_purpose=purpose)
         if resource_building and (site is not None or anchor_id is not None):
@@ -357,14 +394,20 @@ def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(
                 decision.update(resource_id=anchor["id"], resource=anchor["kind"])
             if site is not None:
                 decision["site"] = site
+            delivery_occupied = delivery_occupancy(snapshot, placements)
             decision["site_grounding"] = dict(site=site, region=list(center), explicit_point=True,
-                                               **resource_grounding(building, decision["point"], sources, snapshot))
+                                               **resource_grounding(building, decision["point"], sources, snapshot,
+                                                                    occupied=delivery_occupied))
         if map_point_visible(decision["point"], snapshot, size):
             if conflict := build_footprint_conflict(snapshot, decision, placements if preview_limit else ()):
                 explain_footprint_conflict(conflict, answer, decision, targets, snapshot, size, work_areas, placements,
                                            samples=samples, resource_report=resource_report)
                 conflict.stage = "site_resolution"
                 raise conflict
+            if sources and (check := dropoff_conflict_check(
+                    building, sources, snapshot, size, samples, delivery_occupied)):
+                if duplicate := check(decision["point"]):
+                    raise redundant_dropoff_error(duplicate, known_sites, stage="site_resolution")
         return [decision] if preview_limit else decision
     if site is None and anchor_id is None and not unbound_mill:
         return None
@@ -436,7 +479,11 @@ def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(
     farther_candidates = 0
     layout = base_layout(snapshot, size, occupied) if base_area else None
     footprints = placed_footprints(snapshot, placements)
+    town_centers = [row for row in footprints if row["kind"] == "town_center"] if building in RESOURCES else ()
     access = access_layout(snapshot, footprints)
+    delivery_occupied = access[0]
+    check_dropoff = dropoff_conflict_check(building, sources, snapshot, size, samples, delivery_occupied)
+    duplicate = None
     keep_food_edge = building in BASE_BUILDINGS or building in {"lumber_camp", "mining_camp"}
     food_footprints = [footprint_bounds(row["position"], row["kind"]) for row in snapshot.entities.values()
                        if (keep_food_edge and row["kind"] in FOOD_BUILDINGS)
@@ -446,16 +493,18 @@ def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(
     existing_median = None
     if original_bounds is not None and require_improvement and sources:
         stock = "food" if building == "mill" else STOCKS[sources[0]["kind"]]
-        existing_median, _ = existing_delivery(snapshot, stock, source_points)
+        existing_median, _ = existing_delivery(snapshot, stock, source_points, occupied=delivery_occupied)
+        if existing_median is not None:
+            existing_median = round(existing_median, 1)
 
-    def layout_risk(point, bounds, geometry, land_use):
+    def layout_risk(point, bounds, geometry, land_use, deliveries):
         touches_food = any(footprint_relation(bounds, other)[0] < 1 for other in food_footprints)
         risk = (bool(footprint_tiles(bounds) & occupied), *passage_risk(geometry, building), touches_food,
                 land_use.get("food_work_tiles", 0), land_use.get("farm_space_tiles", 0))
         if sources:
-            distances = [dist(point, source) for source in source_points]
-            return (*risk, round(min(distances), 1) > MAX_EDGE_TILES,
-                    existing_median is not None and round(median(distances), 1) >= round(existing_median, 1))
+            nearest = min(dist(point, source) for source in source_points)
+            return (*risk, round(nearest, 1) > MAX_EDGE_TILES,
+                    bool(deliveries) and existing_median is not None and round(median(deliveries), 1) >= existing_median)
         if chosen_dropoff:
             return (*risk, farm_dropoff(point, chosen_dropoff)["gap_tiles"])
         return risk
@@ -463,7 +512,8 @@ def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(
     if original_bounds is not None and require_improvement:
         baseline = layout_risk(alternate_to, original_bounds,
                                placement_geometry(original_bounds, building, footprints, access),
-                               layout_for_point(alternate_to, building, layout) if layout else {})
+                               layout_for_point(alternate_to, building, layout) if layout else {},
+                               delivery_distances(original_bounds, source_points, delivery_occupied))
     for point in nearby_points(center, radius, offset):
         distance = dist(point, center)
         if site != "view" and distance > radius:
@@ -477,16 +527,25 @@ def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(
         if not footprint_clear(point, building, snapshot, size, occupied):
             rejected["footprint_not_clear_in_view"] += 1
             continue
+        if town_centers and nearest_town_center_gap(bounds, town_centers)[0] < MIN_TOWN_CENTER_DROPOFF_GAP_TILES:
+            rejected["resource_building_too_close_to_town_center"] += 1
+            continue
         farther = False
         touches_food = any(footprint_relation(bounds, other)[0] < 1 for other in food_footprints)
         geometry = placement_geometry(bounds, building, footprints, access)
         space = layout_for_point(point, building, layout) if layout else {}
         congestion = passage_risk(geometry, building)
+        deliveries = delivery_distances(bounds, source_points, delivery_occupied) if sources else ()
         if baseline is not None:
-            compared = layout_risk(point, bounds, geometry, space)
+            compared = layout_risk(point, bounds, geometry, space, deliveries)
             if compared == baseline or any(after > before for after, before in zip(compared, baseline)):
                 rejected["no_layout_improvement"] += 1
                 continue
+        if check_dropoff and (conflict := check_dropoff(point, deliveries)):
+            rejected["redundant_resource_dropoff"] += 1
+            if duplicate is None:
+                duplicate = conflict
+            continue
         if base_area:
             score = (space["food_work_tiles"], space["farm_space_tiles"] if preserve_farm_space else 0,
                      dist(point, builder["position"][:2]) if builder else distance, space["crowded_edge_tiles"],
@@ -494,19 +553,30 @@ def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(
         elif chosen_dropoff:
             score = farm_dropoff(point, chosen_dropoff)["gap_tiles"], distance
         else:
-            distances = [dist(point, source) for source in source_points]
-            nearest = min(distances)
+            nearest = min(dist(point, source) for source in source_points)
             farther = nearest > MAX_EDGE_TILES
             farther_candidates += farther
-            score = median(distances), nearest, distance
+            score = median(deliveries) if deliveries else float("inf"), nearest, distance
         priority = (prefer_near and farther, tuple(map(floor, point)) in recent_failures, touches_food)
         candidates.append((priority, congestion, score, point))
     if not candidates:
+        if duplicate is not None:
+            error = redundant_dropoff_error(duplicate, known_sites, stage="site_resolution")
+            error.details.update(search_radius=radius, rejected=dict(rejected))
+            raise error
         if rejected["no_layout_improvement"]:
             raise ActionCheckError("no_better_site", f"搜索了同一区域 {radius} 格内的空地，未找到能改善本次复核风险的落点。",
                                    stage="site_resolution")
         if chosen_dropoff and not map_point_visible(center, snapshot, size):
             raise farm_view_error(snapshot, center, dropoff=chosen_dropoff, stage="site_resolution")
+        if too_close := rejected["resource_building_too_close_to_town_center"]:
+            minimum = MIN_TOWN_CENTER_DROPOFF_GAP_TILES
+            raise ActionCheckError(
+                "resource_building_too_close_to_town_center",
+                f"在所选区域 {radius} 格内找不到可用落点。{too_close} 处空地与城镇中心的占地边缘相隔不足 {minimum} 格，"
+                "资源建筑不能建得这么近。可查看同一区域更外侧的空地，或另选服务区。建造指令未发送。",
+                stage="site_resolution", details=dict(search_radius=radius, rejected=dict(rejected),
+                                                      town_center_spacing=dict(minimum_gap_tiles=minimum)))
         message = (f"已在所选位置周围搜索 {radius} 格，{rejected['footprint_not_clear_in_view']} 个占地"
                    "不在当前画面内或与已知物体重叠，"
                    f"{rejected['recently_observed_resource_occupancy']} 个占地有近期观察到的树木或矿物。")
@@ -552,7 +622,7 @@ def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(
         elif chosen_dropoff:
             grounding["dropoff"] = farm_dropoff(point, chosen_dropoff)
         else:
-            grounding.update(resource_grounding(building, point, sources, snapshot),
+            grounding.update(resource_grounding(building, point, sources, snapshot, occupied=delivery_occupied),
                              near_edge_preference=prefer_near, farther_candidates=farther_candidates)
         resolved["site_grounding"] = grounding
         proposals.append(resolved)
@@ -581,11 +651,13 @@ def same_area_build_option(request, review, targets, snapshot, size, work_areas,
     if source_ids != sorted(group["source_ids"]) or any(ident not in comparison.entities for ident in source_ids):
         return dict(status="sources_changed")
     distances = resource_grounding(review["building"], alternate["point"],
-                                   [comparison.entities[ident] for ident in source_ids], comparison)
+                                   [comparison.entities[ident] for ident in source_ids], comparison,
+                                   occupied=delivery_occupancy(comparison, placements))
     reference = {key: delegated[key] for key in ("site", "resource_id") if delegated.get(key) is not None}
     geometry = site_space(snapshot, alternate["point"], review["building"], placements)
     return dict(status="candidate", point=alternate["point"], **reference, footprint=geometry["bounds"], access=geometry,
-                source_ids=source_ids, median_tiles=distances["median_tiles"], nearest_tiles=distances["nearest_tiles"],
+                source_ids=source_ids, distance_basis=distances["distance_basis"], median_tiles=distances["median_tiles"],
+                nearest_tiles=distances["nearest_tiles"],
                 search_radius=alternate["site_grounding"]["search_radius"])
 
 

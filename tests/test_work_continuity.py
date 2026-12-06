@@ -19,6 +19,7 @@ from aoe2_pilot.adapters.aoe2.xs.observation.economy_knowledge import FOOD_TRANS
 from aoe2_pilot.adapters.aoe2.xs.observation.farm_work import farm_assignments
 from aoe2_pilot.adapters.aoe2.xs.observation.food_tradeoffs import FOOD_TRADEOFF_HEADING
 from aoe2_pilot.adapters.aoe2.xs.observation.pending_item import pending_item_view, update_pending_items
+from aoe2_pilot.adapters.aoe2.xs.observation.production import PRODUCTION_SUMMARY_HEADING
 from aoe2_pilot.adapters.aoe2.xs.observation.task_observation import read_task_panel
 from aoe2_pilot.adapters.aoe2.xs.observation.turn_observation import (
     describe_feudal_turn, food_decision_facts, observe_turn, prepare_opening_prompt,
@@ -65,15 +66,19 @@ class WorkContinuityTests(unittest.TestCase):
                 self.assertEqual(facts["farm"]["dropoff_sites"], sites)
                 self.assertEqual(facts["housing"]["house_wood_cost"], 22)
 
-    def test_food_tradeoffs_group_live_costs_and_queue_without_loading_experience(self):
+    def test_production_summary_projects_population_room_and_reports_misplaced_plans(self):
         center = entity(40, "town_center", position=(35, 35, 0))
         berries = entity(50, "berries", food=100, position=(38, 35, 0))
         pig = dict(entity(51, "hunt", food=340, position=(40, 35, 0)), predator=True, life_state="alive")
+        house = dict(entity(70, "house", position=(30, 30, 0)), build_points=10, required_points=25,
+                     hit_points=100, max_hit_points=550)
+        tree = entity(71, "wood", wood=140, position=(35, 37, 0))
         workers = [entity(ident, position=(35, 36, 0)) for ident in range(1, 20)]
-        prior = replace(sample(100, center, berries, pig, *workers), created=19)
-        current = replace(sample(110, center, berries, pig, *workers, wood=120, food=270),
-                          created=19, farm_available=True, camera=(35, 35, 0), villager_food_cost=47,
-                          building_wood_costs={"farm": 63, "lumber_camp": 104})
+        workers[0].update(target=71, action=609)
+        prior = replace(sample(100, center, berries, pig, tree, *workers), created=19)
+        current = replace(sample(110, center, berries, pig, house, tree, *workers, wood=120, food=270),
+                          created=19, population=20, cap=22, farm_available=True, camera=(35, 35, 0),
+                          villager_food_cost=47, building_wood_costs={"house": 23, "farm": 63, "lumber_camp": 104})
         commands = [dict(action="train", target=40, code=2, game_s=second, turn=turn, sequence=turn)
                     for turn, second in enumerate((102, 104), 1)]
         history = [prior, current]
@@ -82,19 +87,46 @@ class WorkContinuityTests(unittest.TestCase):
         context = describe_feudal_turn(view, history, commands, (), {}, None, post_feudal=False)
         panel = read_task_panel(EARLY_ECONOMY, dict(screen_tasks=[dict(text="已训练 19/21 个村民。", checked=False)]),
                                 prior.game_s)
+        training_item = dict(status="active", purpose="补足村民任务", next_step="食物够了继续训练村民")
+        items, feedback = update_pending_items(
+            dict(reason="打算多安排两名村民开田", planned_villager_target=29,
+                 pending_items=[dict(id="todo-train", status="active", planned_villager_target=23)]),
+            {"todo-train": training_item}, (), turn=2,
+        )
+        self.assertEqual([row["status"] for row in feedback], ["invalid", "applied"])
         with TemporaryDirectory() as tmp:
             log = Path(tmp) / "actions.jsonl"
             prompt, _, cards, _ = prepare_opening_prompt(
                 view, context, {}, commands, None, action_failures=(), auto_scout_result=None,
                 resource_views=(), pending_site_review=None, last_model_choice=None, post_feudal=False,
                 log=log, turn=3, task_profile=EARLY_ECONOMY, task_panel=panel, samples=history,
+                pending_items=items, pending_feedback=feedback,
             )
-            recorded = json.loads(log.read_text(encoding="utf-8"))["food_tradeoffs"]
+            recorded = json.loads(log.read_text(encoding="utf-8"))
 
         lines = prompt.splitlines()
         heading = lines.index(FOOD_TRADEOFF_HEADING)
         shown = json.loads(lines[heading + 1])
-        self.assertEqual(recorded, shown)
+        summary = prompt.split(PRODUCTION_SUMMARY_HEADING + "\n", 1)[1].split('{"task_progress":', 1)[0]
+        self.assertEqual(summary.splitlines(), [
+            "人口 20/22，当前空位 2。已受理待出生至少 2 名。",
+            "村民任务目标 21 名，按已受理队列还需为任务排 0 单。",
+            "计划达到 23 名在场村民。按已知安排估算，还计划额外排 2 单。"
+            "按当前人口上限，已排及上述待排村民都出生后，至少还缺 2 个空位。",
+        ])
+        economy = json.loads(next(line.removeprefix("当前调配表：") for line in lines if line.startswith("当前调配表：")))
+        self.assertEqual(economy["town_center_production"]["houses_under_construction"],
+                         [dict(tag="H70", build_points=10, required_points=25)])
+        self.assertEqual(economy["costs"]["building_wood"]["house"], 23)
+        feedback_text = next(line.removeprefix("待办更新结果：") for line in lines if line.startswith("待办更新结果："))
+        self.assertIn("回复顶层的 planned_villager_target 未保存", json.loads(feedback_text)[0]["reason"])
+        self.assertEqual(recorded["pending_feedback"], feedback)
+        self.assertEqual(recorded["food_tradeoffs"], shown)
+        pending, = recorded["pending_items"]
+        self.assertEqual(pending["planned_villager_target"], 23)
+        self.assertEqual(pending["training_review"]["status"], "needs_update")
+        self.assertEqual(pending["next_step"], training_item["next_step"])
+        self.assertNotIn("training_review", training_item)
         self.assertLess(prompt.index(FOOD_TRADEOFF_HEADING), prompt.index("当前调配表"))
         self.assertEqual(shown["food"]["gather_targets"], [dict(kind="berries", target="B50", remaining=100)])
         self.assertEqual(shown["food"]["remaining_trends"]["B50"]["readings"],
@@ -109,7 +141,8 @@ class WorkContinuityTests(unittest.TestCase):
         self.assertEqual(shown["training"]["accepted_pending_births_at_least"], 2)
         self.assertEqual(shown["training"]["task_births"]["villagers"]["remaining_after_accepted_orders"], 0)
         self.assertEqual(shown["training"]["villager_food_cost"], 47)
-        self.assertIn('"action":"consult_knowledge"', lines[heading + 2])
+        self.assertEqual(shown["training"]["reassign_worker_ids_by_resource"], {"wood": [1]})
+        self.assertIn("比较调现有人手和再出村", lines[heading + 2])
         self.assertIn("review_if", lines[heading + 2])
         self.assertNotIn(FOOD_TRANSITION_EXPERIENCE, cards)
         self.assertNotIn(load_economy_knowledge()[FOOD_TRANSITION_EXPERIENCE], prompt)

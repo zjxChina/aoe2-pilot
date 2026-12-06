@@ -26,6 +26,31 @@ from xs_fixtures import entity, sample
 
 
 class ActionBatchTests(TestCase):
+    def test_pending_scout_plan_uses_only_its_linked_dispatch(self):
+        plan_text = "派斥候向浆果点补视野"
+        ident = "todo-30-1"
+        planned = dict(status="active", purpose="接续食物", next_step=plan_text, site="berries-31")
+        move = dict(action="move", actors=[50], point=[25, 32])
+        sent = dict(action="scout", target=50, point=move["point"], turn=35, game_s=365,
+                    sequence=22, action_id="35.1", code=13)
+        other_order = {sent["action_id"]: recent_action_summary([sent], [])[0]}
+        view = pending_item_view(planned, (), linked_actions=other_order)
+        self.assertEqual(view["next_step"], plan_text)
+        self.assertIsNone(view["last_action"])
+
+        answer = dict(move, pending_items=[dict(id=ident, status="active", action_step=1)])
+        items, updates = update_pending_items(answer, {ident: planned}, (), 35)
+        rejected = StepResult("not_sent", "view_changed")
+        failed = settle_pending_actions(items, linked_step_outcomes(updates, 35, {1: rejected}))
+        self.assertEqual(pending_item_view(failed[ident], ())["last_action"]["delivery"], "not_sent")
+        accepted = settle_pending_actions(items, linked_step_outcomes(updates, 35, {1: StepResult("accepted")}),
+                                           commands=[sent])
+        view = pending_item_view(accepted[ident], (), linked_actions=other_order)
+        self.assertEqual(view["next_step"], plan_text)
+        self.assertEqual((view["last_action"]["action"], view["last_action"]["status"], view["last_action"]["delivery"],
+                          view["last_action"]["sequence"], view["last_action"]["target"], view["last_action"]["point"]),
+                         ("scout", "accepted", "sent", 22, 50, [25, 32]))
+
     def test_extra_market_requires_an_explicit_purpose_even_if_site_is_confirmed(self):
         market = dict(entity(51, "market", position=(23, 24, 0)), build_points=60, required_points=60)
         worker = entity(31)
@@ -359,6 +384,20 @@ class ActionBatchTests(TestCase):
             dict(pending_items=[dict(id=second_id, status="closed", reason="住房已开始施工")]), pending, sites, 182)
         self.assertEqual(feedback[0]["status"], "applied")
         self.assertEqual(list(pending), [first_id])
+
+    def test_villager_target_outside_a_pending_item_returns_feedback_without_changing_the_plan(self):
+        item = dict(status="active", purpose="补采食人手", next_step="核对空岗", planned_villager_target=23)
+        items = {"todo-12-1": item}
+        for answer, location in (
+            (dict(action="observe", planned_villager_target=21), "回复顶层"),
+            (dict(action="batch", actions=[dict(action="train", planned_villager_target=21)]), "actions[0]"),
+        ):
+            with self.subTest(location=location):
+                preserved, (feedback,) = update_pending_items(answer, items, (), 13)
+                self.assertEqual(preserved, items)
+                self.assertEqual(feedback["status"], "invalid")
+                self.assertIn(f"{location}的 planned_villager_target 未保存", feedback["reason"])
+                self.assertIn("pending_items 列表的对应事项", feedback["reason"])
 
     def test_existing_items_can_reuse_model_reason_with_precise_errors(self):
         item = dict(status="active", purpose="建磨坊", next_step="确认旧地基")

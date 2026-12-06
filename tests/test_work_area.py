@@ -104,7 +104,7 @@ class WorkAreaTests(unittest.TestCase):
                 self.assertEqual(work["delivery_history"], dict(window_game_s=100, by_dropoff=[dict(
                     id=10, kind="town_center", delivery_count=3, worker_ids=[11, 12],
                     first_game_s=11, last_game_s=13, observed_span_game_s=2)]))
-                self.assertEqual(work["nearest_other_dropoffs"], [dict(id=20, kind=facility, straight_tiles=1.0)])
+                self.assertEqual(work["nearest_other_dropoffs"], [dict(id=20, kind=facility, straight_tiles=0.7)])
 
     def test_offscreen_wood_workers_remain_visible_as_a_revisit_option(self):
         center = entity(10, "town_center", position=(31, 30, 0))
@@ -156,10 +156,10 @@ class WorkAreaTests(unittest.TestCase):
         self.assertEqual(summary["workers"], 1)
         self.assertEqual(summary["visible_sources"], 0)
         self.assertEqual(summary["last_confirmed_delivery"]["kind"], "town_center")
-        self.assertEqual(summary["nearest_dropoff"]["straight_tiles"], 12.5)
+        self.assertEqual(summary["nearest_dropoff"]["straight_tiles"], 10.0)
         self.assertEqual(summary["last_relocation"],
                          {"game_s": 11, "from_tile": [13.5, 10.5],
-                          "from_nearest_dropoff": {"id": 10, "kind": "town_center", "straight_tiles": 3.5}})
+                          "from_nearest_dropoff": {"id": 10, "kind": "town_center", "straight_tiles": 1.0}})
         decision = parse_decision({"action": "camera", "site": "W1"}, targets, map_actions=True,
                                   feudal=True, survey_sites=[area])
         self.assertEqual(map_command(decision, after, after, (1621, 909)), 4)
