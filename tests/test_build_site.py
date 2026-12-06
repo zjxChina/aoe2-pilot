@@ -281,9 +281,26 @@ class BuildSiteTests(unittest.TestCase):
                 summary, = recent_action_summary([], [feedback])
                 self.assertEqual(summary["resource_options"], [option, recheck])
                 self.assertEqual(summary["delivery"], "not_sent")
+                self.assertIn("林区编号有 forest-41", summary["feedback"])
+                self.assertIn("提交回执里的 camera_action", summary["feedback"])
         plan = resolve_build_site(dict(selected, site="forest-41"), view.entities,
                                   view, self.size, {}, resource_report=report)
         self.assertEqual(plan["site_grounding"]["source_ids"], [41, 42, 43])
+
+    def test_lumber_rejection_requests_visibility_when_no_site_or_recheck_is_available(self):
+        worker = entity(11, position=(20, 20, 0))
+        trees = [entity(40 + i, "wood", wood=100, position=(20.5 + 2 * i, 20.5, 0)) for i in range(3)]
+        view = replace(sample(30, worker, *trees), camera=(20, 20, 0))
+        checked = dict(site="forest-50", tile=[33.5, 21.5], state="reviewed_no_current_target", camera_reachable=True)
+        selected = dict(site="forest-40", tile=[20.5, 20.5], state="visible", current_target_count=3)
+        report = {"wood": {"sites": [selected, checked]}}
+        request = dict(action="build", building="lumber_camp", actors=[11], site=selected["site"])
+        with self.assertRaises(ActionCheckError) as rejected:
+            resolve_build_site(request, view.entities, view, self.size, {}, resource_report=report)
+        self.assertEqual(rejected.exception.reason_code, "woodline_unconfirmed")
+        self.assertEqual(rejected.exception.details["source_ids"], [40, 41, 42])
+        self.assertEqual(rejected.exception.details["resource_options"], [])
+        self.assertIn("当前需要先补视野", str(rejected.exception))
 
     def test_mill_prefers_clearance_even_when_it_has_a_food_anchor(self):
         center = entity(10, "town_center", position=(24, 94, 0))

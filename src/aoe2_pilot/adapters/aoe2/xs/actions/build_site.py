@@ -121,13 +121,34 @@ def passage_risk(geometry, building):
             sum(row["gap_tiles"] == 0 for row in gaps))
 
 
-def service_area_option(area):
+def service_area_option(area, *, infer_recheck=True):
     option = {key: area[key] for key in ("site", "tile", "state", "resource_kind", "build_anchor", "camera_action",
                                         "known_resources", "current_target_count") if key in area}
-    if (area.get("state") in (None, "reviewed_no_current_target")
+    if (infer_recheck and area.get("state") in (None, "reviewed_no_current_target")
             and (area.get("camera_reachable") or area.get("toward"))):
         option["camera_action"] = dict(action="camera", site=area["site"])
     return option
+
+
+def lumber_area_rejection(reason, message, known_sites, *, site=None, anchor_id=None, details=None):
+    options = []
+    rejected_anchor = f"W{anchor_id}" if anchor_id is not None else None
+    for _, area in known_sites:
+        option = service_area_option(area, infer_recheck=False)
+        if area["site"] == site or (rejected_anchor and option.get("build_anchor") == rejected_anchor):
+            option.pop("build_anchor", None)
+        if option.get("build_anchor") or option.get("camera_action"):
+            options.append(option)
+    visible_sites = [option["site"] for option in options if option.get("build_anchor")]
+    details = dict(details or {}, selected_site=site, resource_options=options)
+    can_recheck = bool(details.get("camera_action")) or any(option.get("camera_action") for option in options)
+    if visible_sites:
+        message += f"本轮可绑定的林区编号有 {'、'.join(visible_sites)}，可填入 site。"
+    if can_recheck:
+        message += "可原样提交回执里的 camera_action 回查，再用新观察确认林区。"
+    if not visible_sites and not can_recheck:
+        message += "当前需要先补视野。看到可确认的连片树林后，再决定是否建造。"
+    return ActionCheckError(reason, message, stage="site_resolution", details=details)
 
 
 def working_area(work_areas, site):
@@ -154,6 +175,9 @@ def resource_area(building, site, anchor_id, targets, snapshot, size, work_areas
     elif site is not None:
         area = working_area(work_areas, site)
         if area is None:
+            if building == "lumber_camp":
+                raise lumber_area_rejection("site_resources_unconfirmed", "本轮没有这个林区或工作区编号。",
+                                            known_sites, site=site)
             raise ValueError("本轮没有该资源区、工作区或资源编号。可从当前观察重选，或先换视野回查。")
         if area.get("dropoff_building", AREA_BUILDINGS.get(site)) != building:
             raise ValueError("该建筑不适用于指定的当前工作区")
@@ -177,6 +201,14 @@ def resource_area(building, site, anchor_id, targets, snapshot, size, work_areas
                and dist(center, row["position"][:2]) <= WORK_AREA_TILES
                and entity_in_playfield(row, snapshot, size)]
     if not sources or (anchor_id is not None and all(row["id"] != anchor_id for row in sources)):
+        if building == "lumber_camp":
+            details = {}
+            if site is not None:
+                infer_recheck = known is None and not map_point_visible(center, snapshot, size)
+                details = service_area_option(area, infer_recheck=infer_recheck)
+                details.pop("build_anchor", None)
+            raise lumber_area_rejection("site_resources_unconfirmed", "指定区域没有当前画面可确认的木材目标。",
+                                        known_sites, site=site, anchor_id=anchor_id, details=details)
         raise ActionCheckError("site_resources_unconfirmed", "指定区域没有当前画面可确认的资源，可移镜头回查或派单位补视野。",
                                stage="site_resolution", details=service_area_option(area) if site is not None else None)
     if building == "lumber_camp":
@@ -185,15 +217,9 @@ def resource_area(building, site, anchor_id, targets, snapshot, size, work_areas
         selected = selected or area_anchor(center, sources, targets)
         group = connected_trees(sources, selected) if selected else []
         if len(group) < 2:
-            options = [option for _, row in known_sites
-                       if (option := service_area_option(row)).get("camera_action")
-                       or (row["site"] != site and option.get("build_anchor"))]
-            raise ActionCheckError(
-                "woodline_unconfirmed", "所选区域目前只确认到散树，伐木场需要绑定当前可确认的连片树林。"
-                "可先用城镇中心交木，也可回查或另选林区。风险确认不能替代服务区证据。",
-                stage="site_resolution",
-                details={"selected_site": site, "source_ids": [row["id"] for row in sources],
-                         "resource_options": options})
+            raise lumber_area_rejection(
+                "woodline_unconfirmed", "所选区域目前只确认到散树，伐木场需要绑定当前可确认的连片树林。",
+                known_sites, site=site, anchor_id=anchor_id, details={"source_ids": [row["id"] for row in sources]})
         sources = group
     return center, sources
 
@@ -299,6 +325,9 @@ def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(
                 site, anchor_id = None, ident
                 answer = dict(answer, site=None, resource_id=anchor_id)
         if site is None and anchor_id is None:
+            if building == "lumber_camp":
+                raise lumber_area_rejection("service_area_required", "伐木场须用 site 或本轮 resource_id 绑定连片树林。",
+                                            known_sites)
             working_sites = [area for row in work_areas.values() for area in (row, row.get("other_area"))
                              if area and area.get("dropoff_building", AREA_BUILDINGS.get(area["site"])) == building]
             options = [service_area_option(row) for row in (*working_sites, *(row for _, row in known_sites))]

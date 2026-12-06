@@ -441,6 +441,9 @@ class ResourceReportTests(unittest.TestCase):
                                view.targets, current, dimensions, context.work_areas, resource_report=report)
         self.assertEqual(stale.exception.reason_code, "site_resources_unconfirmed")
         self.assertEqual(stale.exception.details["camera_action"], site["camera_action"])
+        self.assertEqual([row["camera_action"] for row in stale.exception.details["resource_options"]],
+                         [site["camera_action"]])
+        self.assertIn("提交回执里的 camera_action", str(stale.exception))
 
         after = replace(before, game_s=15, entities={k: v for k, v in before.entities.items() if k != 55})
         view = observe_turn(after, Image.new("RGB", dimensions), [before, empty, current], (), (look,),
