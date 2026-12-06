@@ -126,12 +126,14 @@ class ResourceReportTests(unittest.TestCase):
         order = resolve_build_site(proposal, view.targets, snapshot, size, context.work_areas, resource_report=report)
         review = build_site_review(dict(order, **site_context(order, snapshot, size)), resource_report=report)
         self.assertEqual(review["site_resource"]["source_kinds"], {"livestock": 1})
-        self.assertEqual(review["resource_options"], [dict(resource_report_for_prompt(report)["food"]["sites"][0], stock="food")])
+        self.assertEqual(review["resource_options"], [dict(resource_report_for_prompt(report)["food"]["sites"][0],
+                                                          stock="food", proposed_mill_straight_tiles=4.3)])
         feedback = site_review_feedback(review)
         self.assertIn("拟服务区 F1", feedback)
         self.assertIn("实际绑定 家畜 1", feedback)
         self.assertIn(f"{berry_site['site']}（浆果）", feedback)
         self.assertIn("资源区到已知交付点 town_center 10", feedback)
+        self.assertIn("到这次拟建磨坊约 4.3 格直线距离", feedback)
         self.assertIn("记录时可用 resource_id B31", feedback)
         with TemporaryDirectory() as tmp:
             log = Path(tmp) / "actions.jsonl"
@@ -251,6 +253,9 @@ class ResourceReportTests(unittest.TestCase):
         self.assertIn("当前可采编号和余量待确认", feedback)
         self.assertIn("先向上接近", feedback)
         self.assertIn("直线距离中位数增加 0.8 格", feedback)
+        fruit = next(row for row in review["resource_options"] if row["site"] == "S1")
+        self.assertGreater(fruit["proposed_mill_straight_tiles"], fruit["nearest_dropoff"]["straight_tiles"])
+        self.assertNotIn("build_anchor", fruit)
 
         with TemporaryDirectory() as tmp:
             log = Path(tmp) / "actions.jsonl"
@@ -304,7 +309,7 @@ class ResourceReportTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             log = Path(tmp) / "actions.jsonl"
             for profile in (None, EARLY_ECONOMY):
-                prompt, _, _ = prepare_opening_prompt(
+                prompt, _, _, _ = prepare_opening_prompt(
                     view, context, {}, (), None, action_failures=(), auto_scout_result=None, resource_views=(),
                     pending_site_review=None, last_model_choice=None,
                     post_feudal=False, log=log, turn=1, task_profile=profile)
@@ -336,7 +341,7 @@ class ResourceReportTests(unittest.TestCase):
                 context = describe_feudal_turn(view, history, (), (), {}, None, post_feudal=False)
                 facts = food_decision_facts(snapshot, context)
                 items, reviews = review_pending_items(items, facts, turn, snapshot=snapshot, samples=history)
-                prompt, _, _ = prepare_opening_prompt(
+                prompt, _, _, _ = prepare_opening_prompt(
                     view, context, {}, (), None, action_failures=(), auto_scout_result=None, resource_views=(),
                     pending_site_review=None, last_model_choice=None, post_feudal=False, log=log,
                     turn=turn, task_profile=EARLY_ECONOMY, samples=history, pending_items=items, pending_reviews=reviews,

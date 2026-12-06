@@ -17,7 +17,9 @@ from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import WORK_ACTIONS_GUI
 from aoe2_pilot.adapters.aoe2.xs.bridge.xs_bridge import PACKET
 from aoe2_pilot.adapters.aoe2.xs.observation.production import town_center_production
 from aoe2_pilot.adapters.aoe2.xs.observation.prompt_context import DROPOFF_COMPARISON_GUIDE, GAME_ACTIONS_GUIDE
-from aoe2_pilot.adapters.aoe2.xs.observation.task_observation import read_task_panel, task_green_strikes, task_instructions
+from aoe2_pilot.adapters.aoe2.xs.observation.task_observation import (
+    read_task_panel, task_green_strikes, task_instructions, task_turn_context,
+)
 from aoe2_pilot.adapters.aoe2.xs.observation.task_result import read_task_result
 from aoe2_pilot.adapters.aoe2.xs.runtime.runner import play
 from aoe2_pilot.adapters.aoe2.xs.trials.early_economy import EARLY_ECONOMY, evaluate_early_economy, lesson_progress
@@ -261,12 +263,31 @@ class EarlyEconomyTests(TestCase):
         self.assertEqual((queue["villagers_alive"], queue["accepted_pending_birth_at_least"],
                           queue["villagers_with_accepted_orders_at_least"]), (20, 1, 21))
         progress = task_training_progress(EARLY_ECONOMY, queue)["villagers"]
-        self.assertEqual(progress, dict(target=21, births_still_needed=1, remaining_after_accepted_orders=0,
+        self.assertEqual(progress, dict(target=21, villagers_alive=20, accepted_pending_birth_at_least=1,
+                                        births_still_needed=1, remaining_after_accepted_orders=0,
                                         covered_by_accepted_orders=True))
         self.assertFalse(task_progress(EARLY_ECONOMY, after, [before])["tasks"]["villagers"]["complete"])
+        train = dict(action="production", operation="train", item="villager", tasks=["villagers"])
+        panel = read_task_panel(EARLY_ECONOMY, {"screen_tasks": [dict(text="已训练 20/21 个村民。", checked=False)]},
+                                after.game_s)
+        prompt, state = task_turn_context(EARLY_ECONOMY, after, [before], production=queue, foundations=(), panel=panel)
+        self.assertIn("已出生并在场 20 名，已受理待出生至少 1 名", prompt)
+        self.assertIn("还有 1 名等出生，为这个任务还需排 0 单。是否为发展经济多出村，由你决定。", prompt)
+        self.assertIn("villagers", state["task_progress"]["remaining_tasks"])
+        self.assertNotIn(train, state["task_actions"])
+
+        higher_panel = dict(panel, rows=[dict(panel["rows"][0], target=22)])
+        prompt, state = task_turn_context(EARLY_ECONOMY, after, [before], production=queue, foundations=(),
+                                          panel=higher_panel)
+        self.assertIn("按已受理队列还需为任务排 1 单。", prompt)
+        self.assertIn(train, state["task_actions"])
+
         unknown = town_center_production(after, [], [accepted])
         self.assertIsNone(unknown["accepted_pending_birth_at_least"])
         self.assertFalse(task_training_progress(EARLY_ECONOMY, unknown)["villagers"]["covered_by_accepted_orders"])
+        prompt, state = task_turn_context(EARLY_ECONOMY, after, [before], production=unknown, foundations=(), panel=panel)
+        self.assertIn("待出生人数未确认。还需排几单待核对。", prompt)
+        self.assertIn(train, state["task_actions"])
 
     def test_task_matching_uses_current_goals_and_can_configure_a_different_objective(self):
         workers = [entity(ident) for ident in range(100, 121)]

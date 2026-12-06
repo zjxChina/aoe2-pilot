@@ -378,14 +378,19 @@ def resource_options(decision, report):
             continue
         for site in resource["sites"]:
             candidate = site.get("build_anchor")
-            if site["state"] not in ("visible", "recheck", "unreviewed"):
+            if site["state"] not in ("visible", "recheck", "unreviewed") and not site.get("scout_action"):
                 continue
             if candidate:
                 if candidate in selected or selected_ids.intersection(site.get("source_ids", ())):
                     continue
-            elif not site.get("camera_action") or dist(site["tile"], anchor) <= WORK_AREA_TILES:
+            elif (not (site.get("camera_action") or site.get("scout_action"))
+                  or dist(site["tile"], anchor) <= WORK_AREA_TILES):
                 continue
-            options.append(dict({key: value for key, value in site.items() if key != "source_ids"}, stock=kind))
+            option = dict({key: value for key, value in site.items() if key != "source_ids"}, stock=kind)
+            if decision["building"] == "mill" and site.get("resource_kind") == "berries":
+                # Use the same representative point as the site's nearest existing drop-off.
+                option["proposed_mill_straight_tiles"] = round(dist(site["tile"], decision["point"]), 1)
+            options.append(option)
     return options
 
 

@@ -33,13 +33,13 @@ from .production_rally import production_rallies
 from .resource_ledger import food_budget, planned_building_budget, resource_comparison, resource_ledger
 from .resource_report import dropoff_comparisons, dropoff_focus, mining_survey_feedback, referenced_site
 from .resource_report import resource_report, scout_site_view
-from .pending_item import pending_item_view, pending_sites
+from .pending_item import keep_food_recovery_work, pending_item_view, pending_sites
 from .staffing_balance import staffing_balance_context
 from .task_observation import task_turn_context
 from .work_area import WORK_AREAS, resource_work_area, summarize_work_areas
 from .work_continuity import (
-    build_work_reassignment, observed_reassignment, queued_gather_requests, recent_resource_reassignments,
-    recent_worker_queue_requests,
+    build_work_reassignment, farm_queued_followup, farm_staffing_choices, observed_reassignment, queued_gather_requests,
+    recent_resource_reassignments, recent_worker_queue_requests,
 )
 from .workforce import dispatch_descriptions, recent_dispatch, resource_allocation, staffing_context
 from .workforce import work_source_status, worker_jobs, workforce_context
@@ -103,7 +103,7 @@ def observe_turn(observed, image, samples, initial, commands, *, feudal_trial, m
                            foundations, jobs)
 
 
-def farm_job_context(view, staffing, construction, commands, samples):
+def farm_job_context(view, staffing, construction, commands, samples, queue_requests=()):
     """Describe confirmed openings separately from unfinished work and possible new farms."""
     snapshot = view.snapshot
     jobs = dict(under_construction=[f"P{ident}" for ident, state in sorted(view.farm_states.items())
@@ -132,21 +132,25 @@ def farm_job_context(view, staffing, construction, commands, samples):
                 entry["builder_id"] = order["actors"][0]
                 if review := build_work_reassignment(order, samples):
                     entry["work_reassignment"] = observed_reassignment(review, view.farm_states, food_workers=food_workers)
+                if followup := farm_queued_followup(order, queue_requests, entry):
+                    entry["queued_followup"] = followup
             evidence.append(entry)
         jobs["recent_builds"] = evidence
-    if snapshot.farm_available is not True and (staffing["open_farm_ids"] or staffing["current_gather_targets"]["food"]):
-        return jobs
-    cost = snapshot.building_cost("farm")
-    build = dict(unlocked=snapshot.farm_available, wood=snapshot.wood, wood_cost=cost, dropoff_sites=[])
-    if (build["unlocked"] is True and build["wood"] >= cost
-            and any(row["kind"] == "worker" and available_worker(row, reassign=True)
-                    for row in view.targets.values())):
-        occupied = occupied_tiles(snapshot, construction)
-        options = farm_search_options(view.targets, snapshot, view.capture_size, occupied)
-        build["dropoff_sites"] = [f"{LABELS[view.targets[option['site']]['kind']]}{option['site']}" for option in options]
-        if not options and (rechecks := farm_view_options(view, finished_dropoffs(snapshot, "food"))):
-            build["sites_to_recheck"] = rechecks
-    return dict(jobs, new_farm=build)
+    workers = {actor: row for actor, row in view.targets.items() if available_worker(row, reassign=True)}
+    open_farms = staffing["open_farm_ids"]
+    if snapshot.farm_available is True or not (open_farms or staffing["current_gather_targets"]["food"]):
+        cost = snapshot.building_cost("farm")
+        build = dict(unlocked=snapshot.farm_available, wood=snapshot.wood, wood_cost=cost, dropoff_sites=[])
+        jobs["new_farm"] = build
+        if build["unlocked"] is True and build["wood"] >= cost and workers:
+            occupied = occupied_tiles(snapshot, construction)
+            options = farm_search_options(view.targets, snapshot, view.capture_size, occupied)
+            build["dropoff_sites"] = [f"{LABELS[view.targets[option['site']]['kind']]}{option['site']}" for option in options]
+            if not options and (rechecks := farm_view_options(view, finished_dropoffs(snapshot, "food"))):
+                build["sites_to_recheck"] = rechecks
+    if workers and (open_farms or jobs.get("new_farm", {}).get("dropoff_sites")):
+        jobs["staffing_choices"] = farm_staffing_choices(workers, view.worker_jobs)
+    return jobs
 
 
 def farm_view_options(view, rows):
@@ -224,8 +228,8 @@ def describe_feudal_turn(view, samples, commands, action_failures, previous_work
         allocation["recent_gather_order"] = dispatch
     if queued := queued_gather_requests(observed, commands):
         allocation["queued_gather_requests"] = queued
-    if requested := recent_worker_queue_requests(observed, commands):
-        allocation["recent_worker_queue_requests"] = requested
+    if queue_requests := recent_worker_queue_requests(observed, commands):
+        allocation["recent_worker_queue_requests"] = queue_requests
     castle_phase = castle_trial and observed.age >= 1
     budget = None if post_feudal or castle_phase else food_budget(observed, economy, observed.upgrade_food)
     research_queue = None if post_feudal else feudal_queue_feedback(observed, samples, commands, castle=castle_phase)
@@ -251,13 +255,17 @@ def describe_feudal_turn(view, samples, commands, action_failures, previous_work
     reports = resource_report(observed, samples, view.targets.keys(), descriptions, food, farm_targets,
                               work_areas, look_options)
     if berry_review := food.get("scout_berry_review"):
-        if site := referenced_site(reports["food"]["sites"], berry_review["site"]):
+        site = referenced_site(reports["food"]["sites"], berry_review["site"])
+        if site:
             berry_review["site"] = site["site"]
-        if berry_review["state"] == "no_current_target":
-            berry_review.update(scout_site_view(view, berry_review["tile"], commands) or {})
+        if berry_review["state"] == "no_current_target" and (scouting := scout_site_view(view, berry_review["tile"], commands)):
+            berry_review.update(scouting)
+            if site and not site["current_target_count"]:
+                site.update(scouting)
     allocation["resource_report"] = reports
     allocation["staffing"] = staffing_context(workforce, production, allocation, farm_targets)
-    allocation["staffing"]["farm_jobs"] = farm_job_context(view, allocation["staffing"], construction, commands, samples)
+    allocation["staffing"]["farm_jobs"] = farm_job_context(view, allocation["staffing"], construction, commands, samples,
+                                                          queue_requests)
     food["continuity"] = food_continuity(observed, descriptions, open_farms=farm_targets,
                                          rejected_targets=allocation["resources"]["food"].get("recently_rejected_targets", ()))
     if livestock := livestock_food_options(view):
@@ -383,7 +391,7 @@ def prepare_opening_prompt(view, context, evidence, commands, previous_error, *,
     resource_stats = visible_resource_stats(observed, capture_size)
     owned_buildings = owned_building_status(observed)
     research_costs = upcoming_research_costs(observed, post_feudal=post_feudal, castle_trial=castle_trial)
-    pending_items = pending_items or {}
+    pending_items = {} if pending_items is None else pending_items
     pending_reviews = pending_reviews or {}
     building_budget = planned_building_budget(observed, pending_items.values())
     linked = {item["last_action"]["action_id"] for item in pending_items.values() if "last_action" in item}
@@ -391,6 +399,8 @@ def prepare_opening_prompt(view, context, evidence, commands, previous_error, *,
         view, context, samples, commands, research_costs=research_costs, building_budget=building_budget,
         stockpile_targets=stockpile_targets, action_feedback=action_feedback, decision_reasons=decision_reasons,
         staffing_review=staffing_review, turn=turn, linked=linked)
+    if staffing_review is not None:
+        pending_items = keep_food_recovery_work(pending_items, staffing_review.food_recovery)
     action_summary = actions[-6:]
     report = context.allocation["resource_report"]
     if pending_site_review and pending_site_review["building"] in RESOURCES:
@@ -500,4 +510,4 @@ def prepare_opening_prompt(view, context, evidence, commands, previous_error, *,
                      **({"staffing_review": review} if review else {}),
                      **({"staffing_review_state": staffing_review.state()} if staffing_review is not None else {}),
                      **{f"{resource}_area": context.work_areas.get(resource) for resource in WORK_AREAS}))
-    return task_prompt + food_prompt + prompt, resource_views, cards
+    return task_prompt + food_prompt + prompt, resource_views, cards, pending_items

@@ -19,7 +19,7 @@ OPEN_STATUSES = ("active", "deferred")
 CLOSED_STATUSES = ("completed", "closed")
 MAX_PENDING_ITEMS = 3
 ITEM_FIELDS = ("purpose", "next_step", "site", "temporary_work", "staffing_intent", "after_delivery",
-               "review_if", "planned_buildings", "search_for")
+               "review_if", "planned_buildings", "search_for", "food_recovery_work")
 PENDING_ITEMS_SCHEMA = 3
 STAGE_NAMES = ("黑暗", "封建", "城堡", "帝王")
 STAGE_PURPOSE = re.compile(
@@ -34,6 +34,31 @@ def purpose_key(purpose):
 
 def pending_sites(context):
     return [site for row in context.allocation["resource_report"].values() for site in row["sites"]] + context.survey_sites
+
+
+def keep_food_recovery_work(items, episode):
+    """Attach accepted redirects to an existing food item without changing its staffing intent."""
+    if not episode or not episode["redirected"]:
+        return items
+    ident = episode.get("pending_item_id")
+    if ident is None:
+        ident = next((ident for ident, item in items.items()
+                      if (item.get("staffing_intent") or {}).get("expected_resource") == "food"
+                      and not item.get("temporary_work")), None)
+    item = items.get(ident)
+    if not item or item.get("temporary_work"):
+        return items
+    previous = item.get("food_recovery_work", {})
+    since_turn = episode["start_turn"]
+    if previous.get("since_turn") == since_turn and not previous["assignments"]:
+        return items  # The model cleared this cohort.
+    assignments = {row["actor"]: row for row in previous.get("assignments", ())}
+    assignments.update((actor, dict(actor=actor, **order)) for actor, order in episode["redirected"].items())
+    work = dict(previous, since_turn=since_turn, assignments=[assignments[actor] for actor in sorted(assignments)])
+    if not previous and item["status"] == "deferred" and item.get("review_if"):
+        work["use_review_if"] = True
+    episode["pending_item_id"] = ident
+    return dict(items, **{ident: dict(item, food_recovery_work=work)}) if work != previous else items
 
 
 def update_pending_items(answer, items, sites, turn, *, worker_ids=None, game_s=None, snapshot=None, commands=()):
@@ -257,6 +282,12 @@ def parse_pending_item(request, previous, sites, *, worker_ids=None, game_s=None
         if problem:
             return None, problem
         item["temporary_work"] = work
+    if recovery := (current or {}).get("food_recovery_work"):
+        item["food_recovery_work"] = recovery
+        if "temporary_work" in request and request["temporary_work"] is None:
+            item["food_recovery_work"] = dict(recovery, assignments=[])
+        elif "review_if" in request and (status == "deferred" or condition is None):
+            item["food_recovery_work"] = dict(recovery, use_review_if=condition is not None)
     old_intent = (current or {}).get("staffing_intent")
     staffing = request.get("staffing_intent", old_intent)
     if staffing is not None:
@@ -416,7 +447,9 @@ def staffing_intent_review(item, snapshot, allocation, worker_states):
 
 
 def temporary_work_review(item, site, snapshot, allocation, worker_states, *, due=False):
-    work = item["temporary_work"]
+    recovery = item.get("food_recovery_work", {}) if "temporary_work" not in item else {}
+    assignments = {row["actor"]: row for row in recovery.get("assignments", ())}
+    work = item.get("temporary_work") or dict(actors=list(assignments), review_resource="food")
     resource = work["review_resource"]
     resources = allocation["resources"]
 
@@ -425,7 +458,7 @@ def temporary_work_review(item, site, snapshot, allocation, worker_states, *, du
     anchor = (site or {}).get("tile") or item.get("site_tile")
     mine_ids = (site or {}).get("historical_mine_ids") if resource in ("gold", "stone") else None
     candidates = []
-    if "site" not in item:
+    if assignments or "site" not in item:
         candidates = [tag for tag in balance["current_targets"] if tag in offered]
     elif anchor is not None:
         for ident, row in snapshot.entities.items():
@@ -439,13 +472,24 @@ def temporary_work_review(item, site, snapshot, allocation, worker_states, *, du
                   state="targets_visible" if candidates else "waiting_for_targets",
                   current_targets=candidates,
                   current_jobs=observed_actor_jobs(work["actors"], snapshot, allocation, worker_states))
-    if due and resource == "food":
-        staffing = allocation["staffing"]
+    if assignments:
+        review["source"] = "accepted_recovery_dispatches"
+        for job in review["current_jobs"]:
+            order = assignments[job["id"]]
+            job["accepted_temporary_assignment"] = dict(resource=order["resource"], turn=order["turn"])
+    if resource != "food":
+        return review
+    staffing = allocation["staffing"]
+    open_farms = [tag for tag in staffing.get("open_farm_ids", ()) if tag in offered]
+    if assignments and open_farms and not recovery.get("use_review_if"):
+        review["recheck_trigger"] = "open_farm_observed"
+        due = True
+    if due:
         farm = staffing.get("farm_jobs", {}).get("new_farm", {})
         options = farm_build_options(staffing)
         cost = options.get("farm_wood_cost")
         review["food_options"] = dict(
-            open_farms=[tag for tag in staffing.get("open_farm_ids", ()) if tag in offered],
+            open_farms=open_farms,
             **options, wood_stock=snapshot.wood,
             wood_after_one_farm=snapshot.wood - cost if cost is not None and snapshot.wood >= cost else None,
             farm_sites_to_recheck=farm.get("sites_to_recheck", []),
@@ -474,6 +518,7 @@ def pending_item_view(item, sites, *, snapshot=None, allocation=None, samples=()
     site = pending_item_site(item, sites) if "site" in item else None
     result = dict(item)
     result.pop("stage_review", None)
+    recovery = result.pop("food_recovery_work", {})
     if review is not None:
         result["review"] = review
     if resource_search is not None and "search_for" in item:
@@ -489,18 +534,24 @@ def pending_item_view(item, sites, *, snapshot=None, allocation=None, samples=()
                                           observed_age=STAGE_NAMES[snapshot.age], game_s=snapshot.game_s)
     keys = ("state", "last_seen_game_s", "sighting_game_s", "last_checked_game_s",
             "current_target_count", "last_seen_remaining", "current_remaining", "known_resources",
-            "camera_action", "build_anchor")
+            "camera_action", "build_anchor", "scout_action", "scout_state", "scout_destination")
     if site:
         result["site_observation"] = {key: site[key] for key in keys if key in site}
         if site["site"] != item["site"]:
             result["site_observation"]["matched_site"] = site["site"]
     elif "site" in item:
         result["site_observation"] = {"state": "reference_not_in_current_report"}
+    elif item.get("search_for") in ("food", "berries") and "search_review" in result:
+        recheck = next((row for row in sites if row.get("resource_kind") == "berries"
+                        and (row.get("scout_action") or row.get("scout_state"))), None)
+        if recheck:
+            result["search_review"]["site_recheck"] = {key: recheck[key] for key in ("site", *keys) if key in recheck}
     if snapshot is not None and "after_delivery" in item:
         result["after_delivery_review"] = delivery_review(item["after_delivery"], snapshot, samples)
-    if snapshot is not None and allocation is not None and ("temporary_work" in item or "staffing_intent" in item):
+    temporary = "temporary_work" in item or bool(recovery.get("assignments"))
+    if snapshot is not None and allocation is not None and (temporary or "staffing_intent" in item):
         jobs = worker_jobs(snapshot, samples, {}) if jobs is None else jobs
-        if "temporary_work" in item:
+        if temporary:
             due = "review_due_since" in item or (review or {}).get("status") == "met"
             result["temporary_work_review"] = temporary_work_review(item, site, snapshot, allocation, jobs, due=due)
         if "staffing_intent" in item:

@@ -9,7 +9,9 @@ from unittest.mock import Mock, patch
 
 from PIL import Image
 
-from aoe2_pilot.adapters.aoe2.xs.observation.pending_item import pending_item_view, update_pending_items
+from aoe2_pilot.adapters.aoe2.xs.observation.pending_item import (
+    PENDING_ITEMS_SCHEMA, keep_food_recovery_work, pending_item_view, review_pending_items, update_pending_items,
+)
 from aoe2_pilot.adapters.aoe2.xs.observation.staffing_balance import staffing_balance_context
 from aoe2_pilot.adapters.aoe2.xs.observation.staffing_review import StaffingReview
 from aoe2_pilot.adapters.aoe2.xs.observation.task_observation import read_task_panel, task_instructions
@@ -19,7 +21,7 @@ from aoe2_pilot.adapters.aoe2.xs.observation.turn_observation import (
 from aoe2_pilot.adapters.aoe2.xs.runtime.runner import play
 from aoe2_pilot.adapters.aoe2.xs.trials.early_economy import EARLY_ECONOMY
 from aoe2_pilot.adapters.aoe2.xs.trials.feudal_goal import feudal_prompt, opening_instructions, opening_tool_instructions, upcoming_research_costs
-from aoe2_pilot.adapters.aoe2.xs.trials.records import staffing_review_history
+from aoe2_pilot.adapters.aoe2.xs.trials.records import pending_items_history, staffing_review_history
 from aoe2_pilot.core.model import ModelError
 from xs_fixtures import entity, sample
 
@@ -96,8 +98,8 @@ class StaffingReviewTests(unittest.TestCase):
                     task_panel=panel if profile is not None else None,
                 )
 
-            normal, normal_views, normal_cards = prepare(None)
-            lesson, lesson_views, lesson_cards = prepare(EARLY_ECONOMY)
+            normal, normal_views, normal_cards, _ = prepare(None)
+            lesson, lesson_views, lesson_cards, _ = prepare(EARLY_ECONOMY)
 
         self.assertEqual((normal_views, normal_cards), (lesson_views, lesson_cards))
         for instructions in (opening_instructions(), task_instructions(EARLY_ECONOMY)):
@@ -417,6 +419,58 @@ class StaffingReviewTests(unittest.TestCase):
         self.assertEqual(opened["redirected_workers"], dispatched["redirected_workers"])
         tracker.acknowledge()
         self.assertNotIn("food_recovery", tracker.observe(replace(finished, game_s=21), shortage, {}, (), turn=6))
+
+    def test_food_recovery_work_persists_in_the_food_item_after_notice_and_respects_deferral(self):
+        ident = "todo-2-1"
+        item = dict(status="active", purpose="接续采食", next_step="再看食物来源", site="berries-21",
+                    staffing_intent=dict(expected_resource="food", actors=[13]),
+                    review_if={"all": [dict(metric="food_stock", op="gte", value=500)]})
+        unrelated = dict(status="active", purpose="补住房", next_step="找空地")
+        episode = dict(start_turn=4, redirected={11: dict(resource="wood", turn=5)})
+        items = keep_food_recovery_work({ident: item, "todo-2-2": unrelated}, episode)
+        episode["redirected"][12] = dict(resource="wood", turn=5)
+        items = keep_food_recovery_work(items, episode)
+        self.assertEqual(items[ident]["staffing_intent"], item["staffing_intent"])
+        self.assertIs(items["todo-2-2"], unrelated)
+        checkpoint = dict(event="pending_items", schema_version=PENDING_ITEMS_SCHEMA, items=items)
+        items, _ = pending_items_history([json.loads(json.dumps(checkpoint))])
+        self.assertIs(keep_food_recovery_work(items, None), items)
+
+        farm, tree = entity(50, "farm"), entity(31, "wood", wood=100)
+        worker = entity(11, action=609, target=31)
+        snapshot = sample(21, farm, tree, worker, dict(worker, id=12), entity(13))
+        state = allocation(food_workers=[13], targets=["P50"])
+        state["staffing"]["open_farm_ids"] = ["P50"]
+        state["resources"]["wood"] = dict(worker_ids=[11, 12], current_targets=["W31"])
+        facts = dict(food=dict(stock=446), wood=dict(stock=90))
+        items, reviews = review_pending_items(items, facts, 7)
+        review = pending_item_view(items[ident], (), snapshot=snapshot, allocation=state, review=reviews[ident])
+        self.assertEqual(review["review"]["status"], "pending")
+        work = review["temporary_work_review"]
+        self.assertEqual((work["recheck_trigger"], work["food_options"]["open_farms"]), ("open_farm_observed", ["P50"]))
+        self.assertEqual([(row["id"], row["job"]) for row in work["current_jobs"]], [(11, "wood"), (12, "wood")])
+
+        condition = {"all": [dict(metric="wood_stock", op="gte", value=100)]}
+        defer = dict(id=ident, status="deferred", reason="先留出下一块田的木材", review_if=condition)
+        items, feedback = update_pending_items(dict(pending_items=[defer]), items, (), 7)
+        self.assertEqual(feedback[0]["status"], "applied")
+        items, reviews = review_pending_items(items, facts, 8)
+        state["resources"]["wood"]["worker_ids"] = [12]
+        state["staffing"]["idle_ids"] = [11]
+        view = pending_item_view(items[ident], (), snapshot=snapshot, allocation=state, review=reviews[ident])
+        self.assertEqual(view["review_if"], condition)
+        self.assertEqual(view["temporary_work_review"]["current_jobs"][0]["job"], "idle")
+        self.assertNotIn("food_options", view["temporary_work_review"])
+        items, reviews = review_pending_items(items, dict(wood=dict(stock=100)), 9)
+        view = pending_item_view(items[ident], (), snapshot=snapshot, allocation=state, review=reviews[ident])
+        self.assertEqual(view["review_due_since"], 9)
+        self.assertEqual(view["temporary_work_review"]["food_options"]["open_farms"], ["P50"])
+
+        clear = dict(id=ident, status="active", temporary_work=None, reason="维持现有分工")
+        items, _ = update_pending_items(dict(pending_items=[clear]), items, (), 9)
+        self.assertIs(keep_food_recovery_work(items, episode), items)
+        view = pending_item_view(items[ident], (), snapshot=snapshot, allocation=state)
+        self.assertNotIn("temporary_work_review", view)
 
     def test_wood_recheck_waits_for_food_work_and_preserves_the_original_cohort(self):
         tracker = StaffingReview()

@@ -1,5 +1,7 @@
 """Describe the same placement evidence for each building type."""
 
+import json
+
 from ..bridge.xs_bridge import RESOURCES
 
 
@@ -89,14 +91,18 @@ def site_options_text(options, *, current_view=False):
             prior += "，" + observed
         if (dropoff := option.get("nearest_dropoff")) and (tiles := dropoff.get("straight_tiles")) is not None:
             prior += f"，资源区到已知交付点 {dropoff['kind']} {dropoff['id']} 约 {tiles:g} 格直线距离"
+        if (tiles := option.get("proposed_mill_straight_tiles")) is not None:
+            prior += f"，到这次拟建磨坊约 {tiles:g} 格直线距离"
         control = f"{'当前' if current_view else '记录时'}可用 resource_id {current}" if current else ""
+        if (option.get("camera_action") or option.get("scout_action")) and not current and not option.get("current_target_count"):
+            prior += "，当前可采编号和余量待确认"
         if option.get("camera_action"):
-            if not current and not option.get("current_target_count"):
-                prior += "，当前可采编号和余量待确认"
             control += ("，也" if control else "") + f'可用 {{"action":"camera","site":"{option["site"]}"}} 回查'
             if direction := option.get("toward"):
                 directions = {"up": "上", "down": "下", "left": "左", "right": "右"}
                 control += f"，先向{directions[direction]}接近"
+        if scout := option.get("scout_action"):
+            control += ("，也" if control else "") + "可用 " + json.dumps(scout, separators=(",", ":")) + " 补视野"
         kind = option.get("resource_kind")
         resource_name = RESOURCE_NAMES.get(kind, kind) if kind else option["stock"]
         action = f"，{control}" if control else ""

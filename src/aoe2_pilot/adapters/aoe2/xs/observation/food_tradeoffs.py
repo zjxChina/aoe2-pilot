@@ -86,7 +86,8 @@ def food_tradeoff_context(snapshot, facts, allocation, production, training_prog
     ) for site in berry_sites if site.get("build_anchor")]
     berry_rechecks = [dict(dropoff_site_option(site), state=site["state"], current_remaining=None)
                      for site in berry_sites if site["current_target_count"] == 0
-                     and (site.get("camera_action") or (site.get("last_seen_remaining") or 0) > 0)]
+                     and (site.get("camera_action") or site.get("scout_action") or site.get("scout_state")
+                          or (site.get("last_seen_remaining") or 0) > 0)]
     sheep_delivery = livestock_dropoffs(snapshot, food_area)
     tradeoffs = dict(
         food=dict(stock=food["stock"], stock_goal=food_goal, observed_income_by_source=food["observed_income_by_source"],
@@ -114,7 +115,7 @@ def food_tradeoff_context(snapshot, facts, allocation, production, training_prog
               "磨坊服务区比较。livestock_dropoffs 给出当前羊区的余量、已有交粮点和直线格数，"
               "其中 recent_area_delivery 为已观察交粮。visible_berry_sites 给出可接续的果区、可采余量和最近交粮点（直线距离）。"
               "estimated_game_s_at_observed_rate 是按同一批果丛近期消耗估计的剩余游戏秒数，null 为暂无可估算的消耗。"
-              "暂时没有可采浆果时，可用 berry_rechecks 里提供的 camera_action 回看，派工用回看后的编号。"
+              "berry_rechecks 里的 camera_action 用于回看，scout_action 用于补视野。派工用新观察确认的编号。"
               "mill_and_lumber_camp 给出若同时新建磨坊和伐木场的总木耗及当前缺口。"
               "open_farms 是本轮确认可接手的空田。build_options 是可尝试的新田选址，建造者由你选。"
               "结合采食来源、木材和队列决定取舍。若把食物接续或开田延到后面，"

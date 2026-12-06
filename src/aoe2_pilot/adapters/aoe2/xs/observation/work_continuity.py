@@ -7,6 +7,20 @@ from .observed_event import event_history, worker_deliveries
 from .workforce import gathering_workers, source_status, vacates_farm, worker_jobs
 
 
+def worker_resource(worker, job):
+    return job.get("resource") or ("idle" if worker is not None and idle(worker) else "unknown")
+
+
+def farm_staffing_choices(workers, jobs):
+    """Group eligible workers by their observed job and show what one assignment changes."""
+    groups = {}
+    for actor, worker in sorted(workers.items()):
+        resource = worker_resource(worker, jobs.get(actor, {}))
+        groups.setdefault(resource, []).append(actor)
+    return {resource: dict(worker_ids=actors, food_workers_delta_if_assigned=None if resource == "unknown"
+                           else int(resource != "food")) for resource, actors in groups.items()}
+
+
 def reassignment_review(decision, current, observed, samples):
     """Project changes using only the actors actually in the outgoing packet."""
     action = decision["action"]
@@ -26,8 +40,14 @@ def reassignment_review(decision, current, observed, samples):
     jobs = (worker_jobs(current, samples, farms, actors=decision["actors"], previous_view=observed)
             if reassign or construction else {})
     destination_tag = f"{LABELS[destination]}{target}" if destination in LABELS else None
-    previous_jobs = [dict(worker=actor, **job) for actor, job in jobs.items()
-                     if construction or job.get("target") != destination_tag]
+    previous_jobs = []
+    for actor, job in jobs.items():
+        if not construction and job.get("target") == destination_tag:
+            continue
+        entry = dict(worker=actor, **job)
+        if entry.get("kind") == "farm":
+            entry.setdefault("remaining", None)
+        previous_jobs.append(entry)
     vacated = [farm for farm, row in sorted(farms.items()) if farm != target and vacates_farm(row, actors)]
     filled = [target] if target_farm and farms.get(target, {}).get("state") == "open" else []
     if not (previous_jobs or vacated or filled or builds_farm):
@@ -35,8 +55,14 @@ def reassignment_review(decision, current, observed, samples):
     review = dict(previous_jobs=previous_jobs)
     if destination in LABELS:
         review["destination"] = source_status(destination, target, current.entities.get(target, {}))
-    if builds_farm or (construction and (vacated or any(STOCK_BY_SOURCE.get(job.get("kind")) == "food"
-                                                       for job in previous_jobs))):
+    if target_farm or builds_farm:
+        roles = [worker_resource(current.entities.get(actor), jobs.get(actor, {})) for actor in decision["actors"]]
+        food_before = None if "unknown" in roles else roles.count("food")
+        review["food_workers_delta_if_assigned"] = None if food_before is None else len(roles) - food_before
+        if builds_farm:
+            review["food_workers_delta_while_building"] = None if food_before is None else -food_before
+    if target_farm or builds_farm or (construction and (vacated or any(
+            STOCK_BY_SOURCE.get(job.get("kind")) == "food" for job in previous_jobs))):
         groups, _ = gathering_workers(current, samples, current.records("worker"))
         review.update(food_workers_before=len(groups["food"]), before_game_s=current.game_s)
     if vacated or filled:
@@ -79,8 +105,36 @@ def recent_worker_queue_requests(snapshot, commands):
             # The XS reply only proves submission to the engine. The live queue is not exposed here.
             entry = {key: order[key] for key in ("action_id", "action", "target", "site", "point", "queue_after", "building")
                      if key in order and order[key] != -1}
+            if resource := order.get("resource"):
+                entry["resource"] = resource
             requests.append(dict(entry, actor=actor, requested_game_s=order["game_s"]))
     return list(reversed(requests))
+
+
+def farm_queued_followup(order, requests, farm):
+    """Link the builder's queued gather to this farm while the queue has not been superseded."""
+    action_id = order.get("action_id")
+    if action_id is None:
+        return None
+    builder = order["actors"][0]
+    followup = None
+    for request in requests:
+        if request["actor"] == builder and request.get("queue_after") == action_id:
+            action_id = request["action_id"]
+            if request["action"] == "gather":
+                followup = request
+    if followup is None:
+        return None
+    if followup.get("resource") == "farm" and followup["target"] == farm.get("structure_id"):
+        return None
+    other_workers = set(farm.get("assigned_worker_ids", ())) - {builder}
+    possible_workers = set(farm.get("possible_worker_ids", ())) - {builder}
+    needs_worker = None if not other_workers and possible_workers else not other_workers
+    assigned_delta = (farm.get("work_reassignment") or {}).get("food_workers_delta_if_assigned")
+    next_resource = STOCK_BY_SOURCE.get(followup.get("resource"))
+    food_delta = None if assigned_delta is None or next_resource is None else assigned_delta - int(next_resource != "food")
+    return dict(action_id=followup["action_id"], resource=followup.get("resource"), target=followup["target"],
+                needs_worker_if_builder_moves=needs_worker, food_workers_delta_if_followup_runs=food_delta)
 
 
 def build_work_reassignment(order, samples):

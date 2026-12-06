@@ -43,6 +43,7 @@ production 的 operation:"cancel" 请单独提交。目前可从 production_queu
 本轮有明确的跨轮后续安排时，把它写在顶层 "pending_items":[{"status":"active","purpose":"要解决的问题","next_step":"准备做的事","site":"可选的资源区编号"}]，尤其是切镜头后才能做的事。最多保留三条。新事项省略 id，同一目的用已有 id 更新。顶层 reason 可作为多条更新的共同理由，个别事项可以写自己的 reason。暂缓用 deferred，确认完成用 completed，放弃用 closed。省略某事项会保留它。可以一边执行其他动作一边更新待办。""" + REVIEW_CONDITION_GUIDE + """
 若要跨轮补某类采集人手，可在待办附 "staffing_intent":{"expected_resource":"food","actors":[]}。资源可选 food、wood、gold、stone。尚未选人时 actors 留空，选定后填你决定的村民编号。staffing_intent_review 对照期望岗位与已观察的实际岗位。可修改期望、人选或暂缓，更新时附 reason。临时岗位可沿用 temporary_work，期待的后续岗位仍保留。待办完成由你明确提交。staffing_intent 可设为 null 清除。
 临时改派可在 active 待办写 review_if，并用 "temporary_work":{"resource":"wood","review_resource":"food"} 声明临时岗位和待回查的资源。只有一条符合的本轮即时采集时，程序在受理后记录实际人选。有多条时用 action_step 指定。也可以填 actors 指定希望跟踪的人，或用 {"action_id":"已受理动作编号","review_resource":"food"} 关联旧派工。资源可选 food、wood、gold、stone，回查指定区域可填 site。temporary_work_review 给出实际岗位，采食待办到期时还给出空田、新田、木材与待出生人数下界。清除临时安排可将 temporary_work 设为 null。
+采食待办里的 accepted_recovery_dispatches 来自采食中断后实际受理的改派。出现可接手的空田时，可结合这批人现在的岗位决定是否改派。要暂缓，用同一待办的 deferred 和新的 review_if 保存回查条件。
 如果需要跨轮寻找资源，在相应待办写 search_for，例如 berries、food 或 gold。search_review 按这个目标提供当前视野可选数量和以前见过候选的镜头。用 site 指定已知地点，设 search_for:null 取消这项搜索。
 W树、B浆果、F家畜、D猎物、G金矿、S石矿、V村民、T城镇中心、L伐木场、M磨坊、C采矿场、H住房、A兵营、P农田、E斥候。可对 D 使用 gather。hunt_with_retaliation_risk 中的活猎物会反击，普通采集命令会直接接近目标。资源只能使用当前列表里的编号。根据新画面和状态区分已发送、已施工、已完成。
 stalled_ids 是连续约20游戏秒无目标、无携带、位置未明显改变的村民，即使游戏 idle 为 false 也值得核对，改派时用 reassign。村民的 current_job 记录当前资源目标、携带量和已能辨认的返回状态。农田的 uncertain 表示可能有人在交粮或返回。回执的 work_reassignment 并列记录改派前的工作和已复核的新目标，last_seen_source 是旧来源的上次观察。农田的实际占用以随后观察为准。研发期间仍可继续经营。
@@ -60,6 +61,8 @@ DROPOFF_COMPARISON_GUIDE = (
 OBSERVATION_GUIDE = (
     "\n观察字段。existing_work 是已有岗位及证据。available_target_count 只计本轮可用的新派工目标。"
     "切换视野后目标可为零，已有采集仍可继续。source_unconfirmed 和余量 null 表示尚待核对。"
+    "农田 staffing_choices 按当前岗位列出可改派人选。food_workers_delta_if_assigned 是采食岗位接上后的预计人手变化。"
+    "施工期间看 food_workers_delta_while_building。queued_followup 是建造者的追加请求，实际岗位和农田占用由新观察确认。"
     "库存倍数依据近期已确认的支出，缺少支出证据时省略。计划费用只计已明确的部分。携带量与已交付量分别核对。"
     "\nstaffing_balance 对照当前分工、库存覆盖、其他资源缺口及可用岗位。coverage 只覆盖所列费用，"
     "demand 为 not_observed 表示近期未见支出或已知需求。reassign_worker_ids 是当前可调的人，"

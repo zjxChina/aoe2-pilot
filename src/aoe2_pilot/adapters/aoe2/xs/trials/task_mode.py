@@ -99,14 +99,22 @@ def task_progress(profile, snapshot, samples, *, panel=None):
 
 def task_training_progress(profile, production, progress=None):
     """Relate the observed queue to explicitly configured population objectives."""
+    alive = production["villagers_alive"]
+    pending = production["accepted_pending_birth_at_least"]
     projected = production["villagers_with_accepted_orders_at_least"]
     goals = {task.key: task.villager_target for task in profile.objectives if task.villager_target is not None}
     if progress is not None:
         goals = {key: progress["tasks"][key]["target"] for key in goals if key in progress["tasks"]}
-    return {key: dict(target=target, births_still_needed=max(0, target - production["villagers_alive"]),
-                      remaining_after_accepted_orders=max(0, target - projected) if projected is not None else None,
-                      covered_by_accepted_orders=projected is not None and projected >= target)
-            for key, target in goals.items()}
+    result = {}
+    for key, target in goals.items():
+        births_needed = max(0, target - alive)
+        orders_needed = None if births_needed else 0
+        if projected is not None:
+            orders_needed = max(0, target - projected)
+        result[key] = dict(target=target, villagers_alive=alive, accepted_pending_birth_at_least=pending,
+                           births_still_needed=births_needed, remaining_after_accepted_orders=orders_needed,
+                           covered_by_accepted_orders=projected is not None and projected >= target)
+    return result
 
 
 def task_stockpile_targets(progress):
@@ -148,11 +156,15 @@ def evaluate_tasks(profile, samples, _commands, *, scenario_result=None, panel=N
                 player_age=age, xs_objectives_observed=objectives_observed, task_progress=progress, medal_awarded=None)
 
 
-def actions_for_tasks(profile, remaining):
+def actions_for_tasks(profile, remaining, *, training_progress=None):
     actions = {}
+    training_progress = training_progress or {}
     for task in profile.objectives:
         if task.key in remaining:
+            orders_needed = training_progress.get(task.key, {}).get("remaining_after_accepted_orders")
             for action in dict.fromkeys((*OBSERVATION_ACTIONS, *task.actions)):
+                if action[0] == "train" and orders_needed == 0:
+                    continue
                 actions.setdefault(action, []).append(task.key)
     return actions
 

@@ -84,7 +84,7 @@ class WorkContinuityTests(unittest.TestCase):
                                 prior.game_s)
         with TemporaryDirectory() as tmp:
             log = Path(tmp) / "actions.jsonl"
-            prompt, _, cards = prepare_opening_prompt(
+            prompt, _, cards, _ = prepare_opening_prompt(
                 view, context, {}, commands, None, action_failures=(), auto_scout_result=None,
                 resource_views=(), pending_site_review=None, last_model_choice=None, post_feudal=False,
                 log=log, turn=3, task_profile=EARLY_ECONOMY, task_panel=panel, samples=history,
@@ -212,9 +212,55 @@ class WorkContinuityTests(unittest.TestCase):
         self.assertEqual(move["farms_vacated_if_applied"], [31])
         self.assertEqual(move["farms_filled_if_applied"], [30])
         self.assertEqual(move["expected_vacancy_delta"], 0)
+        self.assertEqual(move["food_workers_delta_if_assigned"], 0)
+        self.assertIsNone(move["previous_jobs"][0]["remaining"])
         first_receipt = dict(turn=9, work_reassignment=vacancy)
         self.assertEqual(accepted_reassignment(move, [first_receipt], 9)["batch_accepted_expected_vacancy_delta"], 1)
         self.assertEqual(accepted_reassignment(move, [first_receipt], 10)["batch_accepted_expected_vacancy_delta"], 0)
+
+    def test_farm_staffing_choices_account_for_a_builder_queued_to_leave(self):
+        center = entity(40, "town_center", position=(35, 35, 0))
+        old = dict(farm(50), position=(39.5, 35.5, 0))
+        empty = dict(farm(51), position=(43.5, 35.5, 0))
+        farmer = entity(11, target=50, action=609, position=(40, 35, 0))
+        tree = entity(60, "wood", wood=100, position=(35, 41, 0))
+        woodcutter = entity(12, target=60, action=603, position=(36, 40, 0))
+        idle = entity(13, position=(37, 35, 0))
+        unknown = entity(14, target=99, action=603, position=(36, 38, 0))
+        before = replace(sample(100, center, old, empty, farmer, tree, woodcutter, idle, unknown),
+                         farm_available=True, camera=(35, 35, 0))
+        image = Image.new("RGB", (1616, 909))
+        view = observe_turn(before, image, (), (), (), feudal_trial=True, map_actions=True)
+        context = describe_feudal_turn(view, (), (), (), {}, None, post_feudal=False)
+        staffing = context.allocation["staffing"]
+        self.assertEqual(staffing["open_farm_ids"], ["P51"])
+        choices = staffing["farm_jobs"]["staffing_choices"]
+        self.assertEqual(choices["food"], dict(worker_ids=[11], food_workers_delta_if_assigned=0))
+        self.assertEqual(choices["wood"], dict(worker_ids=[12], food_workers_delta_if_assigned=1))
+        self.assertEqual(choices["idle"], dict(worker_ids=[13], food_workers_delta_if_assigned=1))
+        self.assertEqual(choices["unknown"], dict(worker_ids=[14], food_workers_delta_if_assigned=None))
+        for actor, reassign in ((12, True), (13, False), (14, True)):
+            gather = dict(action="gather", resource="farm", target=51, actors=[actor], reassign=reassign)
+            effect = reassignment_review(gather, before, before, (before,))
+            self.assertEqual(effect["food_workers_delta_if_assigned"], 1 if actor != 14 else None)
+
+        build = dict(action="build", building="farm", target=50, actors=[12], reassign=True, point=[39.5, 41.5],
+                     turn=8, sequence=1, action_id="8.1", game_s=101)
+        build["work_reassignment"] = reassignment_review(build, before, before, (before,))
+        queued = dict(action="gather", resource="wood", target=60, actors=[12], queue=True, queue_after="8.1",
+                      queue_foundation_id=52, turn=8, sequence=2, action_id="8.2", game_s=103)
+        foundation = dict(farm(52), position=(39.5, 41.5, 0), build_points=5, hit_points=160)
+        builder = dict(woodcutter, target=52, action=602, order=702)
+        current = replace(before, game_s=104, entities={**before.entities, 12: builder, 52: foundation})
+        view = observe_turn(current, image, (before,), (), (build, queued), feudal_trial=True, map_actions=True)
+        context = describe_feudal_turn(view, (before,), (build, queued), (), {}, None, post_feudal=False)
+        entry, = context.allocation["staffing"]["farm_jobs"]["recent_builds"]
+        self.assertEqual(entry["assignment"], "under_construction")
+        self.assertEqual(entry["work_reassignment"]["food_workers_delta_if_assigned"], 1)
+        self.assertEqual(entry["work_reassignment"]["food_workers_delta_while_building"], 0)
+        self.assertEqual(entry["queued_followup"], dict(action_id="8.2", resource="wood", target=60,
+                                                       needs_worker_if_builder_moves=True,
+                                                       food_workers_delta_if_followup_runs=0))
 
     def test_farm_build_keeps_original_job_through_construction_and_refill(self):
         old = farm(50)

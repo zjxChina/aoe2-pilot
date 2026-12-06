@@ -493,10 +493,20 @@ class ScoutTests(unittest.TestCase):
             self.assertIn("S1", site["aliases"])
             if current is arrived:
                 self.assertEqual(review["target_ids"], [])
+                self.assertNotIn("build_anchor", site)
+                self.assertIsNone(site.get("current_remaining"))
+                self.assertEqual(site["scout_action"], review["scout_action"])
+                linked = pending_item_view(pending, [site])["site_observation"]
+                self.assertEqual(linked["scout_action"], review["scout_action"])
+                search_item = dict(status="active", purpose="补食物", next_step="找可采食物", search_for="food")
+                search = resource_search_context(current, view.descriptions, view.look_options, (), commands=[order])
+                following = pending_item_view(search_item, [site], resource_search=search)["search_review"]
+                self.assertEqual(following["site_recheck"]["scout_action"], review["scout_action"])
                 action = parse_decision(review["scout_action"], view.targets, map_actions=True, feudal=True)
                 self.assertEqual(map_command(action, current, current, size), SCOUT_MOVE)
             else:
                 self.assertEqual(review["target_ids"], [77, 78])
+                self.assertNotIn("scout_action", site)
                 build = dict(action="build", building="mill", actors=[11], site="S1", point=[92, 165])
                 decision = resolve_build_site(build, view.targets, current, size, {},
                                               resource_report=context.allocation["resource_report"])

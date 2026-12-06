@@ -68,7 +68,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
     from ..actions.auto_scout import enable_auto_scout
     from ..trials.build_goal import build_prompt, pending_dropoffs
     from ..trials.army_goal import evaluate_army
-    from ..trials.task_mode import actions_for_tasks, matched_tasks, task_progress
+    from ..trials.task_mode import actions_for_tasks, matched_tasks, task_progress, task_training_progress
     from ..actions.map_action_checks import assess_build_site, refresh_dropoff_review
     from ..actions.build_site import explain_footprint_conflict, nearby_build_option, same_area_build_option
     from ..actions.train_queue import cancel_villager
@@ -81,6 +81,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
     from ..observation.pending_item import (
         PENDING_ITEMS_SCHEMA, pending_sites, review_pending_items, settle_pending_actions, update_pending_items,
     )
+    from ..observation.production import town_center_production
     from ..observation.staffing_review import StaffingReview
     from ..observation.site_review import site_review_key
     from ..observation.task_observation import read_task_panel, task_green_strikes, task_instructions, tutorial_panel
@@ -191,9 +192,14 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                              notice_ids=delivered))
 
     def match_remaining_tasks(decision, action_samples, *, snapshot=None):
-        remaining = task_progress(task_profile, snapshot or action_samples[-1], action_samples,
-                                  panel=task_panel)["remaining_tasks"]
-        return matched_tasks(actions_for_tasks(task_profile, remaining), decision)
+        current = snapshot or action_samples[-1]
+        progress = task_progress(task_profile, current, action_samples, panel=task_panel)
+        training = None
+        if decision["action"] == "train":
+            production = town_center_production(current, action_samples, commands)
+            training = task_training_progress(task_profile, production, progress)
+        return matched_tasks(actions_for_tasks(task_profile, progress["remaining_tasks"], training_progress=training),
+                             decision)
 
     def remember_task_panel(answer):
         nonlocal task_panel
@@ -511,21 +517,21 @@ def play(args, collector, model, initial_snapshot, deadline, *,
             if feudal_trial:
                 facts = food_decision_facts(observed, economy_observation)
                 updated, pending_reviews = review_pending_items(pending_items, facts, turn, snapshot=observed, samples=samples)
-                if updated is not pending_items:
-                    pending_items = updated
-                    save_pending_items()
-                prompt, resource_views, cards = prepare_opening_prompt(
+                prompt, resource_views, cards, updated = prepare_opening_prompt(
                     view, economy_observation, evidence, commands, previous_error,
                     action_failures=action_failures, auto_scout_result=auto_scout_result, resource_views=resource_views,
                     pending_site_review=pending_site_review,
                     last_model_choice=last_model_choice, post_feudal=post_feudal, castle_trial=castle_trial,
                     army_trial=army_trial, log=log, turn=turn,
                     knowledge_plan=knowledge_decision.plan, action_feedback=list(action_feedback),
-                    decision_reasons=list(decision_reasons), pending_items=pending_items,
+                    decision_reasons=list(decision_reasons), pending_items=updated,
                     pending_reviews=pending_reviews, pending_feedback=pending_feedback,
                     site_review_updates=site_review_updates, samples=samples,
                     staffing_review=staffing_review, task_profile=task_profile, task_panel=task_panel,
                     task_green_marks=task_green_marks, food_facts=facts)
+                if updated is not pending_items:
+                    pending_items = updated
+                    save_pending_items()
                 last_model_choice = None
             elif building_trial:
                 prompt = build_prompt(observed, commands, evidence, view.descriptions, previous_error,

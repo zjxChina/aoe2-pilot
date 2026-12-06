@@ -180,7 +180,8 @@ def dropoff_site_option(site):
     return dict(site=site["site"], last_seen_sources=site.get("known_resources", site.get("bushes_seen")),
                 last_seen_remaining=site.get("last_seen_remaining"),
                 last_seen_game_s=(site.get("sighting_game_s") or [site.get("last_seen_game_s")])[-1],
-                **{key: site[key] for key in ("camera_action", "build_anchor", "nearest_dropoff", "toward") if site.get(key)})
+                **{key: site[key] for key in ("camera_action", "build_anchor", "nearest_dropoff", "toward",
+                                               "scout_action", "scout_state", "scout_destination") if site.get(key)})
 
 
 def dropoff_prompt_view(comparisons, report, work_areas):
