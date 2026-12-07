@@ -18,8 +18,13 @@ from aoe2_pilot.adapters.aoe2.xs.observation.action_evidence import observed_act
 from aoe2_pilot.adapters.aoe2.xs.observation.economy_knowledge import FOOD_TRANSITION_EXPERIENCE, load_economy_knowledge
 from aoe2_pilot.adapters.aoe2.xs.observation.farm_work import farm_assignments
 from aoe2_pilot.adapters.aoe2.xs.observation.food_tradeoffs import FOOD_TRADEOFF_HEADING
-from aoe2_pilot.adapters.aoe2.xs.observation.pending_item import pending_item_view, update_pending_items
+from aoe2_pilot.adapters.aoe2.xs.observation.pending_item import (
+    pending_item_view, review_pending_items, update_pending_items,
+)
 from aoe2_pilot.adapters.aoe2.xs.observation.production import PRODUCTION_SUMMARY_HEADING
+from aoe2_pilot.adapters.aoe2.xs.observation.task_build_feedback import (
+    attach_build_feedback, build_feedback_history, remember_build_feedback,
+)
 from aoe2_pilot.adapters.aoe2.xs.observation.task_observation import read_task_panel
 from aoe2_pilot.adapters.aoe2.xs.observation.turn_observation import (
     describe_feudal_turn, food_decision_facts, observe_turn, prepare_opening_prompt,
@@ -35,6 +40,73 @@ def farm(ident):
 
 
 class WorkContinuityTests(unittest.TestCase):
+    def test_construction_feedback_uses_resource_overlap_and_the_latest_attempt(self):
+        first = dict(action="build", turn=14, action_id="14.1", reason_code="woodline_unconfirmed",
+                     delivery="not_sent", requested_parameters={"building": "lumber_camp", "resource_id": "W45"},
+                     details={"source_ids": [45, 49]})
+        same_area = dict(first, turn=49, action_id="49.1", details={"source_ids": [48, 49]},
+                         requested_parameters={"building": "lumber_camp", "site": "W1"})
+        skipped = dict(same_area, turn=50, action_id="50.1", delivery="not_attempted")
+        entries = [first, *[dict(action="gather", turn=turn) for turn in range(15, 49)],
+                   same_area, same_area, skipped]
+        latest = build_feedback_history(entries)
+        self.assertEqual(latest["lumber_camp"]["entry"]["action_id"], "49.1")
+        self.assertEqual(latest["lumber_camp"]["scattered"]["attempts"], 2)
+
+        different = dict(same_area, turn=51, action_id="51.1", details={"source_ids": [101, 102]})
+        remember_build_feedback(latest, different)
+        self.assertEqual(latest["lumber_camp"]["scattered"]["attempts"], 1)
+        accepted = dict(different, turn=52, action_id="52.1", delivery="sent", receipt_status="accepted",
+                        reason_code="build_attempted", details={})
+        remember_build_feedback(latest, accepted)
+        self.assertEqual(latest["lumber_camp"]["entry"], accepted)
+        self.assertIsNone(latest["lumber_camp"]["scattered"])
+
+    def test_construction_task_keeps_failed_recheck_and_scattered_attempts(self):
+        camera = dict(action="camera", site="forest-3385")
+        forest = dict(site=camera["site"], current_target_count=0, state="recheck", camera_action=camera)
+        first = dict(event="action_feedback", action="build", turn=8, action_id="8.1",
+                     reason_code="woodline_unconfirmed", delivery="not_sent",
+                     requested_parameters={"building": "lumber_camp", "site": "wood-49"},
+                     details={"source_ids": [45, 49]})
+        unsent = dict(event="action_feedback", action="camera", turn=9, action_id="9.1",
+                      reason_code="invalid_batch_action", message="camera 必须放在本轮排定动作的最后。",
+                      delivery="not_sent", requested_target=camera["site"])
+        other_failure = dict(first, turn=13, action_id="13.2", reason_code="site_resources_unconfirmed",
+                             requested_parameters={"building": "lumber_camp", "site": "forest-3775"}, details={})
+        latest = build_feedback_history([
+            first,
+            dict(event="food_observation", turn=9, resource_allocation={"resource_report": {"wood": {"sites": [forest]}}}),
+            unsent,
+            dict(first, turn=9, action_id="9.2"),
+            other_failure,
+            dict(event="action_feedback", action="camera", turn=21, requested_target=9202,
+                 delivery="sent", receipt_status="accepted"),
+        ])
+        other_camera = dict(action="camera", site="forest-3775")
+        other_forest = dict(forest, site=other_camera["site"], camera_action=other_camera)
+        report = {"wood": {"sites": [other_forest]}}
+        progress = {"tasks": {"lumber_camp": {"complete": False}}}
+        context = SimpleNamespace(allocation={"resource_report": report})
+        attach_build_feedback(EARLY_ECONOMY, progress, latest, None, context, ())
+        feedback = progress["tasks"]["lumber_camp"]["build_feedback"]
+        self.assertEqual(feedback["latest_attempt"]["action_id"], "13.2")
+        self.assertEqual(feedback["same_scattered_area_attempts"], 2)
+        self.assertEqual(feedback["camera_failure"]["action_id"], "9.1")
+        self.assertEqual(feedback["camera_failure"]["site"], camera["site"])
+        self.assertEqual(feedback["camera_failure"]["message"], unsent["message"])
+        self.assertEqual(feedback["resource_options"][0]["camera_action"], other_camera)
+        self.assertIn("单独提交", feedback["recheck_guidance"])
+        self.assertIn("批次最后", feedback["recheck_guidance"])
+        self.assertIn("新画面后再决定", feedback["recheck_guidance"])
+
+        remember_build_feedback(latest, dict(action="camera", turn=23, delivery="sent", receipt_status="accepted",
+                                            requested_parameters={"site": other_camera["site"]}), resource_report=report)
+        attach_build_feedback(EARLY_ECONOMY, progress, latest, None, context, ())
+        feedback = progress["tasks"]["lumber_camp"]["build_feedback"]
+        self.assertNotIn("camera_failure", feedback)
+        self.assertEqual(feedback["same_scattered_area_attempts"], 2)
+
     def test_food_decision_facts_keep_unknown_sources_and_live_construction_costs(self):
         center = entity(40, "town_center", position=(35, 35, 0))
         berries = entity(50, "berries", food=92, position=(38, 35, 0))
@@ -65,6 +137,40 @@ class WorkContinuityTests(unittest.TestCase):
                 self.assertEqual(facts["farm"]["wood_after_one_if_built"], wood_left)
                 self.assertEqual(facts["farm"]["dropoff_sites"], sites)
                 self.assertEqual(facts["housing"]["house_wood_cost"], 22)
+
+    def test_training_review_waits_for_room_beyond_accepted_births(self):
+        center = entity(40, "town_center", position=(35, 35, 0))
+        worker = entity(11, position=(35, 36, 0))
+        house = dict(entity(70, "house", position=(34, 38, 0)), build_points=10, required_points=25,
+                     hit_points=200, max_hit_points=550)
+        opening = replace(sample(10, center, worker), camera=(35, 35, 0), population=4, cap=5, created=3)
+        queued = replace(opening, game_s=11)
+        born = entity(12, position=(35, 36, 0))
+        building = replace(queued, game_s=12, population=5, created=4,
+                           entities={**queued.entities, 12: born, 70: house})
+        finished_house = dict(house, build_points=25, hit_points=550)
+        finished = replace(building, game_s=13, entities={**building.entities, 70: finished_house})
+        opened = replace(finished, game_s=14, cap=10)
+        commands = [dict(action="train", target=40, code=2, game_s=11)]
+        pending = dict(status="active", purpose="续训补采食", next_step="补房后核对空位、岗位和粮食",
+                       review_if=dict(all=[dict(metric="population_room_after_pending_births", op="gt", value=0)]))
+        items, feedback = update_pending_items(dict(pending_items=[pending]), {}, (), 1, snapshot=queued,
+                                               game_s=queued.game_s)
+        self.assertEqual(feedback[0]["status"], "applied")
+        ident, = items
+        history = [opening]
+        image = Image.new("RGB", (1616, 909))
+        for turn, (snapshot, room) in enumerate(((queued, 0), (building, 0), (finished, 0), (opened, 5)), 2):
+            with self.subTest(game_s=snapshot.game_s):
+                history.append(snapshot)
+                view = observe_turn(snapshot, image, history, {11}, commands, feudal_trial=True, map_actions=True)
+                context = describe_feudal_turn(view, history, commands, (), {}, None, post_feudal=False)
+                facts = food_decision_facts(snapshot, context)
+                self.assertEqual(facts["housing"]["population_room_after_pending_births"], room)
+                items, reviews = review_pending_items(items, facts, turn, snapshot=snapshot, samples=history)
+                self.assertEqual(reviews[ident]["status"], "met" if room else "pending")
+                self.assertEqual(items[ident].get("review_due_since"), turn if room else None)
+                self.assertEqual(items[ident]["next_step"], pending["next_step"])
 
     def test_production_summary_projects_population_room_and_reports_misplaced_plans(self):
         center = entity(40, "town_center", position=(35, 35, 0))
@@ -113,6 +219,7 @@ class WorkContinuityTests(unittest.TestCase):
             "村民任务目标 21 名，按已受理队列还需为任务排 0 单。",
             "计划达到 23 名在场村民。按已知安排估算，还计划额外排 2 单。"
             "按当前人口上限，已排及上述待排村民都出生后，至少还缺 2 个空位。",
+            "住房进度 H70 施工 10/25。",
         ])
         economy = json.loads(next(line.removeprefix("当前调配表：") for line in lines if line.startswith("当前调配表：")))
         self.assertEqual(economy["town_center_production"]["houses_under_construction"],
@@ -146,6 +253,61 @@ class WorkContinuityTests(unittest.TestCase):
         self.assertIn("review_if", lines[heading + 2])
         self.assertNotIn(FOOD_TRANSITION_EXPERIENCE, cards)
         self.assertNotIn(load_economy_knowledge()[FOOD_TRANSITION_EXPERIENCE], prompt)
+
+    def test_model_objectives_share_the_task_prompt_and_queue_progress(self):
+        workers = [entity(ident, position=(25, 26, 0)) for ident in range(1, 5)]
+        center = entity(40, "town_center", position=(25, 25, 0))
+        mill = dict(entity(50, "mill", position=(28, 25, 0)), build_points=10, required_points=35,
+                    hit_points=200, max_hit_points=600)
+        before = replace(sample(100, center, *workers, food=520), created=4, population=5, cap=6)
+        observed = replace(sample(110, center, mill, *workers, food=311), created=4, population=5, cap=6,
+                           camera=(25, 25, 0))
+        samples = [before, observed]
+        commands = [dict(action="train", target=40, code=2, game_s=second, turn=turn, sequence=turn)
+                    for turn, second in enumerate((102, 104), 1)]
+        items, feedback = update_pending_items(
+            dict(pending_items=[dict(status="active", purpose="准备升封建", next_step="续建磨坊并采食",
+                                     objectives=dict(buildings={"mill": 1, "barracks": 1},
+                                                     villagers=6, stockpile={"food": 500}))]),
+            {}, (), turn=4,
+        )
+        self.assertEqual(feedback[0]["status"], "applied")
+        ident, = items
+        items, feedback = update_pending_items(
+            dict(action="observe", objectives={"villagers": 12}), items, (), turn=5,
+        )
+        view = observe_turn(observed, Image.new("RGB", (1616, 909)), samples, (), commands,
+                            feudal_trial=True, map_actions=True)
+        context = describe_feudal_turn(view, samples, commands, (), {}, None, post_feudal=False)
+        with TemporaryDirectory() as tmp:
+            log = Path(tmp) / "actions.jsonl"
+            prompt, _, _, _ = prepare_opening_prompt(
+                view, context, {}, commands, None, action_failures=(), auto_scout_result=None,
+                resource_views=(), pending_site_review=None, last_model_choice=None, post_feudal=False,
+                log=log, turn=6, samples=samples, pending_items=items, pending_feedback=feedback,
+            )
+            recorded = json.loads(log.read_text(encoding="utf-8"))
+        shown = json.loads(next(line for line in prompt.splitlines() if line.startswith('{"task_progress":')))
+        progress = shown["task_progress"]
+        self.assertEqual(progress["objective_source"], "model")
+        self.assertEqual(recorded["task_progress"], progress)
+        updates = next(line for line in prompt.splitlines() if line.startswith("待办更新结果："))
+        self.assertIn("pending_items[i].objectives", updates)
+        self.assertIn('"correction"', updates)
+        tasks = progress["tasks"]
+        self.assertEqual(len(tasks), 4)
+        self.assertEqual(tasks[f"{ident}/build/mill"]["in_construction"], 1)
+        self.assertFalse(tasks[f"{ident}/build/mill"]["complete"])
+        food = tasks[f"{ident}/stockpile/food"]
+        self.assertEqual((food["current"], food["target"], food["complete"]), (311, 500, False))
+        training = shown["task_training_progress"][f"{ident}/villagers"]
+        self.assertEqual((training["villagers_alive"], training["births_still_needed"],
+                          training["remaining_after_accepted_orders"]), (4, 2, 0))
+        self.assertFalse(tasks[f"{ident}/villagers"]["complete"])
+        self.assertNotIn("train", [action.get("operation") for action in shown["task_actions"]])
+        self.assertIn(dict(action="continue_build", subject="mill", target="M50", tasks=[f"{ident}/build/mill"]),
+                      shown["task_actions"])
+        self.assertIn("至少还缺 1 个空位", prompt)
 
     def test_food_tradeoff_excludes_a_lumber_camp_that_already_has_a_foundation(self):
         center = entity(40, "town_center", position=(35, 35, 0))

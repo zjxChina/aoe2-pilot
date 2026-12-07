@@ -91,7 +91,7 @@ def action_records(commands, feedback, reasons=(), *, limit=6, linked=(), constr
                     "existing_markets", "market_trade_supported", "passage_gaps", "reduced_access",
                     "footprint_blockers", "town_center_spacing", "redundant_dropoff", "same_area_candidate", "site_alternative",
                     "max_actions", "unsent_actions",
-                    "unaffordable", "work_reassignment", "dependency_outcomes", "wait_result",
+                    "unaffordable", "work_reassignment", "dependency_outcomes", "ignored_dependencies", "wait_result",
                     "farm_build_results", "resource_kinds", "current_site_targets", "livestock_route",
                     *RESOURCE_RECOVERY_FIELDS):
             if key in details:

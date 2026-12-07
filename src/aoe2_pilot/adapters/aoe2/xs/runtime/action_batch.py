@@ -104,6 +104,33 @@ def batch_dependencies(request, index, count):
     return dependencies
 
 
+def require_same_shift_worker(request, previous, step):
+    actors = request.get("actors")
+    if not isinstance(previous, dict) or not isinstance(actors, list) or len(actors) != 1 or type(actors[0]) is not int:
+        return
+    previous_actors = [previous.get("actor")] if previous.get("action") == "assign_farm" else previous.get("actors")
+    if (isinstance(previous_actors, list) and all(type(actor) is int for actor in previous_actors)
+            and actors[0] not in previous_actors):
+        raise ValueError(
+            f"Shift 只能追加给同一名村民。第 {step} 项没有指定村民 {actors[0]}。"
+            "如果这项可以独立执行，请省略 queue 和 depends_on 后提交。"
+            "如果要等前项完成，请写入待办，观察到结果后再下令。"
+        )
+
+
+def independent_construction(first, second):
+    """Immediate housing and farming by separate workers can be checked independently."""
+    if not isinstance(first, dict) or (first.get("building"), second.get("building")) not in (
+            ("house", "farm"), ("farm", "house")):
+        return False
+    for request in (first, second):
+        actors = request.get("actors")
+        if (request.get("action") != "build" or request.get("queue", False) is not False or not isinstance(actors, list)
+                or not actors or any(type(actor) is not int for actor in actors)):
+            return False
+    return set(first["actors"]).isdisjoint(second["actors"])
+
+
 def run_batch(actions, turn, execute, skipped, *, is_batch=True):
     """Validate and run each step in order, preserving its original position."""
     boundary = None
@@ -116,20 +143,32 @@ def run_batch(actions, turn, execute, skipped, *, is_batch=True):
             continue
         try:
             dependencies = batch_dependencies(request, index, len(actions)) if is_batch else ()
+            if dependencies and request.get("queue") is True:
+                step = dependencies[0]
+                require_same_shift_worker(request, actions[step - 1], step)
         except ValueError as error:
             reason = "invalid_batch_action"
             skipped(request, ident, reason, validation_error=str(error))
             results[index] = StepResult("not_sent", reason)
             continue
-        unmet = [dict(action_id=action_id(turn, step), status=results[step].status,
-                      reason_code=results[step].reason_code)
-                 for step in dependencies if results[step].status != "accepted"]
+        unmet = []
+        ignored = []
+        for step in dependencies:
+            prerequisite = results[step]
+            if prerequisite.status == "accepted":
+                continue
+            details = dict(action_id=action_id(turn, step), status=prerequisite.status,
+                           reason_code=prerequisite.reason_code)
+            if prerequisite.status in ("not_sent", "rejected") and independent_construction(actions[step - 1], request):
+                ignored.append(details)
+            else:
+                unmet.append(details)
         if unmet:
             reason = "batch_dependency_unmet"
             skipped(request, ident, reason, dependencies=unmet)
             results[index] = StepResult("not_attempted", reason)
             continue
-        outcome = execute(request, ident)
+        outcome = execute(request, ident, ignored_dependencies=ignored) if ignored else execute(request, ident)
         results[index] = outcome
         boundary = outcome.boundary
     return results

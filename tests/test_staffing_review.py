@@ -536,6 +536,7 @@ class StaffingReviewTests(unittest.TestCase):
         current["resource_report"]["wood"] = dict(sites=[
             dict(site="forest-31", known_resources=2, build_anchor="W31", tile=[4, 4]),
             dict(site="forest-41", known_resources=12, camera_action=camera, tile=[14, 14], state="recheck_only"),
+            dict(site="wood-51", known_resources=3, camera_action=dict(action="camera", site="wood-51"), tile=[18, 18]),
         ])
         tracker.observe(sample(10, first, second, wood, berries), current, {}, (), turn=1)
         sent = dict(turn=1, action="gather", receipt_status="accepted", resource="food", actors=[11, 12])

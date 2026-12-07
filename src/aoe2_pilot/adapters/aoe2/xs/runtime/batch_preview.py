@@ -51,7 +51,7 @@ def budget_shortfall(cost, balance):
 
 
 def batch_preview(request, view, context, samples, commands, *, turn, site_reviews, castle=False, army=False,
-                  match_tasks=None):
+                  task_mode=False, match_tasks=None):
     """Share parsing and preflight with dispatch without a collector or a mailbox."""
     try:
         actions, overflow = decision_actions(dict(action="batch", actions=request.get("actions")), allow_batch=True)
@@ -86,10 +86,10 @@ def batch_preview(request, view, context, samples, commands, *, turn, site_revie
         try:
             decision, name, placements, construction = resolve_action(
                 proposal, view, context, samples, commands, simulated,
-                map_actions=True, castle=castle, task_mode=match_tasks is not None)
-            require_army_mode(name, task_mode=match_tasks is not None, army=army)
-            if match_tasks is not None:
-                row["matched_tasks"] = match_tasks(decision)
+                map_actions=True, castle=castle, task_mode=task_mode)
+            require_army_mode(name, task_mode=task_mode, army=army)
+            if match_tasks is not None and (matches := match_tasks(decision)) is not None:
+                row["matched_tasks"] = matches
             decision.update(action_id=ident, game_s=snapshot.game_s)
             if farm_group_id is not None:
                 decision["farm_group_id"] = farm_group_id
@@ -138,11 +138,16 @@ def batch_preview(request, view, context, samples, commands, *, turn, site_revie
         # The batch scheduler needs a projected success when evaluating downstream dependencies.
         return StepResult("accepted", boundary="camera_requires_new_view" if name == "camera" else None)
 
-    def plan_group(proposal, ident):
+    def plan_group(proposal, ident, *, ignored_dependencies=()):
         nonlocal extra_farms
         if not is_farm_group(proposal):
-            return plan_one(proposal, ident)
+            outcome = plan_one(proposal, ident)
+            if ignored_dependencies:
+                rows[ident]["ignored_dependencies"] = ignored_dependencies
+            return outcome
         row = add_row(proposal, ident, estimate=False)
+        if ignored_dependencies:
+            row["ignored_dependencies"] = ignored_dependencies
         limit = min(len(proposal["actors"]), 1 + extra_farms)
         try:
             outcome, children = run_farm_group(proposal, ident, limit,

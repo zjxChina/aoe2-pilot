@@ -14,7 +14,7 @@ from ..trials.army_goal import army_progress
 from ..trials.feudal_goal import (
     feudal_prompt, feudal_queue_feedback, prerequisite_building_progress, prerequisite_stage, upcoming_research_costs,
 )
-from ..trials.task_mode import task_progress, task_stockpile_targets
+from ..trials.task_mode import decision_tasks, task_progress, task_stockpile_targets
 from .food_tradeoffs import food_tradeoff_context, new_livestock_return_options
 from .food_transition import food_context, food_continuity, food_status
 from .game_observation import build_observation, camera_result, camera_steps, encoded_image
@@ -27,14 +27,18 @@ from ..actions.map_action_checks import local_activity, resource_options
 from ..actions.train_queue import cancellation_target
 from ..trials.placement_feedback import placement_history, summarize_placements
 from ..trials.records import append
-from .production import production_summary, town_center_production, villager_tasks_covered
+from .production import (
+    population_room_after_pending_births, town_center_production, villager_tasks_covered,
+)
 from .production_queue import production_queues
 from .production_rally import production_rallies
 from .resource_ledger import food_budget, planned_building_budget, resource_comparison, resource_ledger
 from .resource_report import dropoff_comparisons, dropoff_focus, mining_survey_feedback, referenced_site
 from .resource_report import resource_report, scout_site_view
+from .resource_sites import update_wood_rechecks
 from .pending_item import OPEN_STATUSES, keep_food_recovery_work, pending_item_view, pending_sites
 from .staffing_balance import staffing_balance_context, villager_job_options
+from .task_build_feedback import attach_build_feedback
 from .task_observation import task_turn_context
 from .work_area import WORK_AREAS, resource_work_area, summarize_work_areas
 from .work_continuity import (
@@ -240,6 +244,8 @@ def describe_feudal_turn(view, samples, commands, action_failures, previous_work
     if (target := cancellation_target(view.image, production)) is not None:
         production["cancel_villager_target"] = target
     construction = placement_history(observed, samples, commands)
+    production["houses_pending_foundation"] = sum(site["building"] == "house" and site["state"] == "sent_pending"
+                                                   for site in construction)
     placements = summarize_placements(construction)
     view_activity = local_activity(observed, observed.camera[:2])
     mark_failed_placements(annotated, observed, placements)
@@ -257,6 +263,7 @@ def describe_feudal_turn(view, samples, commands, action_failures, previous_work
         allocation["work_areas"] = summarize_work_areas(work_areas)
     reports = resource_report(observed, samples, view.targets.keys(), descriptions, food, farm_targets,
                               work_areas, look_options)
+    update_wood_rechecks(view, reports["wood"], commands)
     if berry_review := food.get("scout_berry_review"):
         site = referenced_site(reports["food"]["sites"], berry_review["site"])
         if site:
@@ -370,7 +377,8 @@ def food_decision_facts(snapshot, context):
         gold={key: balances["gold"][key] for key in ("stock", "workers")},
         stone={key: balances["stone"][key] for key in ("stock", "workers")},
         farm=farm, idle_worker_ids=staffing["idle_ids"], pending_births_at_least=staffing["pending_births_at_least"],
-        housing=dict(population_room=staffing["population_room"], house_wood_cost=snapshot.building_cost("house")),
+        housing=dict(population_room=staffing["population_room"], house_wood_cost=snapshot.building_cost("house"),
+                     population_room_after_pending_births=population_room_after_pending_births(context.production)),
     )
 
 
@@ -380,15 +388,18 @@ def prepare_opening_prompt(view, context, evidence, commands, previous_error, *,
                            knowledge_plan=None, action_feedback=(), decision_reasons=(), pending_items=None,
                            pending_reviews=None, pending_feedback=(), site_review_updates=(), samples=(), castle_trial=False,
                            army_trial=False, staffing_review=None, task_profile=None, task_panel=None,
-                           task_green_marks=None, food_facts=None, previous_observation=None):
-    """Build the same game observation for both entry points, adding lesson progress when supplied."""
+                           task_green_marks=None, food_facts=None, previous_observation=None, build_feedback=None):
+    """Build the shared observation and objective progress for either source of tasks."""
     observed, capture_size = view.snapshot, view.capture_size
     descriptions, look_options, last_camera = view.descriptions, view.look_options, view.last_camera
     pending_items = {} if pending_items is None else pending_items
     villager_target = max((target for item in pending_items.values() if item["status"] in OPEN_STATUSES
+                           and (task_profile is not None or "villagers" not in item.get("objectives", {}))
                            and (target := item.get("planned_villager_target")) is not None), default=None)
 
-    progress = task_progress(task_profile, observed, samples, panel=task_panel or {}) if task_profile is not None else None
+    profile, panel = decision_tasks(task_profile, pending_items, task_panel)
+    progress = task_progress(profile, observed, samples, panel=panel) if profile is not None else None
+    attach_build_feedback(profile, progress, build_feedback, view, context, samples)
     stockpile_targets = task_stockpile_targets(progress) if progress is not None else None
     resource_stats = visible_resource_stats(observed, capture_size)
     owned_buildings = owned_building_status(observed)
@@ -408,15 +419,10 @@ def prepare_opening_prompt(view, context, evidence, commands, previous_error, *,
         rally_context["available_villager_jobs"] = villager_job_options(allocation)
     if rally_checks := review.pop("rally_recheck", None):
         rally_context["rally_recheck"] = rally_checks
-    task_state = {}
-    if task_profile is not None:
-        opening_context, task_state = task_turn_context(
-            task_profile, observed, samples, production=context.production, foundations=view.foundations,
-            panel=task_panel, green_strikes=task_green_marks, planned_villager_target=villager_target,
-            progress=progress, rally_context=rally_context)
-    else:
-        opening_context = production_summary(context.production, planned_villager_target=villager_target,
-                                             rally_context=rally_context)
+    opening_context, task_state = task_turn_context(
+        profile, observed, samples, production=context.production, foundations=view.foundations,
+        panel=panel, green_strikes=task_green_marks, planned_villager_target=villager_target,
+        progress=progress, rally_context=rally_context)
     training_progress = task_state.get("task_training_progress", {})
     action_summary = actions[-6:]
     report = context.allocation["resource_report"]

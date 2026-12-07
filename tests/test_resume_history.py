@@ -98,6 +98,7 @@ class ResumeHistoryTests(TestCase):
                 self.assertEqual(recovered[1], receipt)
                 self.assertEqual(set(recovered[8]), expected_reviews)
                 self.assertEqual(recovered[11][-1]["receipt_status"], expected_status)
+                self.assertEqual(recovered[-2]["mill"]["entry"]["receipt_status"], expected_status)
                 self.assertEqual([command["sequence"] for command in recovered[4]], [1] if code == 3 else [1, 3])
 
     def test_unproven_late_receipts_leave_journal_and_mailbox_untouched(self):

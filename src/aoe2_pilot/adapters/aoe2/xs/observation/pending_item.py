@@ -18,8 +18,10 @@ from .workforce import worker_jobs
 OPEN_STATUSES = ("active", "deferred")
 CLOSED_STATUSES = ("completed", "closed")
 MAX_PENDING_ITEMS = 3
+OBJECTIVES_EXAMPLE = {"buildings": {"house": 1}, "villagers": 8, "stockpile": {"food": 240}}
 ITEM_FIELDS = ("purpose", "next_step", "site", "temporary_work", "staffing_intent", "after_delivery",
-               "review_if", "planned_buildings", "planned_villager_target", "search_for", "food_recovery_work")
+               "review_if", "planned_buildings", "planned_villager_target", "search_for", "food_recovery_work",
+               "objectives")
 PENDING_ITEMS_SCHEMA = 3
 STAGE_NAMES = ("黑暗", "封建", "城堡", "帝王")
 STAGE_PURPOSE = re.compile(
@@ -67,16 +69,19 @@ def keep_food_recovery_work(items, episode):
 
 def update_pending_items(answer, items, sites, turn, *, worker_ids=None, game_s=None, snapshot=None, commands=()):
     """Apply explicit changes in order and return a result for every proposed change."""
-    field = "planned_villager_target"
-    misplaced = ["回复顶层"] if field in answer else []
-    if answer.get("action") == "batch" and isinstance(actions := answer.get("actions"), list):
-        misplaced.extend(f"actions[{index}]" for index, action in enumerate(actions)
-                         if isinstance(action, dict) and field in action)
     feedback = []
-    if misplaced:
-        locations = "、".join(misplaced)
-        feedback.append(dict(status="invalid",
-                             reason=f"{locations}的 {field} 未保存，请填写在 pending_items 列表的对应事项中。"))
+    for field in ("planned_villager_target", "objectives"):
+        misplaced = ["回复顶层"] if field in answer else []
+        if answer.get("action") == "batch" and isinstance(actions := answer.get("actions"), list):
+            misplaced.extend(f"actions[{index}]" for index, action in enumerate(actions)
+                             if isinstance(action, dict) and field in action)
+        if misplaced:
+            locations = "、".join(misplaced)
+            error = dict(status="invalid",
+                         reason=f"{locations}的 {field} 未保存，请填写在 pending_items 列表的对应事项中。")
+            if field == "objectives":
+                error["correction"] = dict(path="pending_items[i].objectives", example=OBJECTIVES_EXAMPLE)
+            feedback.append(error)
     updates = answer.get("pending_items")
     if "pending_items" not in answer:
         if "pending_item" not in answer:
@@ -117,8 +122,11 @@ def update_pending_items(answer, items, sites, turn, *, worker_ids=None, game_s=
         item, problem = parse_pending_item(request, previous, sites, worker_ids=worker_ids, game_s=game_s,
                                            snapshot=snapshot, proposal=proposal, commands=commands)
         if item is None:
-            feedback.append(dict(index=index, id=ident, status="invalid" if problem else "unchanged",
-                                 reason=f"{path}.{problem}，修改尚未保存。" if problem else "原事项已保留。"))
+            result_row = dict(index=index, id=ident, status="invalid" if problem else "unchanged",
+                              reason=f"{path}.{problem}，修改尚未保存。" if problem else "原事项已保留。")
+            if problem and problem.startswith("objectives"):
+                result_row["correction"] = dict(path=f"{path}.objectives", example=OBJECTIVES_EXAMPLE)
+            feedback.append(result_row)
             continue
         matches = [old_id for old_id, old in result.items() if old_id != ident
                    and purpose_key(old["purpose"]) == purpose_key(item["purpose"])
@@ -159,6 +167,26 @@ def valid_actors(actors, allowed, previous=()):
 def valid_planned_buildings(buildings):
     return isinstance(buildings, list) and len(buildings) <= 6 and all(
         isinstance(kind, str) and kind in FEUDAL_BUILDINGS for kind in buildings)
+
+
+def parse_objectives(raw):
+    if not isinstance(raw, dict) or raw.keys() - {"buildings", "villagers", "stockpile"}:
+        return None, "objectives 需为一个 JSON 对象，按需将 buildings、villagers、stockpile 写成并列属性，或用 null 清除"
+    targets = {}
+    for field, supported in (("buildings", FEUDAL_BUILDINGS), ("stockpile", SOURCES)):
+        if field not in raw:
+            continue
+        counts = raw[field]
+        if not isinstance(counts, dict) or any(
+                kind not in supported or type(count) is not int or count <= 0 for kind, count in counts.items()):
+            return None, f"objectives.{field} 需为有效类型到正整数目标的映射"
+        targets[field] = dict(counts)
+    if "villagers" in raw:
+        villagers = raw["villagers"]
+        if type(villagers) is not int or villagers <= 0:
+            return None, "objectives.villagers 需为正整数的在场村民目标"
+        targets["villagers"] = villagers
+    return targets, None
 
 
 def action_at_step(answer, step):
@@ -273,10 +301,17 @@ def parse_pending_item(request, previous, sites, *, worker_ids=None, game_s=None
         if status in OPEN_STATUSES and (condition != old_review or item["next_step"] != (current or {}).get("next_step")):
             if conflict := conflicting_step_condition(item):
                 return None, f"review_if {conflict}"
+    objectives = request.get("objectives", (current or {}).get("objectives"))
+    if objectives is not None:
+        targets, problem = parse_objectives(objectives)
+        if problem:
+            return None, problem
+        if targets:
+            item["objectives"] = targets
     buildings = request.get("planned_buildings", (current or {}).get("planned_buildings"))
     if buildings is not None:
         if not valid_planned_buildings(buildings):
-            return None, "planned_buildings 需用列表填写最多六座支持的建筑，或用 null 清除"
+            return None, 'planned_buildings 需为最多六个建筑类型字符串的列表，例如 ["house"]，或用 null 清除'
         item["planned_buildings"] = list(buildings)
     villager_target = request.get("planned_villager_target", (current or {}).get("planned_villager_target"))
     if villager_target is not None:

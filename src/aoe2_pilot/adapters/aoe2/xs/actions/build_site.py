@@ -17,6 +17,7 @@ from .action_feedback import ActionCheckError
 from .dropoff_conflict import dropoff_conflict_check
 from ..observation.game_observation import RESOURCE_QUANTITY, entity_in_playfield, map_point_visible
 from ..observation.resource_report import referenced_site
+from ..observation.resource_sites import RESOURCE_RECOVERY_FIELDS
 from ..observation.work_area import WORK_AREAS, WORK_AREA_TILES, connected_trees
 
 
@@ -135,9 +136,11 @@ def passage_risk(geometry, building):
 
 
 def service_area_option(area, *, infer_recheck=True):
-    option = {key: area[key] for key in ("site", "tile", "state", "resource_kind", "build_anchor", "camera_action",
-                                        "scout_action", "known_resources", "current_target_count") if key in area}
-    if (infer_recheck and area.get("state") in (None, "reviewed_no_current_target")
+    option = {key: area[key] for key in ("site", "tile", "state", "resource_kind", "build_anchor",
+                                        "known_resources", "current_target_count", *RESOURCE_RECOVERY_FIELDS)
+              if key in area}
+    if (infer_recheck and not (option.get("scout_action") or option.get("scout_state"))
+            and area.get("state") in (None, "reviewed_no_current_target")
             and (area.get("camera_reachable") or area.get("toward"))):
         option["camera_action"] = dict(action="camera", site=area["site"])
     return option
@@ -161,21 +164,35 @@ def redundant_dropoff_error(comparison, known_sites=(), *, stage=None):
 
 def lumber_area_rejection(reason, message, known_sites, *, site=None, anchor_id=None, details=None):
     options = []
+    details = dict(details or {}, selected_site=site)
     rejected_anchor = f"W{anchor_id}" if anchor_id is not None else None
     for _, area in known_sites:
         option = service_area_option(area, infer_recheck=False)
         if area["site"] == site or (rejected_anchor and option.get("build_anchor") == rejected_anchor):
             option.pop("build_anchor", None)
-        if option.get("build_anchor") or option.get("camera_action"):
+        if area["site"] == site and (option.get("scout_action") or option.get("scout_state")):
+            details.pop("camera_action", None)
+            details.update({key: option[key] for key in ("tile", "state", *RESOURCE_RECOVERY_FIELDS)
+                            if key != "camera_action" and key in option})
+            continue
+        if option.get("build_anchor") or option.get("camera_action") or option.get("scout_action"):
             options.append(option)
     visible_sites = [option["site"] for option in options if option.get("build_anchor")]
-    details = dict(details or {}, selected_site=site, resource_options=options)
+    details["resource_options"] = options
     can_recheck = bool(details.get("camera_action")) or any(option.get("camera_action") for option in options)
     if visible_sites:
         message += f"本轮可绑定的林区编号有 {'、'.join(visible_sites)}，可填入 site。"
-    if can_recheck:
+    if details.get("scout_action"):
+        message += "所选林区已回查，当前未确认可绑定的连片树林。可直接提交 scout_action 派单位过去补视野。"
+    elif details.get("scout_state") == "recently_dispatched":
+        message += "已有单位向所选林区补视野，可等新观察。"
+    elif details.get("scout_state") == "no_available_move":
+        message += "所选林区已回查，本轮没有可用的补视野动作。"
+    elif any(option.get("scout_action") for option in options):
+        message += "可从 resource_options 选择 scout_action 派单位补视野。"
+    elif can_recheck:
         message += "可原样提交回执里的 camera_action 回查，再用新观察确认林区。"
-    if not visible_sites and not can_recheck:
+    elif not visible_sites:
         message += "当前需要先补视野。看到可确认的连片树林后，再决定是否建造。"
     return ActionCheckError(reason, message, stage="site_resolution", details=details)
 

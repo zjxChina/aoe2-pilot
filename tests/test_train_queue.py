@@ -4,7 +4,9 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from aoe2_pilot.adapters.aoe2.xs.actions.train_queue import cancel_villager, cancellation_target
-from aoe2_pilot.adapters.aoe2.xs.observation.production import town_center_production
+from aoe2_pilot.adapters.aoe2.xs.observation.production import (
+    population_room_after_pending_births, production_summary, town_center_production,
+)
 from aoe2_pilot.adapters.windows.input_types import ClickReceipt
 from xs_fixtures import entity, sample
 
@@ -43,6 +45,7 @@ class VillagerQueueTests(unittest.TestCase):
         ])
         unknown = town_center_production(building, [], orders)
         self.assertIsNone(unknown["pending_birth_room_shortfall_at_least"])
+        self.assertIsNone(population_room_after_pending_births(unknown))
 
         finished = replace(building, game_s=15, entities={**building.entities, 70: dict(house, build_points=25)})
         summary = town_center_production(finished, [self.before], orders)
@@ -53,6 +56,36 @@ class VillagerQueueTests(unittest.TestCase):
         updated = town_center_production(replace(finished, cap=25), [self.before], orders)
         self.assertEqual(updated["population_room"], 6)
         self.assertEqual(updated["pending_birth_room_shortfall_at_least"], 0)
+        self.assertEqual(population_room_after_pending_births(updated), 3)
+        partial = dict(updated, centers_with_unknown_pending=[43])
+        self.assertIsNone(population_room_after_pending_births(partial))
+
+    def test_production_summary_pairs_capacity_pressure_with_housing_evidence(self):
+        opening = replace(self.before, population=4, cap=5, wood=80, building_wood_costs={"house": 22})
+        waiting = replace(opening, game_s=11)
+        order = dict(action="train", target=42, code=2, game_s=11)
+        production = town_center_production(waiting, [opening], [order])
+        summary = production_summary(production)
+        self.assertIn("已排村民出生后会用完当前空位。", summary)
+        self.assertIn("住房施工 0 座。现有 80 木材，建一座房需 22 木材。", summary)
+
+        full = replace(waiting, game_s=12, population=5, created=opening.created + 1)
+        production = town_center_production(full, [opening, waiting], [order])
+        pending_house = production_summary(dict(production, houses_pending_foundation=1))
+        self.assertIn("继续训练需要空位。", pending_house)
+        self.assertIn("1 座住房已下令，地基待确认", pending_house)
+        self.assertNotIn("房需", pending_house)
+
+        house = dict(entity(70, "house"), build_points=10, required_points=25)
+        building = replace(full, entities={**full.entities, 70: house})
+        production = town_center_production(building, [opening, waiting], [order])
+        self.assertIn("H70 施工 10/25", production_summary(production))
+
+        opened = replace(full, cap=10)
+        production = town_center_production(opened, [opening, waiting], [order])
+        summary = production_summary(production)
+        self.assertIn("当前空位 5", summary)
+        self.assertNotIn("住房", summary)
 
     @patch("aoe2_pilot.adapters.aoe2.xs.actions.train_queue.same_window", return_value=True)
     @patch("aoe2_pilot.adapters.aoe2.xs.actions.train_queue.villager_queue_point", side_effect=[(16, 64), None])

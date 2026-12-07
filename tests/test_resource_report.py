@@ -8,13 +8,14 @@ import unittest
 from PIL import Image
 
 from aoe2_pilot.adapters.aoe2.xs.actions.action_feedback import ActionCheckError
+from aoe2_pilot.adapters.aoe2.xs.actions.action_preflight import check_action_snapshot
 from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
 from aoe2_pilot.adapters.aoe2.xs.actions.build_site import resolve_build_site
 from aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch import command_from
 from aoe2_pilot.adapters.aoe2.xs.actions.map_action_checks import build_site_review, map_command, site_context
 from aoe2_pilot.adapters.aoe2.xs.actions.resource_orders import resolve_gather_site
 from aoe2_pilot.adapters.aoe2.xs.actions.unit_orders import active_livestock_routes, parse_unit_order
-from aoe2_pilot.adapters.aoe2.xs.bridge.xs_bridge import SCOUT_MOVE
+from aoe2_pilot.adapters.aoe2.xs.bridge.xs_bridge import SCOUT_MOVE, WORKER_MOVE
 from aoe2_pilot.adapters.aoe2.xs.observation.food_tradeoffs import (
     FOOD_TRADEOFF_HEADING, RESOURCE_REVIEW_HEADING, berry_supply_time,
 )
@@ -509,6 +510,27 @@ class ResourceReportTests(unittest.TestCase):
                     self.assertEqual(visible_resource_stats(current, size)[kind]["remaining"], expected)
                     self.assertEqual(context.allocation["resources"][stock]["current_targets"], [])
 
+    def test_scattered_wood_keeps_its_gather_targets_and_legacy_site_reference(self):
+        size = (1616, 909)
+        worker = entity(11, position=(22, 24, 0))
+        trees = [entity(50 + i, "wood", wood=100, position=(21.5 + 3 * i, 24.5, 0)) for i in range(3)]
+        current = replace(sample(20, worker, *trees), camera=(24, 24, 0), view_scope="full")
+        view = observe_turn(current, Image.new("RGB", size), (), (), (), feudal_trial=True, map_actions=True)
+        context = describe_feudal_turn(view, (), (), (), {}, None, post_feudal=False)
+        report = context.allocation["resource_report"]
+        site, = report["wood"]["sites"]
+        self.assertEqual((site["site"], site["current_target_count"]), ("wood-50", 3))
+        self.assertNotIn("build_anchor", site)
+        for reference in (site["site"], "forest-52"):
+            with self.subTest(reference=reference):
+                gather = resolve_gather_site(dict(action="gather", actors=[11], site=reference), view, context, ())
+                self.assertEqual((gather["site"], gather["target"]), ("wood-50", 50))
+                with self.assertRaises(ActionCheckError) as blocked:
+                    resolve_build_site(dict(action="build", building="lumber_camp", actors=[11], site=reference),
+                                       view.targets, current, size, context.work_areas, resource_report=report)
+                self.assertEqual(blocked.exception.reason_code, "woodline_unconfirmed")
+                self.assertEqual(blocked.exception.details["selected_site"], "wood-50")
+
     def test_remembered_forest_can_be_rechecked_and_only_fresh_trees_can_anchor_construction(self):
         center = entity(10, "town_center", position=(24, 94, 0))
         worker = entity(11, position=(23, 91, 0))
@@ -526,6 +548,7 @@ class ResourceReportTests(unittest.TestCase):
         report = context.allocation["resource_report"]
         self.assertEqual(set(report), {"food", "wood", "gold", "stone"})
         site = next(row for row in report["wood"]["sites"] if row["known_resources"] == 5)
+        self.assertTrue(site["site"].startswith("forest-"))
         self.assertEqual((site["known_resources"], site["last_seen_remaining"], site["current_target_count"]), (5, 500, 0))
         self.assertNotIn("build_anchor", site)
         look = parse_decision(site["camera_action"], view.targets, feudal=True, map_actions=True,
@@ -553,6 +576,49 @@ class ResourceReportTests(unittest.TestCase):
         self.assertIn(plan["resource_id"], view.targets)
         self.assertEqual(plan["site_grounding"]["site"], site["site"])
         self.assertEqual(plan["site_grounding"]["source_ids"], [50, 51, 52, 53, 54])
+
+    def test_lumber_recheck_offers_unit_movement_and_reports_a_new_binding(self):
+        size = (1616, 909)
+        worker = entity(11, position=(26, 25, 0))
+        scout = entity(20, "scout", position=(23, 27, 0))
+        trees = [entity(50 + i, "wood", wood=100, position=(30.5 + i, 25.5, 0)) for i in range(5)]
+        camera = (30, 25, 0)
+        previous = replace(sample(10, worker, scout, *trees), camera=camera, view_scope="full")
+        commands = [dict(action="camera", target=-1, actors=[], site="forest-50", point=[30.5, 25.5],
+                         camera_before=[24, 25], game_s=19, sequence=1)]
+        request = dict(action="build", building="lumber_camp", actors=[11], site="forest-50")
+
+        for objects, reason, actor, verb in (([scout], "site_resources_unconfirmed", 20, SCOUT_MOVE),
+                                              ([trees[0]], "woodline_unconfirmed", 11, WORKER_MOVE)):
+            with self.subTest(reason=reason):
+                current = replace(sample(20, worker, *objects, wood=120), camera=camera, view_scope="full")
+                view = observe_turn(current, Image.new("RGB", size), [previous], (), commands,
+                                    feudal_trial=True, map_actions=True)
+                context = describe_feudal_turn(view, [previous], commands, (), {}, None, post_feudal=False)
+                report = context.allocation["resource_report"]
+                with self.assertRaises(ActionCheckError) as failure:
+                    resolve_build_site(request, view.targets, current, size, context.work_areas, resource_report=report)
+                details = failure.exception.details
+                self.assertEqual(failure.exception.reason_code, reason)
+                self.assertNotIn("camera_action", details)
+                self.assertNotIn("camera_action", str(failure.exception))
+                self.assertNotIn("bindable_sites", report["wood"])
+                move = details["scout_action"]
+                self.assertEqual((move["action"], move["actors"]), ("move", [actor]))
+                self.assertEqual(check_action_snapshot(parse_unit_order(move, current), view, current), verb)
+
+        depleted = [dict(tree, wood=0) for tree in trees]
+        fresh = [entity(60 + i, "wood", wood=100, position=(30.5 + i, 26.5, 0)) for i in range(2)]
+        current = replace(sample(30, worker, scout, *depleted, *fresh, wood=120), camera=camera, view_scope="full")
+        view = observe_turn(current, Image.new("RGB", size), [previous], (), commands,
+                            feudal_trial=True, map_actions=True)
+        context = describe_feudal_turn(view, [previous], commands, (), {}, None, post_feudal=False)
+        report = context.allocation["resource_report"]
+        self.assertEqual(report["wood"]["bindable_sites"], [dict(site="forest-60", resource_id="W60")])
+        self.assertNotIn("scout_action", report["wood"]["sites"][0])
+        plan = resolve_build_site(dict(request, site="forest-60"), view.targets, current, size,
+                                  context.work_areas, resource_report=report)
+        self.assertEqual(plan["site_grounding"]["source_ids"], [60, 61])
 
     def test_resource_camps_require_an_area_even_when_used_as_prerequisites(self):
         snapshot = sample(20, entity(11), entity(21, "wood", wood=100), entity(22, "gold", wood=200))
@@ -582,6 +648,7 @@ class ResourceReportTests(unittest.TestCase):
         self.assertEqual(site["current_target_count"], 2)
         self.assertEqual(site["current_remaining"], 130)
         self.assertEqual(site["state"], "visible")
+        self.assertTrue(site["site"].startswith("forest-"))
         self.assertIn(site["build_anchor"], ("W50", "W51"))
         self.assertEqual(site["camera_action"], {"action": "camera", "site": site["site"]})
 

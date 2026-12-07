@@ -16,7 +16,8 @@ from ..observation.food_transition import FOOD_CONTINUITY_GUIDE, INDEPENDENT_FOO
 from ..observation.game_observation import owned_building_status, scout_feedback
 from ..observation.production import TRAINING_QUEUE_GUIDE, pending_villager_births, town_center_production
 from ..observation.prompt_context import (
-    DROPOFF_COMPARISON_GUIDE, GAME_ACTIONS_GUIDE, OBSERVATION_GUIDE, action_summary_for_prompt, objects_for_prompt,
+    DROPOFF_COMPARISON_GUIDE, GAME_ACTIONS_GUIDE, OBSERVATION_GUIDE, SELF_TASK_GUIDE,
+    action_summary_for_prompt, objects_for_prompt,
 )
 from ..observation.resource_report import dropoff_prompt_view, resource_report_for_prompt
 from ..observation.site_review import SITE_REVIEW_PROTOCOL, site_review_feedback
@@ -50,10 +51,12 @@ ECONOMY_GUIDE = (
     "worker_source_status 把可确认有剩余量的目标、完工农田、正在返仓、已耗尽目标和来源未确认分开。"
     "来源未确认时，本轮证据不足以判断该处还能不能采。近期入库也可能来自已经用完的资源点。"
     "current_targets 是本轮可选目标。resource_report 把各资源的当前工作区和已知资源点放在一起。"
-    "可比较近处散树与已知林区的工作人数、规模、余量和交付距离。"
+    "wood-* 是尚未确认成片的木材点，forest-* 是已观察到连片的林区。"
+    "可比较两者的工作人数、规模、余量和交付距离。伐木场用本轮带 build_anchor 的林区委托选址。"
     "site 有 camera_action 时可切镜头核对，last_seen_remaining 是历史读数。"
     "historical_mine_ids 是矿区回查线索。已知矿区的旧矿编号可用于 camera，派工仍需本轮可采编号。"
     "build_anchor 是本轮可用于委托选址的 resource_id。回查点需等新画面给出可用资源编号。"
+    "林区回查后，bindable_sites 列出本轮可绑定的 site 和 resource_id。scout_action 是可直接提交的补视野 move。"
     "食物报告区分普通目标、会反击的猎物和已确认采空。"
     "recent_gather_order 给出已接受的派工、派工前记录的岗位，以及本轮目标仍对应这条命令的人。"
 )
@@ -94,7 +97,7 @@ def opening_instructions(*, post_feudal=False, castle_trial=False, army_trial=Fa
         goal, research = ECONOMY_GOAL, ""
     else:
         goal, research = GOAL, RESEARCH_TOOL
-    return goal + opening_tool_instructions(research=research, army=army)
+    return goal + SELF_TASK_GUIDE + opening_tool_instructions(research=research, army=army)
 
 
 def upcoming_research_costs(snapshot, *, post_feudal, castle_trial):
@@ -418,7 +421,7 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
             decision_focus += ("\nstage_review 标为 needs_update 表示这条待办所写的阶段已由游戏确认达成。"
                                "请用同一 id 改写过时的目的和相关步骤，或自行结束；仍有用的经济工作可以继续。")
     if pending_feedback:
-        update_results = [dict({key: row[key] for key in ("index", "id", "status", "reason") if key in row},
+        update_results = [dict({key: row[key] for key in ("index", "id", "status", "reason", "correction") if key in row},
                                **({"item_status": row["item"]["status"]} if "item" in row else {}))
                           for row in pending_feedback]
         decision_focus += "\n待办更新结果：" + json.dumps(update_results, ensure_ascii=False)
@@ -456,7 +459,8 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
                                        {"wood": wood_area, "food": food_area, **(mining_areas or {})})
         decision_focus += "\n交付点比较：" + json.dumps(delivery, ensure_ascii=False)
     if action_summary:
-        actions = action_summary_for_prompt(action_summary, placements, recent_farms)
+        actions = action_summary_for_prompt(action_summary, placements, recent_farms,
+                                            current_wood_report=bool(report and "wood" in report))
         decision_focus += "\n近期行动简报\n" + json.dumps(actions, ensure_ascii=False)
     return (instructions + decision_focus + allocation_text + knowledge + feedback
             + "\n当前状态：" + json.dumps(context, ensure_ascii=False)

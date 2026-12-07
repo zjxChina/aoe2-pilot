@@ -18,6 +18,8 @@ METRICS = {
     "farm_sites": (("farm", "dropoff_sites"), "可委托造田的交粮点数量"),
     "open_farms": (("farm", "open_farms"), "可接手的空田数"),
     "population_room": (("housing", "population_room"), "空余人口"),
+    "population_room_after_pending_births": (
+        ("housing", "population_room_after_pending_births"), "扣除已受理待出生村民后的空位上界"),
     "game_s": (("game_s",), "游戏秒数"),
 }
 OPERATORS = {"gte": (ge, "≥"), "gt": (gt, ">"), "lte": (le, "≤"), "lt": (lt, "<")}

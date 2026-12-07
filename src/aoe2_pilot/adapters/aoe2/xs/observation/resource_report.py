@@ -4,10 +4,13 @@ from collections import Counter, defaultdict
 from math import dist, floor
 
 from ..actions.building_space import delivery_occupancy, finished_dropoffs, nearby_dropoffs
-from ..bridge.xs_bridge import LABELS, STOCK_BY_SOURCE
+from ..bridge.xs_bridge import LABELS, STOCK_BY_SOURCE, idle
 from .food_transition import FOOD_KINDS
 from .game_observation import RESOURCE_QUANTITY, map_point_visible
 from .work_area import CAMERA_REACH_TILES, MIN_FOREST_TREES, WORK_AREAS, WORK_AREA_TILES, connected_trees
+
+
+WOOD_SITE_PREFIXES = ("wood", "forest")
 
 
 def without_repeated_fields(row, known):
@@ -25,7 +28,9 @@ def referenced_site(sites, reference):
     for row in sites:
         if row["site"] == reference:
             return row
-        same_source = prefix == row["site"].rpartition("-")[0] and source_id in row.get("source_ids", ())
+        site_prefix = row["site"].rpartition("-")[0]
+        same_kind = prefix == site_prefix or (prefix in WOOD_SITE_PREFIXES and site_prefix in WOOD_SITE_PREFIXES)
+        same_source = same_kind and source_id in row.get("source_ids", ())
         if reference in row.get("aliases", ()) or same_source:
             aliases[row["site"]] = row
     return next(iter(aliases.values())) if len(aliases) == 1 else None
@@ -66,14 +71,17 @@ def mining_survey_feedback(view, report, commands):
     return None
 
 
-def scout_site_view(view, tile, commands):
+def scout_site_view(view, tile, commands, *, allow_idle_worker=False):
     snapshot = view.snapshot
-    scout = next(iter(snapshot.records("scout").values()), None)
-    if scout is None:
+    unit = next(iter(snapshot.records("scout").values()), None)
+    if unit is None and allow_idle_worker:
+        unit = min((worker for worker in snapshot.records("worker").values() if idle(worker)),
+                   key=lambda worker: dist(worker["position"][:2], tile), default=None)
+    if unit is None:
         return None
     x, y = (round(value * 2) / 2 for value in tile)
     adjacent = ([x + 2, y], [x - 2, y], [x, y + 2], [x, y - 2])
-    position = scout["position"][:2]
+    position = unit["position"][:2]
     candidates = [point for point in adjacent if map_point_visible(point, snapshot, view.capture_size)
                   and min(point) >= 1 and dist(position, point) >= 1.5]
     if not candidates:
@@ -83,11 +91,12 @@ def scout_site_view(view, tile, commands):
     if not candidates:
         return None
     point = min(candidates, key=lambda point: (dist(point, tile), dist(point, position)))
-    prior = next((order for order in reversed(commands) if order["action"] == "scout"
-                  and order["target"] == scout["id"]), None)
+    prior = next((order for order in reversed(commands)
+                  if (order["action"] == "scout" and order["target"] == unit["id"])
+                  or (order["action"] == "worker_move" and not order.get("queue") and unit["id"] in order["actors"])), None)
     if prior and dist(prior["point"], point) < 2 and snapshot.game_s - prior["game_s"] < 20:
         return dict(scout_state="recently_dispatched", scout_destination=prior["point"])
-    return dict(scout_action=dict(action="move", actors=[scout["id"]], point=list(point)),
+    return dict(scout_action=dict(action="move", actors=[unit["id"]], point=list(point)),
                 scout_waypoint=point not in adjacent)
 
 
@@ -299,6 +308,11 @@ def resource_report(snapshot, samples, current_targets, descriptions, food, farm
     return report
 
 
+def woodline_anchor(trees):
+    trees = tuple(trees)
+    return next((tree["id"] for tree in trees if len(connected_trees(trees, tree)) > 1), None)
+
+
 def observed_sites(snapshot, kind, last_seen, current_targets, camera_steps, full_views=(), *, occupied=None):
     """Use remembered objects to locate a site and fresh targets to make it actionable."""
     quantity = RESOURCE_QUANTITY[kind]
@@ -320,7 +334,6 @@ def observed_sites(snapshot, kind, last_seen, current_targets, camera_steps, ful
     if occupied is None:
         occupied = delivery_occupancy(snapshot)
     minimum = MIN_FOREST_TREES if kind == "wood" else 1
-    prefix = "forest" if kind == "wood" else kind
     sites, covered = [], set()
     candidates = sorted(groups, key=lambda ident: (
         -int(kind in FOOD_KINDS and bool(groups[ident] & current)),
@@ -334,6 +347,13 @@ def observed_sites(snapshot, kind, last_seen, current_targets, camera_steps, ful
             continue
         covered.update(group)
         point = points[anchor]
+        ranked = sorted(visible, key=lambda ident: (-len(groups[ident] & visible), dist(point, points[ident]), ident))
+        anchor_id = ranked[0] if ranked else None
+        prefix = kind
+        if kind == "wood":
+            anchor_id = woodline_anchor(snapshot.entities[ident] for ident in ranked)
+            if anchor_id is not None or (group != visible and woodline_anchor(objects[ident] for ident in group) is not None):
+                prefix = "forest"
         tag = f"{prefix}-{anchor}"
         reachable = all(abs(a - b) <= CAMERA_REACH_TILES for a, b in zip(point, snapshot.camera))
         can_recheck = reachable or bool(camera_steps)
@@ -352,12 +372,6 @@ def observed_sites(snapshot, kind, last_seen, current_targets, camera_steps, ful
         if not reachable and camera_steps:
             site["toward"] = min(camera_steps, key=lambda direction: dist(point, camera_steps[direction]))
         if visible:
-            ranked = sorted(visible, key=lambda ident: (-len(groups[ident] & visible), dist(point, points[ident]), ident))
-            anchor_id = ranked[0]
-            if kind == "wood":
-                trees = [snapshot.entities[ident] for ident in visible]
-                anchor_id = next((ident for ident in ranked
-                                  if len(connected_trees(trees, snapshot.entities[ident])) > 1), None)
             site["state"] = "visible"
             if anchor_id is not None:
                 site["build_anchor"] = f"{LABELS[kind]}{anchor_id}"

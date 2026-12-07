@@ -1,6 +1,10 @@
 """Fixed field descriptions and shared references in the model prompt."""
 
+import json
+
+from .pending_item import OBJECTIVES_EXAMPLE
 from .review_condition import METRICS, STOCK_METRICS
+from .resource_sites import RESOURCE_RECOVERY_FIELDS
 from ..actions.building_space import MIN_TOWN_CENTER_DROPOFF_GAP_TILES
 
 
@@ -18,16 +22,43 @@ REVIEW_CONDITION_GUIDE = (
     '可附 planned_buildings 列出尚未下令的建筑，费用按你当前列的计划合计。'
     '可在 pending_items 列表的对应事项内填写 planned_villager_target。它表示计划达到的在场村民总数，'
     '含已出生的村民、已受理的队列和任务还需补的人。用 null 清除。'
+    '建设目标的 build_feedback.latest_attempt 给出该建筑的最近一次结果。'
+    'resource_options 按本轮视野提供可绑定区域和回查动作，采用同区候选时自行选择建造者。'
+)
+
+
+SELF_TASK_GUIDE = (
+    "\n按用户给的总目标和当前局势，自己定一组可核对的阶段任务，并在同一份回复里提交本轮动作。"
+    "在 pending_items 列表的对应事项内用一个 objectives 对象保存定量任务，三个属性可按需并列填写。"
+    "buildings 填建筑类型到己方完工总数的映射，"
+    "villagers 填希望达到的在场村民总数，stockpile 填 food、wood、gold、stone 中所需资源的当前库存目标。"
+    "task_progress 显示实际进度，task_training_progress 区分待出生、尚未排单和完成，task_actions 列出相关动作。"
+    "地基和待出生队列分别在完工和出生后计入完成数。新事项省略 id。"
+    "局势改变时，用原 id 和理由替换整组 objectives，省略则沿用。可暂缓、结束或用 null 清除这组任务。"
+    "单纯设定任务可省略 planned_buildings 和 review_if。"
+    "格式有误时，待办反馈的 correction.path 给出目标位置，correction.example 展示该字段的写法。"
+    "\n下面是一份完整的回复示例。按本局情况决定动作、建筑类型和数量。\n"
+    + json.dumps({
+        "action": "observe",
+        "reason": "先记录下一阶段任务",
+        "pending_items": [{
+            "status": "active",
+            "purpose": "安排新增采集人手",
+            "next_step": "核对住房和生产队列",
+            "objectives": OBJECTIVES_EXAMPLE,
+        }],
+    }, ensure_ascii=False, separators=(",", ":"))
+    + "\n"
 )
 
 
 GAME_ACTIONS_GUIDE = """\n每轮只返回一个JSON对象。action 是本轮请求执行的操作，reason 用一句话解释同一个决定，批次内逐项适用。决定等待时用 observe；以后再做的事可写进待办，由你在后续轮次决定是否下令。工具：
 需要连续操作时，可提交 {"action":"batch","actions":[一到三条完整动作]}，按你给的顺序逐条发令。每轮只处理前三条，超出的动作会逐条反馈为未发送。同一个村民或斥候本批只分配一次即时指令。如果某项以本批前面的指令被接受为前提，在这项写 "depends_on":[1]（引用本批前序动作，从 1 开始，可写多个）。单项格式错误按原序号反馈。前项被拒、未发送或部分执行时，跳过依赖它的动作，独立动作仍可执行。若决定依赖已有人接手、施工完工、出生或研发结果，先用新观察核实，接受回执只表示指令获接受。camera 要放在本轮排定动作的最后；需要去新视野继续的事项写入待办。observe、auto_scout 和取消村民单独提交。
-已想好村民盖完住房、兵营等建筑后的采集工作时，可以同批提前排好。例如用一名空闲村民盖房，完工后接手你选好的资源。
+不同村民分别补房和造田时，独立提交，无需互相引用。已想好村民盖完住房、兵营等建筑后的采集工作时，可以同批提前排好。例如用一名空闲村民盖房，完工后接手你选好的资源。
 {"action":"batch","actions":[{"action":"build","building":"house","actors":[村民数字ID],"site":"view","reason":"建房依据"},{"action":"gather","actors":[同一名村民数字ID],"target":你已选定的本轮可采资源编号,"queue":true,"depends_on":[1],"reason":"后续派工依据"}]}
 村民的 move、build、gather 可用 queue:true 追加。每条追加只指定一人，depends_on 指向同一村民本批刚提交的上一项动作，省略 reassign。例如让一人先移动、再盖房、最后接采集。资源建筑完工后，建造者通常会自行采集附近对应资源。recent_worker_queue_requests 和 queued_gather_requests 记录已请求追加的动作，实际开始用新观察核对。
 {"action":"build","building":"mill","actors":[一名村民ID],"point":[地图X,地图Y],"reason":"依据"}。建筑可选 mill、lumber_camp、mining_camp、house、barracks、farm。资源建筑的服务区见下一条。木材费用见 costs.building_wood。用原图选空地，用标注图白色十字确认中心坐标，允许半格。build 改变施工者的工作。房屋与资源营地占2×2格，兵营和农田3×3格。
-伐木场、采矿营地、磨坊须用本轮 resource_id 或 site 绑定要服务的资源区，即使用作升级前置也需要绑定。伐木场要确认连片树林，单株或不相连的散树可继续采集，但不能当作林区绑定。采矿营地可绑定当前矿点及其所在矿区。site 可用本轮资源区、工作区编号或资源标签。resource_id 用本轮资源 ID 或标签。两项选一。工作区编号会随分工变化，继续建设前要核对实际区域。可同时给 point 自选落点，也可省略 point 让工具找空地。只知道历史位置时先回查或补视野。磨坊若用于在周围发展农田，可给 point 和 unbound_purpose:"farm_area"，省略 site 和 resource_id。在 reason 写明准备在哪里造田，先复核周围空间和已有交粮点。
+伐木场、采矿营地、磨坊须用本轮 resource_id 或 site 绑定要服务的资源区，即使用作升级前置也需要绑定。wood-* 只用于采木或回查。伐木场须绑定本轮确认的连片树林，自选 point 也一样。采矿营地可绑定当前矿点及其所在矿区。site 可用本轮资源区、工作区编号或资源标签。resource_id 用本轮资源 ID 或标签。两项选一。工作区编号会随分工变化，继续建设前要核对实际区域。可同时给 point 自选落点，也可省略 point 让工具找空地。只知道历史位置时先回查或补视野。磨坊若用于在周围发展农田，可给 point 和 unbound_purpose:"farm_area"，省略 site 和 resource_id。在 reason 写明准备在哪里造田，先复核周围空间和已有交粮点。
 """ + (f"磨坊、伐木场和采矿营地的占地边缘须与己方城镇中心至少相隔 {MIN_TOWN_CENTER_DROPOFF_GAP_TILES} 格。"
        "间距不足会直接拒绝，满足间距的提案才可确认选址取舍。农田可以贴着交粮点建。"
        "同一服务区已有实际交付，且拟建落点对逐个资源均无改善、也没有可受益的其他资源时，工具会拒绝重复建造。") + """
@@ -125,8 +156,8 @@ def objects_for_prompt(objects):
     return result
 
 
-def action_summary_for_prompt(actions, placements, farm_builds=()):
-    """Refer to a placement only when it contains the same observed outcome."""
+def action_summary_for_prompt(actions, placements, farm_builds=(), *, current_wood_report=False):
+    """Present recent outcomes alongside the current observation."""
     by_action = {site["action_id"]: site for site in placements if site.get("action_id")}
     farm_reviews = {row["action_id"] for row in farm_builds if row.get("action_id") and row.get("work_reassignment")}
     result = []
@@ -141,5 +172,9 @@ def action_summary_for_prompt(actions, placements, farm_builds=()):
                 action = dict(action, observed=dict(details, build_site=site["action_id"]))
         if action.get("action_id") in farm_reviews and "work_reassignment" in action:
             action = {key: value for key, value in action.items() if key != "work_reassignment"}
+        if (current_wood_report and action.get("building") == "lumber_camp" and action.get("reason_code") in
+                ("service_area_required", "site_resources_unconfirmed", "woodline_unconfirmed")):
+            action = {key: value for key, value in action.items() if key not in ("resource_options", *RESOURCE_RECOVERY_FIELDS)}
+            action["feedback"] = "伐木场指令未发送。本轮可绑定林区与可用动作见 resource_report.wood。"
         result.append(action)
     return result

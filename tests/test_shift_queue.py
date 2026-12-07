@@ -96,7 +96,7 @@ class ShiftQueueTests(TestCase):
 
     def test_linked_gather_is_skipped_when_build_fails_and_queue_requires_a_dependency(self):
         execute = Mock(return_value=StepResult("not_sent", "building_footprint_occupied"))
-        build = {"action": "build"}
+        build = dict(action="build", building="house", actors=[11])
         skipped = Mock()
         result = run_batch([build, self.request, dict(self.request, depends_on=[])], 8, execute, skipped)
         execute.assert_called_once_with(build, "8.1")
@@ -104,6 +104,22 @@ class ShiftQueueTests(TestCase):
         self.assertEqual(result[3].reason_code, "invalid_batch_action")
         with self.assertRaisesRegex(ValueError, "queue:true"):
             decision_actions(dict(self.request, depends_on=[]), allow_batch=True)
+
+    def test_shift_to_a_different_worker_reports_the_wrong_dependency(self):
+        build = dict(action="build", building="lumber_camp", actors=[12], site="forest-20")
+        queued_gather = dict(self.request, reassign=True)
+        independent = dict(action="gather", actors=[13], target="W20")
+        for first in (StepResult("not_sent", "site_resources_unconfirmed"), StepResult("accepted")):
+            with self.subTest(first=first):
+                execute = Mock(side_effect=[first, StepResult("accepted")])
+                skipped = Mock()
+                results = run_batch([build, queued_gather, independent], 34, execute, skipped)
+                self.assertEqual([entry.args for entry in execute.call_args_list], [(build, "34.1"), (independent, "34.3")])
+                self.assertEqual(results[2], StepResult("not_sent", "invalid_batch_action"))
+                self.assertEqual(skipped.call_args.args, (queued_gather, "34.2", "invalid_batch_action"))
+                error = skipped.call_args.kwargs["validation_error"]
+                self.assertIn("第 1 项没有指定村民 11", error)
+                self.assertIn("省略 queue 和 depends_on", error)
 
     def test_queue_receipt_is_separate_from_observed_work(self):
         self.decision["action_id"] = "8.2"

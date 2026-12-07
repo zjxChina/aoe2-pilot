@@ -1,6 +1,7 @@
 """Match remaining objectives to shared XS actions and observable game evidence."""
 
 from dataclasses import dataclass
+from functools import partial
 from typing import Callable
 
 from ..bridge.xs_bridge import STOCK_BY_SOURCE, TECH_STATES
@@ -23,6 +24,7 @@ class Objective:
     actions: tuple[Action, ...]
     villager_target: int | None = None
     panel_pattern: str | None = None
+    building: str | None = None
 
 
 @dataclass(frozen=True)
@@ -32,19 +34,50 @@ class TaskProfile:
     guidance: str = ""
     medal_deadlines: tuple[tuple[str, int], ...] = ()
     target_medal: str | None = None
+    objective_source: str = "scenario"
 
 
-def stockpile_progress(snapshot, samples, *, resource, target):
+def decision_tasks(scenario, pending_items, panel):
+    """Resolve the source before using the shared objective and action pipeline."""
+    if scenario is not None:
+        return scenario, panel or {}
+    objectives = []
+    for ident, item in pending_items.items():
+        if item["status"] != "active":
+            continue
+        targets = item.get("objectives", {})
+        for building, count in targets.get("buildings", {}).items():
+            objectives.append(Objective(
+                f"{ident}/build/{building}", f"建成 {count} 座 {building}",
+                partial(building_progress, kind=building, target=count), (("build", building),), building=building,
+            ))
+        if (count := targets.get("villagers")) is not None:
+            objectives.append(Objective(
+                f"{ident}/villagers", f"达到 {count} 名在场村民",
+                partial(villager_progress, target=count), (("train", None),), villager_target=count,
+            ))
+        for resource, count in targets.get("stockpile", {}).items():
+            objectives.append(Objective(
+                f"{ident}/stockpile/{resource}", f"库存达到 {count} {resource}",
+                partial(stockpile_progress, resource=resource, target=count, retain_credit=False),
+                (("gather", resource),),
+            ))
+    profile = TaskProfile("自定任务", tuple(objectives), objective_source="model") if objectives else None
+    return profile, None
+
+
+def stockpile_progress(snapshot, samples, *, resource, target, retain_credit=True):
     def stock(sample):
         return getattr(sample, resource) if resource in ("food", "wood") else sample.minerals.get(resource)
 
     current = stock(snapshot)
-    reached = (current is not None and current >= target) or any(
-        sample.game_s <= snapshot.game_s and
-        (candidate is not None and candidate >= target)
-        for sample in samples
-        for candidate in (stock(sample), (sample.receipt or {}).get(f"{resource}_before"))
-    )
+    reached = current is not None and current >= target
+    if retain_credit and not reached:
+        reached = any(
+            sample.game_s <= snapshot.game_s and candidate is not None and candidate >= target
+            for sample in samples
+            for candidate in (stock(sample), (sample.receipt or {}).get(f"{resource}_before"))
+        )
     return dict(current=current, target=target, complete=reached, stockpile_resource=resource)
 
 
@@ -68,6 +101,9 @@ def age_progress(snapshot, _samples, *, age):
 def task_progress(profile, snapshot, samples, *, panel=None):
     if panel is None:
         tasks = {task.key: task.progress(snapshot, samples) for task in profile.objectives}
+        if profile.objective_source == "model":
+            for task in profile.objectives:
+                tasks[task.key]["label"] = task.label
         remaining = [key for key, facts in tasks.items() if not facts["complete"]]
     else:
         readings = {row["objective"]: row for row in panel.get("rows", ()) if "objective" in row}
@@ -82,6 +118,7 @@ def task_progress(profile, snapshot, samples, *, panel=None):
             if checked is False or (checked is None and not facts["complete"]):
                 remaining.append(task.key)
     progress = dict(source="xs_observation" if panel is None else "screen_with_xs", game_s=snapshot.game_s,
+                    objective_source=profile.objective_source,
                     tasks=tasks, remaining_tasks=remaining)
     if panel is not None:
         progress["last_screen_read"] = panel or None
@@ -126,7 +163,7 @@ def task_stockpile_targets(progress):
     return targets
 
 
-def evaluate_tasks(profile, samples, _commands, *, scenario_result=None, panel=None):
+def evaluate_tasks(profile, samples, commands, *, scenario_result=None, panel=None):
     progress = task_progress(profile, samples[-1], samples, panel=panel) if samples else None
     if panel is None:
         objectives_observed = progress is not None and not progress["remaining_tasks"]
@@ -151,9 +188,15 @@ def evaluate_tasks(profile, samples, _commands, *, scenario_result=None, panel=N
                feudal_observed=first_feudal is not None if last_age is not None else None,
                first_feudal_game_s=first_feudal,
                feudal_research_state=TECH_STATES.get(samples[-1].feudal_state, "unknown") if samples else "unknown")
+    feudal_order_s = min((command["game_s"] for command in commands
+                         if command.get("action") == "research_feudal" and command.get("code") == 9
+                         and type(command.get("game_s")) is int), default=None)
+    medal = outcome.get("medal_awarded")
     verified = status == "victory" or (status == "unknown" and panel is None and objectives_observed)
     return dict(verified=verified, goal_status=goal_status, scenario_result=outcome,
-                player_age=age, xs_objectives_observed=objectives_observed, task_progress=progress, medal_awarded=None)
+                player_age=age, xs_objectives_observed=objectives_observed, task_progress=progress,
+                feudal_order_accepted_game_s=feudal_order_s, settlement_game_s=outcome.get("settlement_game_s"),
+                medal_awarded=medal, medal_status="observed" if medal else "unknown")
 
 
 def actions_for_tasks(profile, remaining, *, training_progress=None):

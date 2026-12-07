@@ -217,7 +217,8 @@ class StaffingReview:
             return None
         old_sources = {row["source_id"] for row in cohort.values() if row["source_id"] is not None}
         sites = [site for site in allocation["resource_report"].get("wood", {}).get("sites", ())
-                 if (site.get("build_anchor") or site.get("camera_action")) and (site.get("known_resources") or 0) > 1
+                 if site["site"].startswith("forest-") and (site.get("build_anchor") or site.get("camera_action"))
+                 and (site.get("known_resources") or 0) > 1
                  and all(site["site"] != f"forest-{ident}" and site.get("build_anchor") != f"W{ident}"
                          for ident in old_sources)]
         sites.sort(key=lambda site: (bool(site.get("build_anchor")), site["known_resources"]), reverse=True)

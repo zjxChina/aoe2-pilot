@@ -18,6 +18,7 @@ from .task_profiles import TASK_PROFILES, selected_task_profile
 from ..observation.game_observation import VIEW_HISTORY_LIMIT, remember_decision_reason, valid_search_kind
 from ..observation.production import training_intent
 from ..observation.site_review import site_review_key
+from ..observation.task_build_feedback import build_feedback_history
 
 
 def append(path, fields):
@@ -340,8 +341,9 @@ def resume_history(args):
                              for event in events if event.get("turn") == last_answer["turn"]
                              and isinstance(event.get("answer"), dict)
                              and event.get("event") not in ("build_pending", "build_site_review")]
+    feedback_events = [event for event in events if event.get("event") == "action_feedback"]
     action_feedback = [{key: value for key, value in event.items() if key not in ("event", "receipt", "command", "recovered")}
-                       for event in events if event.get("event") == "action_feedback"][-6:]
+                       for event in feedback_events[-6:]]
     decision_reasons = deque(maxlen=VIEW_HISTORY_LIMIT)
     for event in events:
         if isinstance(event.get("answer"), dict) and event.get("event") not in ("build_pending", "build_site_review"):
@@ -351,7 +353,7 @@ def resume_history(args):
             auto_scout_result, resource_views, site_review_history(events), previous_work_areas, knowledge_plan,
             action_feedback, decision_reasons, pending_items, pending_feedback,
             staffing_review_history(events), uses_castle_recruitment(recorded, events), last_task_panel(events),
-            unconfirmed_cancellation(events, commands))
+            build_feedback_history(events), unconfirmed_cancellation(events, commands))
 
 
 def audit(output, build_dropoffs=False, feudal=False, *, castle=False, first_army=False, task_mode=False):
@@ -360,13 +362,16 @@ def audit(output, build_dropoffs=False, feudal=False, *, castle=False, first_arm
     recorded = (json.loads(report.read_text(encoding="utf-8"))
                 if (feudal or first_army or task_mode) and report.exists() else {})
     if task_mode or (feudal and recorded.get("trial") == "task"):
+        from ..observation.task_result import replay_task_result
         from .task_mode import evaluate_tasks
 
         profile = next((profile for map_name, profile in TASK_PROFILES.items()
                         if OPENING_SCENES[map_name] == recorded.get("scene")), None)
         if profile is None:
             raise ValueError("The run report does not identify a supported task scene")
-        outcome = next((row["result"] for row in reversed(events) if row.get("event") == "task_result_observed"), None)
+        recorded_outcome = next((row["result"] for row in reversed(events)
+                                 if row.get("event") == "task_result_observed"), None)
+        outcome = replay_task_result(output, recorded_outcome)
         panel = last_task_panel(events)
         recorded_progress = recorded.get("evidence", {}).get("task_progress") or {}
         screen_mode = panel or recorded_progress.get("source") == "screen_with_xs"

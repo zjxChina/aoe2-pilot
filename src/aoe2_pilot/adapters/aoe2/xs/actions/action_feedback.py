@@ -41,7 +41,7 @@ def action_outcome(record):
 def action_feedback_entry(turn, frame_id, observed, request, facts_for_action, *, current, stage,
                           reason_code, message, decision=None, delivery="not_sent", receipt_status="not_applicable",
                           receipt_code=None, receipt_game_s=None, sequence=None, awaiting_evidence=None,
-                          observed_effect=None, details=None, action_id=None, status=None):
+                          observed_effect=None, details=None, action_id=None, status=None, ignored_dependencies=()):
     resolved = decision or {}
     result = dict(turn=turn, frame=frame_id, observation_game_s=observed.game_s if observed is not None else None,
                   view_request=observed.view_request if observed is not None else None,
@@ -64,6 +64,8 @@ def action_feedback_entry(turn, frame_id, observed, request, facts_for_action, *
         result["observed_effect"] = observed_effect
     if action_id is not None:
         result["action_id"] = action_id
+    if ignored_dependencies:
+        details = {**(details or {}), "ignored_dependencies": ignored_dependencies}
     if details is not None:
         result["details"] = details
     if status is not None:

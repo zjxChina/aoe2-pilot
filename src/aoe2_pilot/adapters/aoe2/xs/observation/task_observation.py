@@ -111,8 +111,11 @@ def read_task_panel(profile, answer, game_s, *, green_strikes=None):
 
 def task_turn_context(profile, snapshot, samples, *, production, foundations, panel=None, green_strikes=None,
                       planned_villager_target=None, progress=None, rally_context=None):
+    if profile is None:
+        return production_summary(production, planned_villager_target=planned_villager_target,
+                                  rally_context=rally_context), {}
     if progress is None:
-        progress = task_progress(profile, snapshot, samples, panel=panel or {})
+        progress = task_progress(profile, snapshot, samples, panel=panel)
     remaining = progress["remaining_tasks"]
     training = task_training_progress(profile, production, progress)
     allowed = actions_for_tasks(profile, remaining, training_progress=training)
@@ -125,8 +128,10 @@ def task_turn_context(profile, snapshot, samples, *, production, foundations, pa
         goals["screen_green_strikes"] = green_strikes
     visible_training = [counts for key, counts in training.items()
                         if key in remaining or counts["remaining_after_accepted_orders"] == 0]
-    lines = ("先从第 3 张图写出本帧的 screen_tasks，再选本轮动作。下方是上次任务栏读数及当前 XS 核对。\n"
-             + production_summary(production, task_training=visible_training,
-                                  planned_villager_target=planned_villager_target, rally_context=rally_context)
+    heading = ("先从第 3 张图写出本帧的 screen_tasks，再选本轮动作。下方是上次任务栏读数及当前 XS 核对。"
+               if panel is not None else "你自定的阶段任务及当前 XS 核对。")
+    lines = (heading + "\n" + production_summary(production, task_training=visible_training,
+                                                 planned_villager_target=planned_villager_target,
+                                                 rally_context=rally_context)
              + json.dumps(goals, ensure_ascii=False) + "\n")
     return lines, goals

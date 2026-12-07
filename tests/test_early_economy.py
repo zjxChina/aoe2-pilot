@@ -20,7 +20,9 @@ from aoe2_pilot.adapters.aoe2.xs.observation.prompt_context import DROPOFF_COMPA
 from aoe2_pilot.adapters.aoe2.xs.observation.task_observation import (
     read_task_panel, task_green_strikes, task_instructions, task_turn_context,
 )
-from aoe2_pilot.adapters.aoe2.xs.observation.task_result import read_task_result
+from aoe2_pilot.adapters.aoe2.xs.observation.task_result import (
+    observe_task_result, read_task_result, replay_task_result, statistics_evidence,
+)
 from aoe2_pilot.adapters.aoe2.xs.runtime.runner import play
 from aoe2_pilot.adapters.aoe2.xs.trials.early_economy import EARLY_ECONOMY, evaluate_early_economy, lesson_progress
 from aoe2_pilot.adapters.aoe2.xs.trials.records import append, audit, last_task_panel, pending_items_history
@@ -93,6 +95,9 @@ class EarlyEconomyTests(TestCase):
         self.assertEqual(task["scenario_result"], {"status": "unknown"})
         self.assertTrue(task["player_age"]["feudal_observed"])
         self.assertEqual(task["player_age"]["first_feudal_game_s"], 781)
+        self.assertIsNone(task["feudal_order_accepted_game_s"])
+        self.assertIsNone(task["settlement_game_s"])
+        self.assertEqual(task["medal_status"], "unknown")
 
     def test_screen_rows_activate_xs_checks_and_preserve_the_official_result(self):
         frame = replace(sample(100, *(entity(ident) for ident in range(1, 5)), food=250), age=0, feudal_state=2)
@@ -143,8 +148,9 @@ class EarlyEconomyTests(TestCase):
         complete_building = dict(build_points=35, required_points=35, hit_points=660, max_hit_points=660)
         mill = dict(entity(20, "mill"), **complete_building)
         camp = dict(entity(30, "lumber_camp"), **complete_building)
-        stocked = replace(sample(1046, center, mill, camp, *workers, food=515), age=0)
-        last = replace(stocked, game_s=1070, food=70, feudal_state=2)
+        stocked = replace(sample(770, center, mill, camp, *workers, food=515), age=0)
+        last = replace(stocked, game_s=786, food=70, feudal_state=2)
+        feudal_order = dict(action="research_feudal", sequence=9, target=10, game_s=771, code=9)
         collector = Mock(token=42)
         collector.samples.return_value = [stocked, last]
         collector.request_view.side_effect = [last, TimeoutError("No full observation from the XS listener")]
@@ -156,22 +162,29 @@ class EarlyEconomyTests(TestCase):
 
         def capture(*_, **__):
             return (SimpleNamespace(frame_id="fixture"), Image.new("RGB", (800, 600)),
-                    None, None, None, SimpleNamespace(window=window))
+                    None, None, None, SimpleNamespace(window=window, size=(800, 600), captured_at=time.monotonic()))
 
+        banner = ("您 获 胜 了！", "您获得了青铜勋章！")
         with (TemporaryDirectory() as tmp,
               patch("aoe2_pilot.adapters.aoe2.live_capture.capture_window", side_effect=capture),
               patch("aoe2_pilot.adapters.windows.capture.WindowCapture") as resolver,
+              patch("aoe2_pilot.adapters.windows.input.DpiClicker") as clicker,
+              patch("aoe2_pilot.core.clock.SystemClock.sleep"),
               patch("aoe2_pilot.adapters.aoe2.xs.observation.task_result.read_text_lines",
-                    return_value=("您 获 胜 了！",)) as read_banner):
+                    side_effect=(banner, ("继续",), banner, ("继续",), ("统 计", "时 间：00 : 1 3 : 07"))) as read_text):
             resolver.return_value.resolve.return_value = window
+            clicker.return_value.left_click.return_value = SimpleNamespace(status="sent")
             output = Path(tmp)
             args = SimpleNamespace(build_dropoffs=False, feudal=False, task_mode=True, output=output, profile=output,
                                    turns=2, model_seconds=4, map="early-economy")
+            append(output / "actions.jsonl", dict(turn=1, receipt=dict(code=9), command=feudal_order))
             result = play(args, collector, model, stocked, time.monotonic() + 30,
-                          initial=set(stocked.records("worker")))
+                          initial=set(stocked.records("worker")), commands=[feudal_order])
             self.assertTrue((output / "task-result.jpg").is_file())
-            self.assertEqual(read_banner.call_count, 1)
-            self.assertEqual(read_banner.call_args.args[0].size, (600, 160))
+            self.assertTrue((output / "task-statistics.jpg").is_file())
+            self.assertEqual(read_text.call_count, 5)
+            self.assertEqual(read_text.call_args.args[0].size, (800, 120))
+            clicker.return_value.left_click.assert_called_once()
             for item in (stocked, last):
                 append(output / "telemetry.jsonl", asdict(item))
             (output / "result.json").write_text(json.dumps(result), encoding="utf-8")
@@ -186,7 +199,10 @@ class EarlyEconomyTests(TestCase):
         self.assertTrue(evidence["verified"])
         self.assertFalse(evidence["xs_objectives_observed"])
         self.assertEqual(evidence["scenario_result"]["status"], "victory")
-        self.assertEqual(evidence["player_age"], dict(last_observed_age=0, observed_game_s=1070,
+        self.assertEqual(evidence["feudal_order_accepted_game_s"], 771)
+        self.assertEqual(evidence["settlement_game_s"], 787)
+        self.assertEqual((evidence["medal_awarded"], evidence["medal_status"]), ("bronze", "observed"))
+        self.assertEqual(evidence["player_age"], dict(last_observed_age=0, observed_game_s=786,
                                                        feudal_observed=False, first_feudal_game_s=None,
                                                        feudal_research_state="researching"))
 
@@ -252,6 +268,46 @@ class EarlyEconomyTests(TestCase):
             self.assertIsNone(read_task_result(image, Path(tmp)))
             read_lines.return_value = ("您 已 经 输 了！",)
             self.assertEqual(read_task_result(image, Path(tmp))["status"], "defeat")
+            read_lines.return_value = ("您获胜了！", "还有希望获得青铜勋章！", "本局之前最佳：白银")
+            self.assertNotIn("medal_awarded", read_task_result(image, Path(tmp)))
+            read_lines.return_value = ("您获胜了！", "您获得了青铜勋章！", "You have earned a Silver Medal.")
+            self.assertNotIn("medal_awarded", read_task_result(image, Path(tmp)))
+
+    def test_statistics_clock_needs_a_statistics_header_and_one_clear_time(self):
+        self.assertEqual(statistics_evidence(("时间：00:13:07",)), {})
+        self.assertEqual(statistics_evidence(("统计", "时间：00:13:07", "时间：00:13:08")), {})
+        self.assertEqual(statistics_evidence(("Statistics", "Time: 00:13:77")), {})
+        self.assertEqual(statistics_evidence(("统计 时间：00:13:07", "黄金")),
+                         dict(settlement_game_s=787, settlement_source="game_statistics"))
+
+    def test_task_result_does_not_send_continue_when_the_banner_disappears(self):
+        window = SimpleNamespace(handle=1, process_id=2, process="aoe2", title="fixture",
+                                 client_origin=(0, 0), client_size=(800, 600), foreground=True)
+        capture = Mock(return_value=(None, Image.new("RGB", (800, 600)), None, None, None,
+                                     SimpleNamespace(window=window, size=(800, 600), captured_at=10)))
+        clock = Mock()
+        clock.monotonic.return_value = 11
+        clicker = Mock()
+        with (TemporaryDirectory() as tmp,
+              patch("aoe2_pilot.adapters.aoe2.xs.observation.task_result.read_text_lines",
+                    side_effect=(("您获胜了！",), ("继续",), ()))):
+            _, outcome = observe_task_result(Path(tmp), capture, lambda current: current == window,
+                                             clock=clock, clicker=clicker)
+        self.assertEqual(outcome["status"], "victory")
+        self.assertEqual(outcome["statistics_read_error"], "result_continue_unconfirmed")
+        clicker.left_click.assert_not_called()
+
+    def test_task_result_replay_recovers_screen_evidence_from_saved_crops(self):
+        with (TemporaryDirectory() as tmp,
+              patch("aoe2_pilot.adapters.aoe2.xs.observation.task_result.read_text_lines",
+                    side_effect=(("您获胜了！", "本局奖牌：铜牌"), ("统计", "时间：00:13:07")))):
+            output = Path(tmp)
+            for name in ("task-result.jpg", "task-statistics.jpg"):
+                Image.new("RGB", (800, 120)).save(output / name)
+            outcome = replay_task_result(output, {"status": "victory"})
+        self.assertEqual(outcome["medal_awarded"], "bronze")
+        self.assertEqual(outcome["settlement_game_s"], 787)
+        self.assertEqual(outcome["statistics_image"], "task-statistics.jpg")
 
     def test_accepted_queue_covers_villager_objective_before_any_new_birth(self):
         center = entity(10, "town_center")
@@ -411,6 +467,7 @@ class EarlyEconomyTests(TestCase):
         self.assertEqual((check["turn"], check["status"]), (1, "loaded"))
         self.assertEqual(check["plan"], dict(question=lookup["question"], cards=lookup["cards"]))
         card = read_card("resource-dropoff.md")
+        base_card = read_card("economy-allocation.md")
         self.assertNotIn(card, calls[0].kwargs["prompt"])
         self.assertEqual(calls[0].kwargs["images"], calls[1].kwargs["images"])
         self.assertTrue(all(call.kwargs["prompt"].count(card) == 1 for call in calls[1:]))
@@ -460,7 +517,7 @@ class EarlyEconomyTests(TestCase):
             self.assertIn(GAME_ACTIONS_GUIDE, request["system_prompt"])
             self.assertIn(DROPOFF_COMPARISON_GUIDE, request["system_prompt"])
             self.assertIn('"action":"consult_knowledge"', request["system_prompt"])
-            self.assertIn("# 按当前任务分配村民", request["system_prompt"])
+            self.assertEqual(request["system_prompt"].count(base_card), 1)
             self.assertIn('screen_tasks', request["system_prompt"])
             self.assertNotIn('"lumber_camp": "建成一座伐木场"', request["system_prompt"])
             self.assertNotIn("唯一目标：升到封建时代", request["system_prompt"])

@@ -216,7 +216,10 @@ class ActionBatchTests(TestCase):
             output = Path(tmp)
             args = SimpleNamespace(build_dropoffs=False, castle=False, feudal=True, output=output, profile=output,
                                    turns=2, max_model_requests=2, model_seconds=4, map="arena")
-            result = play(args, collector, model, first, time.monotonic() + 30, initial={30, 31, 32})
+            objectives = {"todo-grow": dict(status="active", purpose="扩充采食", next_step="开田和补人",
+                                            objectives=dict(buildings={"farm": 2}, villagers=4))}
+            result = play(args, collector, model, first, time.monotonic() + 30, initial={30, 31, 32},
+                          pending_items=objectives)
             events = [json.loads(line) for line in (output / "actions.jsonl").read_text(encoding="utf-8").splitlines()]
         self.assertEqual(result["status"], "model_request_budget")
         orders = result["commands"]
@@ -230,6 +233,9 @@ class ActionBatchTests(TestCase):
         self.assertLess(events.index(preview), events.index(first_sent))
         grouped = preview["result"]["actions"][0]["children"]
         self.assertEqual([row["resolved"]["point"] for row in grouped[:2]], [row["point"] for row in orders[:2]])
+        self.assertEqual(grouped[0]["matched_tasks"], ["todo-grow/build/farm"])
+        training = next(row for row in events if (row.get("decision") or {}).get("action") == "train")
+        self.assertEqual(training["matched_tasks"], ["todo-grow/villagers"])
         self.assertIn("当前观察的只读批次预检", model.ask.call_args.kwargs["prompt"])
         report = next(row for row in events if row.get("reason_code") == "farm_group_partial")
         self.assertEqual(report["status"], "partial")

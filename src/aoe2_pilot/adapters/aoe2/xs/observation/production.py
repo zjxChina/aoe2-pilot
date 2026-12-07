@@ -49,6 +49,33 @@ def villager_task_orders(counts):
     return task + f"按已受理队列还需为任务排 {remaining} 单。"
 
 
+def housing_progress_summary(production):
+    progress = [f"{house['tag']} 施工 {house['build_points']:g}/{house['required_points']:g}"
+                for house in production.get("houses_under_construction", ())]
+    if awaiting := production.get("houses_pending_foundation"):
+        progress.append(f"{awaiting} 座住房已下令，地基待确认")
+    if progress:
+        return f"住房进度 {'，'.join(progress)}。"
+    housing = "住房施工 0 座。"
+    if (cost := production.get("house_wood_cost")) is not None and (wood := production.get("wood")) is not None:
+        housing += f"现有 {wood:g} 木材，建一座房需 {cost:g} 木材。"
+    return housing
+
+
+def population_room_after_pending_births(production):
+    """Estimate the maximum free room after births covered by accepted orders."""
+    room = production["population_room"]
+    pending = production["accepted_pending_birth_at_least"]
+    if room == 0:
+        return 0
+    if pending is None:
+        return None
+    remaining = max(0, room - pending)
+    if remaining and production.get("centers_with_unknown_pending"):
+        return None
+    return remaining
+
+
 def production_summary(production, *, task_training=(), planned_villager_target=None, rally_context=None):
     """Show population room, incoming villagers and their work options together."""
     room = production["population_room"]
@@ -63,7 +90,17 @@ def production_summary(production, *, task_training=(), planned_villager_target=
         if shortfall := production["pending_birth_room_shortfall_at_least"]:
             lines.append(f"已受理订单至少还缺 {shortfall} 个空位。")
         elif room:
-            lines.append(f"扣除已确认待出生人数后，至多还剩 {room - pending} 个空位。")
+            after_births = population_room_after_pending_births(production)
+            if after_births == 0:
+                lines.append("已排村民出生后会用完当前空位。")
+            elif after_births is None:
+                lines.append("待出生队列还有未核对部分，出生后的空位未确认。")
+            else:
+                lines.append(f"扣除已确认待出生人数后，至多还剩 {after_births} 个空位。")
+    if not room:
+        lines.append("当前人口已满，继续训练需要空位。")
+    if not room or (pending is not None and pending >= room):
+        lines.append(housing_progress_summary(production))
     if rally_context:
         lines.append(json.dumps(rally_context, ensure_ascii=False, separators=(",", ":")))
     return "\n".join(lines) + "\n"
@@ -145,7 +182,8 @@ def town_center_production(snapshot, samples, commands):
         for ident, house in sorted(snapshot.records("house").items())
         if unfinished_building(house)
     ]
-    production.update(accepted_pending_birth_at_least=pending,
+    production.update(wood=snapshot.wood, house_wood_cost=snapshot.building_cost("house"),
+                      accepted_pending_birth_at_least=pending,
                       pending_birth_room_shortfall_at_least=max(0, pending - room) if pending is not None else None,
                       houses_under_construction=houses,
                       villagers_with_accepted_orders_at_least=(production["villagers_alive"] + pending

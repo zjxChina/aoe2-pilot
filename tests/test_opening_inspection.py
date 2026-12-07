@@ -147,6 +147,19 @@ class BatchPreviewTests(TestCase):
         self.assertIn("continue_build", rejected["message"])
         self.assertEqual(independent["status"], "ready_to_attempt")
 
+    def test_invalid_housing_parameters_do_not_block_a_different_worker_from_building_a_farm(self):
+        house = dict(action="build", building="house", actors=[30], point=[25, 17], preserve_farm_space=True)
+        farm = dict(action="build", building="farm", actors=[31], site="T10", depends_on=[1])
+        rejected, independent = self.preview([house, farm])["actions"]
+        self.assertEqual(rejected["reason_code"], "invalid_parameters")
+        self.assertEqual(independent["status"], "ready_to_attempt")
+        self.assertEqual(independent["resolved"]["actors"], [31])
+        self.assertEqual(independent["ignored_dependencies"], [dict(action_id="4.1", status="not_sent",
+                                                                    reason_code="invalid_parameters")])
+
+        same_worker = self.preview([house, dict(farm, actors=[30])])["actions"][1]
+        self.assertEqual(same_worker["status"], "dependency_unmet")
+
     def test_grouped_farm_preview_reserves_distinct_tiles_without_changing_observations(self):
         farm = dict(action="build", building="farm", actors=[30, 31, 32], site="T10")
         train = dict(action="production", operation="train", item="villager", target="T10")

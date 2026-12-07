@@ -1,13 +1,53 @@
+import json
 from unittest import TestCase
 
 from aoe2_pilot.adapters.aoe2.xs.observation.pending_item import (
-    PENDING_ITEMS_SCHEMA, review_pending_items, update_pending_items,
+    OBJECTIVES_EXAMPLE, PENDING_ITEMS_SCHEMA, review_pending_items, update_pending_items,
 )
+from aoe2_pilot.adapters.aoe2.xs.observation.prompt_context import SELF_TASK_GUIDE
 from aoe2_pilot.adapters.aoe2.xs.observation.review_condition import evaluate_review, legacy_review, read_review_if
 from aoe2_pilot.adapters.aoe2.xs.trials.records import pending_items_history
 
 
 class PendingReviewTests(TestCase):
+    def test_objective_reply_example_is_valid_and_errors_point_to_the_field(self):
+        reply = json.loads(next(line for line in SELF_TASK_GUIDE.splitlines() if line.startswith("{")))
+        plan, = reply["pending_items"]
+        parsed, feedback = update_pending_items(reply, {}, (), 7)
+        self.assertEqual(feedback[0]["status"], "applied")
+        self.assertEqual(parsed["todo-7-1"]["objectives"], plan["objectives"])
+
+        for broken, path in (
+                (dict(action="observe", objectives=plan["objectives"]), "pending_items[i].objectives"),
+                (dict(action="batch", actions=[dict(action="gather", objectives=plan["objectives"])]),
+                 "pending_items[i].objectives"),
+                (dict(reply, pending_items=[dict(plan, objectives=[plan["objectives"]])]),
+                 "pending_items[0].objectives")):
+            with self.subTest(broken=broken):
+                items, rows = update_pending_items(broken, {}, (), 8)
+                self.assertEqual(items, {})
+                self.assertEqual(rows[0]["status"], "invalid")
+                self.assertEqual(rows[0]["correction"], dict(path=path, example=OBJECTIVES_EXAMPLE))
+
+    def test_objective_edits_are_persisted_and_invalid_edits_keep_the_previous_tasks(self):
+        plan = dict(status="active", purpose="发展经济", next_step="确认落点",
+                    objectives=dict(buildings={"mill": 1}, villagers=8))
+        items, _ = update_pending_items(dict(pending_items=[plan]), {}, (), 1)
+        ident, = items
+        change = dict(id=ident, status="active", reason="调整建筑", objectives=dict(buildings={"barracks": True}))
+        unchanged, feedback = update_pending_items(dict(pending_items=[change]), items, (), 2)
+        self.assertEqual(unchanged, items)
+        self.assertIn("objectives.buildings", feedback[0]["reason"])
+
+        change["objectives"] = dict(buildings={"barracks": 1}, villagers=8, stockpile={"food": 320})
+        changed, _ = update_pending_items(dict(pending_items=[change]), items, (), 3)
+        saved, _ = pending_items_history([dict(event="pending_items", schema_version=PENDING_ITEMS_SCHEMA,
+                                              items=changed)])
+        self.assertEqual(saved[ident]["objectives"], change["objectives"])
+        followup = dict(id=ident, status="active", reason="已有落点", next_step="让村民施工")
+        carried, _ = update_pending_items(dict(pending_items=[followup]), saved, (), 4)
+        self.assertEqual(carried[ident]["objectives"], change["objectives"])
+
     def test_legacy_disjunction_keeps_uncertain_branch_separate_from_wood_threshold(self):
         condition = legacy_review("食物入库明显增加或木材到60时")
         self.assertIsNone(read_review_if(condition))

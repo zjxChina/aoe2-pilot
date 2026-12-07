@@ -4,8 +4,9 @@ from math import dist
 
 from ..actions.building_space import delivery_occupancy, finished_dropoffs, nearby_dropoffs
 from ..bridge.xs_bridge import LABELS, MAP_RESOURCES, STOCK_BY_SOURCE
+from .food_transition import SITE_REVIEW_TILES
 from .game_observation import RESOURCE_QUANTITY
-from .resource_report import delivery_comparison, referenced_site, scout_site_view
+from .resource_report import WOOD_SITE_PREFIXES, delivery_comparison, referenced_site, scout_site_view
 from .work_area import connected_trees
 
 
@@ -35,7 +36,9 @@ def site_targets(site, targets):
     return rows
 
 
-def site_recheck(view, site, commands):
+def site_recheck(view, site, commands, *, allow_idle_worker=False):
+    if site.get("resource_kind") == "wood" and (site.get("scout_action") or site.get("scout_state")):
+        return {key: site[key] for key in RESOURCE_RECOVERY_FIELDS if key != "camera_action" and key in site}
     state = site.get("state")
     checked_at = site.get("last_checked_game_s")
     seen_at = (site.get("sighting_game_s") or [site.get("last_seen_game_s")])[-1]
@@ -46,12 +49,33 @@ def site_recheck(view, site, commands):
     if not checked_without_target:
         if action := site.get("camera_action"):
             return {"camera_action": action}
-        if (dist(site["tile"], view.snapshot.camera[:2]) > 4
+        if (dist(site["tile"], view.snapshot.camera[:2]) > SITE_REVIEW_TILES
                 and (site.get("camera_reachable") or site.get("toward") in view.look_options)):
             return dict(camera_action=dict(action="camera", site=site["site"]))
-    if option := scout_site_view(view, site["tile"], commands):
+    if option := scout_site_view(view, site["tile"], commands, allow_idle_worker=allow_idle_worker):
         return option
     return dict(scout_state="no_available_move") if checked_without_target else {}
+
+
+def update_wood_rechecks(view, wood, commands):
+    """Offer unit movement after checking a wood site and surface any current binding."""
+    destination = (view.last_camera or {}).get("site_destination") or {}
+    reference, tile = destination.get("site"), destination.get("tile")
+    reached_site = (isinstance(reference, str) and reference.rpartition("-")[0] in WOOD_SITE_PREFIXES
+                    and tile is not None and dist(view.snapshot.camera[:2], tile) <= SITE_REVIEW_TILES)
+    checked_site = referenced_site(wood["sites"], reference) if reached_site else None
+    bindable = []
+    for site in wood["sites"]:
+        if anchor := site.get("build_anchor"):
+            bindable.append(dict(site=site["site"], resource_id=anchor))
+            continue
+        centered = site is checked_site or site["state"] == "centered_without_confirmed_site"
+        if centered or site["state"] == "reviewed_no_current_target":
+            checked = dict(site, state="centered_without_confirmed_site") if centered else site
+            site.pop("camera_action", None)
+            site.update(site_recheck(view, checked, commands, allow_idle_worker=True))
+    if reached_site and bindable:
+        wood["bindable_sites"] = bindable
 
 
 def inspect_site(request, view, context, commands):
