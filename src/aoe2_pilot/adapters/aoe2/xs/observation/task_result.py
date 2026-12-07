@@ -102,10 +102,12 @@ def read_statistics(image, output):
 def continue_button(image):
     width, height = image.size
     label = image.crop((round(.42 * width), round(.65 * height), round(.58 * width), round(.686 * height)))
+    # The native button label can be too small for Windows OCR.
+    label = label.resize((2 * label.width, 2 * label.height), Image.Resampling.LANCZOS)
     return any(normalized_label(line) in ("继续", "繼續", "continue") for line in read_text_lines(label))
 
 
-def observe_statistics(output, capture, same_window, captured, image, outcome, *, clock, clicker):
+def observe_statistics(output, capture, same_window, captured, outcome, *, clock, clicker):
     def confirm_button(_, fresh_image):
         result = banner_evidence(read_text_lines(result_panel(fresh_image)))
         if result is None or result["status"] != outcome["status"] or not continue_button(fresh_image):
@@ -114,8 +116,6 @@ def observe_statistics(output, capture, same_window, captured, image, outcome, *
         return width // 2, round(.668 * height)
 
     try:
-        if not continue_button(image):
-            return dict(statistics_read_error="result_continue_unconfirmed")
         receipt, _ = guarded_input(clock=clock, captured=captured, expires_at=captured.captured_at + 8,
                                    recapture=capture, clicker=clicker, action="left_click", resolve_point=confirm_button)
         if receipt.status == "rejected":
@@ -149,7 +149,7 @@ def observe_task_result(output, capture, same_window, *, clock, clicker):
             return image, dict(status="unknown", **read_statistics(image, output))
     except _READ_ERRORS as error:
         return image, dict(status="unknown", read_error=str(error))
-    statistics = observe_statistics(output, capture, same_window, captured, image, result,
+    statistics = observe_statistics(output, capture, same_window, captured, result,
                                     clock=clock, clicker=clicker)
     return image, merge_result_readings(result, statistics)
 

@@ -157,21 +157,27 @@ class EarlyEconomyTests(TestCase):
         collector.wait.side_effect = TimeoutError
         model = Mock()
         model.ask.return_value = dict(action="observe", wait_for=[dict(event="research_state_changed", target="feudal")])
+        client_size = (1616, 909)
         window = SimpleNamespace(handle=1, process_id=2, process="aoe2", title="fixture",
-                                 client_origin=(0, 0), client_size=(800, 600), foreground=True)
+                                 client_origin=(0, 0), client_size=client_size, foreground=True)
 
         def capture(*_, **__):
-            return (SimpleNamespace(frame_id="fixture"), Image.new("RGB", (800, 600)),
-                    None, None, None, SimpleNamespace(window=window, size=(800, 600), captured_at=time.monotonic()))
+            return (SimpleNamespace(frame_id="fixture"), Image.new("RGB", client_size),
+                    None, None, None, SimpleNamespace(window=window, size=client_size, captured_at=time.monotonic()))
 
-        banner = ("您 获 胜 了！", "您获得了青铜勋章！")
+        # Reproduce the saved frame: OCR misses the button at 258×33 and reads it at 516×66.
+        recognized_crops = {
+            (1212, 378): ("您 获 胜 了！", "您获得了青铜勋章！"),
+            (516, 66): ("继 续",),
+            (1616, 181): ("统 计", "时 间：00 : 1 3 : 07"),
+        }
         with (TemporaryDirectory() as tmp,
               patch("aoe2_pilot.adapters.aoe2.live_capture.capture_window", side_effect=capture),
               patch("aoe2_pilot.adapters.windows.capture.WindowCapture") as resolver,
               patch("aoe2_pilot.adapters.windows.input.DpiClicker") as clicker,
               patch("aoe2_pilot.core.clock.SystemClock.sleep"),
               patch("aoe2_pilot.adapters.aoe2.xs.observation.task_result.read_text_lines",
-                    side_effect=(banner, ("继续",), banner, ("继续",), ("统 计", "时 间：00 : 1 3 : 07"))) as read_text):
+                    side_effect=lambda image: recognized_crops.get(image.size, ())) as read_text):
             resolver.return_value.resolve.return_value = window
             clicker.return_value.left_click.return_value = SimpleNamespace(status="sent")
             output = Path(tmp)
@@ -182,9 +188,10 @@ class EarlyEconomyTests(TestCase):
                           initial=set(stocked.records("worker")), commands=[feudal_order])
             self.assertTrue((output / "task-result.jpg").is_file())
             self.assertTrue((output / "task-statistics.jpg").is_file())
-            self.assertEqual(read_text.call_count, 5)
-            self.assertEqual(read_text.call_args.args[0].size, (800, 120))
+            self.assertEqual(read_text.call_count, 4)
+            self.assertEqual(read_text.call_args.args[0].size, (1616, 181))
             clicker.return_value.left_click.assert_called_once()
+            self.assertEqual(clicker.return_value.left_click.call_args.args[0].image_point, (808, 607))
             for item in (stocked, last):
                 append(output / "telemetry.jsonl", asdict(item))
             (output / "result.json").write_text(json.dumps(result), encoding="utf-8")
@@ -280,22 +287,24 @@ class EarlyEconomyTests(TestCase):
         self.assertEqual(statistics_evidence(("统计 时间：00:13:07", "黄金")),
                          dict(settlement_game_s=787, settlement_source="game_statistics"))
 
-    def test_task_result_does_not_send_continue_when_the_banner_disappears(self):
+    def test_task_result_requires_the_banner_and_continue_in_the_fresh_frame(self):
         window = SimpleNamespace(handle=1, process_id=2, process="aoe2", title="fixture",
                                  client_origin=(0, 0), client_size=(800, 600), foreground=True)
         capture = Mock(return_value=(None, Image.new("RGB", (800, 600)), None, None, None,
                                      SimpleNamespace(window=window, size=(800, 600), captured_at=10)))
         clock = Mock()
         clock.monotonic.return_value = 11
-        clicker = Mock()
-        with (TemporaryDirectory() as tmp,
-              patch("aoe2_pilot.adapters.aoe2.xs.observation.task_result.read_text_lines",
-                    side_effect=(("您获胜了！",), ("继续",), ()))):
-            _, outcome = observe_task_result(Path(tmp), capture, lambda current: current == window,
-                                             clock=clock, clicker=clicker)
-        self.assertEqual(outcome["status"], "victory")
-        self.assertEqual(outcome["statistics_read_error"], "result_continue_unconfirmed")
-        clicker.left_click.assert_not_called()
+        banner = ("您获胜了！",)
+        for fresh_readings in (((),), (banner, ())):
+            with (self.subTest(fresh_readings=fresh_readings), TemporaryDirectory() as tmp,
+                  patch("aoe2_pilot.adapters.aoe2.xs.observation.task_result.read_text_lines",
+                        side_effect=(banner, *fresh_readings))):
+                clicker = Mock()
+                _, outcome = observe_task_result(Path(tmp), capture, lambda current: current == window,
+                                                 clock=clock, clicker=clicker)
+                self.assertEqual(outcome["status"], "victory")
+                self.assertEqual(outcome["statistics_read_error"], "result_continue_unconfirmed")
+                clicker.left_click.assert_not_called()
 
     def test_task_result_replay_recovers_screen_evidence_from_saved_crops(self):
         with (TemporaryDirectory() as tmp,
