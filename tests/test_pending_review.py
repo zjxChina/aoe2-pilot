@@ -2,11 +2,12 @@ import json
 from unittest import TestCase
 
 from aoe2_pilot.adapters.aoe2.xs.observation.pending_item import (
-    OBJECTIVES_EXAMPLE, PENDING_ITEMS_SCHEMA, review_pending_items, update_pending_items,
+    OBJECTIVES_EXAMPLE, PENDING_ITEMS_SCHEMA, pending_item_view, review_pending_items, update_pending_items,
 )
 from aoe2_pilot.adapters.aoe2.xs.observation.prompt_context import SELF_TASK_GUIDE
 from aoe2_pilot.adapters.aoe2.xs.observation.review_condition import evaluate_review, legacy_review, read_review_if
 from aoe2_pilot.adapters.aoe2.xs.trials.records import pending_items_history
+from xs_fixtures import entity, sample
 
 
 class PendingReviewTests(TestCase):
@@ -164,6 +165,52 @@ class PendingReviewTests(TestCase):
         self.assertEqual(saved["temporary_work"], dict(action_id="32.2", resource="wood", review_resource="food",
                                                        actors=[25, 26]))
         self.assertNotIn("temporary_work_request", saved["last_action"])
+
+    def test_staffing_dispatch_review_accumulates_only_matching_accepted_workers(self):
+        condition = {"all": [dict(metric="wood_stock", op="gte", value=85)]}
+        plan = dict(status="active", purpose="接续采食", next_step="回看田区", review_if=condition,
+                    staffing_intent=dict(expected_resource="wood", actors=[11, 12, 13, 14]))
+        items, _ = update_pending_items(dict(pending_items=[plan]), {}, (), 4)
+        ident, = items
+
+        def resume(items, *orders):
+            checkpoint = dict(event="pending_items", schema_version=PENDING_ITEMS_SCHEMA, items=items)
+            return pending_items_history([checkpoint, *orders])[0]
+
+        def receipt(turn, step, code, actors, **parameters):
+            command = dict(action_id=f"{turn}.{step}", action="gather", resource="wood", actors=actors)
+            command.update(parameters)
+            return dict(turn=turn, receipt=dict(code=code), command=command)
+
+        partial = receipt(4, 1, 1, [11, 12], remaining_actors=[13])
+        refused = receipt(4, 2, 99, [13])
+        queued = receipt(4, 3, 1, [14], queue=True)
+        items = resume(items, partial, refused, queued)
+        self.assertEqual(items[ident]["staffing_dispatches"], {"4.1": dict(resource="wood", actors=[11, 12])})
+        self.assertEqual(resume(items, partial), items)
+
+        change = dict(id=ident, status="active", reason="还需要补木材",
+                      staffing_intent=dict(expected_resource="wood", actors=[12, 15]))
+        follow_up = dict(id=ident, status="active", reason="已有交粮点", next_step="回看磨坊旁田区")
+        items, _ = update_pending_items(dict(pending_items=[change, follow_up]), items, (), 5)
+        items = resume(items, receipt(5, 1, 1, [12, 15, 16]))
+        defer = dict(id=ident, status="deferred", reason="再看采食岗位",
+                     staffing_intent=dict(expected_resource="food", actors=[]))
+        items, _ = update_pending_items(dict(pending_items=[defer]), items, (), 6)
+
+        snapshot = sample(20, entity(11, target=21), entity(12, target=22), entity(21, "wood"), entity(22, "farm"))
+        allocation = dict(resources={"wood": dict(worker_ids=[11]), "food": dict(worker_ids=[12])},
+                          staffing=dict(idle_ids=[], stalled_ids=[]))
+        for wood, due in ((84, False), (85, True)):
+            with self.subTest(wood=wood):
+                items, reviews = review_pending_items(items, dict(wood=dict(stock=wood)), 7)
+                view = pending_item_view(items[ident], (), snapshot=snapshot, allocation=allocation,
+                                         jobs={}, review=reviews[ident])
+                self.assertEqual("staffing_dispatch_review" in view, due)
+        self.assertEqual(view["review_if"], condition)
+        self.assertEqual([(row["id"], row["job"], row["accepted_dispatch"]["action_id"])
+                          for row in view["staffing_dispatch_review"]],
+                         [(11, "wood", "4.1"), (12, "food", "5.1"), (15, "not_observed", "5.1")])
 
     def test_legacy_search_enters_pending_list_once_and_closing_it_survives_resume(self):
         old = dict(event="resource_search_intent", intent=dict(resource="berries", since_game_s=13))

@@ -81,7 +81,7 @@ GAME_ACTIONS_GUIDE = """\n每轮只返回一个JSON对象。action 是本轮请�
 production 的 operation:"cancel" 请单独提交。目前可从 production_queues 的 cancel 取消一个画面已确认的村民训练项，结果不明时先重新观察。
 {"action":"observe","reason":"等待什么或重新核对什么"}
 本轮有明确的跨轮后续安排时，把它写在顶层 "pending_items":[{"status":"active","purpose":"要解决的问题","next_step":"准备做的事","site":"可选的资源区编号"}]，尤其是切镜头后才能做的事。最多保留三条。新事项省略 id，同一目的用已有 id 更新。顶层 reason 可作为多条更新的共同理由，个别事项可以写自己的 reason。暂缓用 deferred，确认完成用 completed，放弃用 closed。省略某事项会保留它。可以一边执行其他动作一边更新待办。""" + REVIEW_CONDITION_GUIDE + """
-若要跨轮补某类采集人手，可在待办附 "staffing_intent":{"expected_resource":"food","actors":[]}。资源可选 food、wood、gold、stone。尚未选人时 actors 留空，选定后填你决定的村民编号。staffing_intent_review 对照期望岗位与已观察的实际岗位。可修改期望、人选或暂缓，更新时附 reason。临时岗位可沿用 temporary_work，期待的后续岗位仍保留。待办完成由你明确提交。staffing_intent 可设为 null 清除。
+若要跨轮补某类采集人手，可在待办附 "staffing_intent":{"expected_resource":"food","actors":[]}。资源可选 food、wood、gold、stone。尚未选人时 actors 留空，选定后填你决定的村民编号。staffing_intent_review 对照期望岗位与已观察的实际岗位。有 review_if 的事项会保留同轮人选和岗位相符的已受理派工，条件到期时显示当前岗位。可修改期望、人选或暂缓，更新时附 reason。临时岗位可沿用 temporary_work，期待的后续岗位仍保留。待办完成由你明确提交。staffing_intent 可设为 null 清除期望岗位。
 临时改派可在 active 待办写 review_if，并用 "temporary_work":{"resource":"wood","review_resource":"food"} 声明临时岗位和待回查的资源。只有一条符合的本轮即时采集时，程序在受理后记录实际人选。有多条时用 action_step 指定。也可以填 actors 指定希望跟踪的人，或用 {"action_id":"已受理动作编号","review_resource":"food"} 关联旧派工。资源可选 food、wood、gold、stone，回查指定区域可填 site。temporary_work_review 给出实际岗位，采食待办到期时还给出空田、新田、木材与待出生人数下界。清除临时安排可将 temporary_work 设为 null。
 采食待办里的 accepted_recovery_dispatches 来自采食中断后实际受理的改派。出现可接手的空田时，可结合这批人现在的岗位决定是否改派。要暂缓，用同一待办的 deferred 和新的 review_if 保存回查条件。
 如果需要跨轮寻找资源，在相应待办写 search_for，例如 berries、food 或 gold。search_review 按这个目标提供当前视野可选数量和以前见过候选的镜头。用 site 指定已知地点，设 search_for:null 取消这项搜索。

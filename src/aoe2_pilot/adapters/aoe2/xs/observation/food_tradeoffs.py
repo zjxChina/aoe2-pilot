@@ -181,6 +181,15 @@ def food_tradeoff_context(snapshot, facts, allocation, production, training_prog
             review["temporary_work_reviews"] = temporary_reviews
             staffing_note = ("temporary_work_reviews 按待办编号列出临时派工者的当前岗位、空田、新田、剩余木材和待出生人数。"
                              "可据此比较调现有的人、用空闲的人、等新人或回看其他食物。")
+        dispatch_reviews = {item["id"]: item["staffing_dispatch_review"] for item in due_items
+                            if "staffing_dispatch_review" in item}
+        if dispatch_reviews:
+            review["staffing_dispatch_reviews"] = dispatch_reviews
+            review["farm_options"] = dict(wood_stock=wood, wood_cost=farm["wood_cost"],
+                                          wood_shortfall=farm["wood_shortfall"], open_farms=open_farms,
+                                          build_options=farm["build_options"])
+            staffing_note += ("staffing_dispatch_reviews 按待办编号列出历次已受理派工的人选及当前岗位。"
+                              "farm_options 是当前开田预算和可用选项。是否调人由你决定。")
         tradeoffs["due_review"] = review
         availability = ("从 current_targets 取本轮可派工编号。" if any(current_targets.values())
                         else "本轮没有可直接派工的资源编号。")

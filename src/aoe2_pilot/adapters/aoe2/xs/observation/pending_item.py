@@ -21,7 +21,7 @@ MAX_PENDING_ITEMS = 3
 OBJECTIVES_EXAMPLE = {"buildings": {"house": 1}, "villagers": 8, "stockpile": {"food": 240}}
 ITEM_FIELDS = ("purpose", "next_step", "site", "temporary_work", "staffing_intent", "after_delivery",
                "review_if", "planned_buildings", "planned_villager_target", "search_for", "food_recovery_work",
-               "objectives")
+               "staffing_dispatches", "staffing_dispatch_turn", "objectives")
 PENDING_ITEMS_SCHEMA = 3
 STAGE_NAMES = ("黑暗", "封建", "城堡", "帝王")
 STAGE_PURPOSE = re.compile(
@@ -121,6 +121,11 @@ def update_pending_items(answer, items, sites, turn, *, worker_ids=None, game_s=
         proposal = action_at_step(answer, step)
         item, problem = parse_pending_item(request, previous, sites, worker_ids=worker_ids, game_s=game_s,
                                            snapshot=snapshot, proposal=proposal, commands=commands)
+        intent = request.get("staffing_intent")
+        track_dispatches = (problem is None and isinstance(intent, dict) and bool(intent.get("actors"))
+                            and (item or previous or {}).get("review_if") is not None)
+        if item is None and track_dispatches:
+            item = previous
         if item is None:
             result_row = dict(index=index, id=ident, status="invalid" if problem else "unchanged",
                               reason=f"{path}.{problem}，修改尚未保存。" if problem else "原事项已保留。")
@@ -143,6 +148,8 @@ def update_pending_items(answer, items, sites, turn, *, worker_ids=None, game_s=
         if item["status"] in CLOSED_STATUSES:
             del result[ident]
         else:
+            if track_dispatches:
+                item = dict(item, staffing_dispatch_turn=turn)
             if step is not None:
                 link = proposed_action_link(proposal, turn, step)
                 item = dict(item, last_action=link)
@@ -329,6 +336,7 @@ def parse_pending_item(request, previous, sites, *, worker_ids=None, game_s=None
             return None, "search_for 需为 food、berries、livestock、hunt、wood、gold、stone 或 null"
         item["search_for"] = search
     old_work = (current or {}).get("temporary_work")
+    clear_work = "temporary_work" in request and request["temporary_work"] is None
     if "temporary_work" not in request:
         if old_work is not None:
             item["temporary_work"] = old_work
@@ -339,10 +347,12 @@ def parse_pending_item(request, previous, sites, *, worker_ids=None, game_s=None
         item["temporary_work"] = work
     if recovery := (current or {}).get("food_recovery_work"):
         item["food_recovery_work"] = recovery
-        if "temporary_work" in request and request["temporary_work"] is None:
+        if clear_work:
             item["food_recovery_work"] = dict(recovery, assignments=[])
         elif "review_if" in request and (status == "deferred" or condition is None):
             item["food_recovery_work"] = dict(recovery, use_review_if=condition is not None)
+    if not clear_work and (dispatches := (current or {}).get("staffing_dispatches")):
+        item["staffing_dispatches"] = dispatches
     old_intent = (current or {}).get("staffing_intent")
     staffing = request.get("staffing_intent", old_intent)
     if staffing is not None:
@@ -355,6 +365,9 @@ def parse_pending_item(request, previous, sites, *, worker_ids=None, game_s=None
         if not valid_actors(actors, worker_ids, (old_intent or {}).get("actors", ())):
             return None, "staffing_intent.actors 需提供有效且不重复的人选，尚未选人可用空列表"
         item["staffing_intent"] = dict(expected_resource=resource, actors=list(actors))
+        dispatch_turn = (current or {}).get("staffing_dispatch_turn")
+        if not clear_work and condition is not None and item["staffing_intent"] == old_intent and dispatch_turn is not None:
+            item["staffing_dispatch_turn"] = dispatch_turn
     old_delivery = (current or {}).get("after_delivery")
     delivery = request.get("after_delivery", old_delivery)
     if delivery is not None:
@@ -409,9 +422,14 @@ def review_pending_items(items, facts, turn, *, snapshot=None, samples=()):
 
 
 def settle_pending_actions(items, outcomes, *, commands=()):
-    """Update the exact linked action and leave the model's item open."""
+    """Record accepted staffing dispatches and update the exact linked action."""
     updated = items
     for ident, item in items.items():
+        settled = settle_staffing_dispatches(item, commands)
+        if settled is not item:
+            if updated is items:
+                updated = dict(items)
+            updated[ident] = item = settled
         link = item.get("last_action")
         if link and (outcome := outcomes.get(link["action_id"])):
             if updated is items:
@@ -428,6 +446,26 @@ def settle_pending_actions(items, outcomes, *, commands=()):
                 else:
                     link["temporary_work_error"] = problem
     return updated
+
+
+def settle_staffing_dispatches(item, commands):
+    """Match the model's declared staffing in this decision to accepted immediate orders."""
+    if (turn := item.get("staffing_dispatch_turn")) is None:
+        return item
+    intent = item["staffing_intent"]
+    actors = set(intent["actors"])
+    previous = item.get("staffing_dispatches", {})
+    dispatches = dict(previous)
+    for order in commands:
+        if (order.get("turn") != turn or order["action"] != "gather" or order.get("queue")
+                or not (ident := order.get("action_id"))):
+            continue
+        resource = order.get("resource")
+        if STOCK_BY_SOURCE.get(resource, resource) != intent["expected_resource"]:
+            continue
+        if matched := [actor for actor in order["actors"] if actor in actors]:
+            dispatches[ident] = dict(resource=intent["expected_resource"], actors=matched)
+    return dict(item, staffing_dispatches=dispatches) if dispatches != previous else item
 
 
 def pending_item_site(item, sites):
@@ -499,6 +537,15 @@ def staffing_intent_review(item, snapshot, allocation, worker_states):
         row["state"] = state
     return dict(expected_resource=expected, state="actors_bound" if jobs else "awaiting_actor_choice",
                 current_jobs=jobs)
+
+
+def staffing_dispatch_review(dispatches, snapshot, allocation, worker_states):
+    latest = {actor: dict(action_id=ident, resource=order["resource"])
+              for ident, order in dispatches.items() for actor in order["actors"]}
+    current_jobs = observed_actor_jobs(sorted(latest), snapshot, allocation, worker_states)
+    for job in current_jobs:
+        job["accepted_dispatch"] = latest[job["id"]]
+    return current_jobs
 
 
 def temporary_work_review(item, site, snapshot, allocation, worker_states, *, due=False):
@@ -588,6 +635,8 @@ def pending_item_view(item, sites, *, snapshot=None, allocation=None, samples=()
     if training_covered and plans_villager_training(item["next_step"]):
         result["training_review"] = dict(status="needs_update", reason_code="villager_task_covered")
     recovery = result.pop("food_recovery_work", {})
+    dispatches = result.pop("staffing_dispatches", {})
+    result.pop("staffing_dispatch_turn", None)
     if review is not None:
         result["review"] = review
     if resource_search is not None and "search_for" in item:
@@ -619,11 +668,14 @@ def pending_item_view(item, sites, *, snapshot=None, allocation=None, samples=()
     if snapshot is not None and "after_delivery" in item:
         result["after_delivery_review"] = delivery_review(item["after_delivery"], snapshot, samples)
     temporary = "temporary_work" in item or bool(recovery.get("assignments"))
-    if snapshot is not None and allocation is not None and (temporary or "staffing_intent" in item):
+    due = "review_due_since" in item or (review or {}).get("status") == "met"
+    due_dispatches = dispatches if due else {}
+    if snapshot is not None and allocation is not None and (temporary or "staffing_intent" in item or due_dispatches):
         jobs = worker_jobs(snapshot, samples, {}) if jobs is None else jobs
         if temporary:
-            due = "review_due_since" in item or (review or {}).get("status") == "met"
             result["temporary_work_review"] = temporary_work_review(item, site, snapshot, allocation, jobs, due=due)
         if "staffing_intent" in item:
             result["staffing_intent_review"] = staffing_intent_review(item, snapshot, allocation, jobs)
+        if due_dispatches:
+            result["staffing_dispatch_review"] = staffing_dispatch_review(due_dispatches, snapshot, allocation, jobs)
     return result

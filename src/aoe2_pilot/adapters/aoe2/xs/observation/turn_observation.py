@@ -487,9 +487,15 @@ def prepare_opening_prompt(view, context, evidence, commands, previous_error, *,
     if pending_site_review and pending_site_review["building"] == "mill":
         pending_site_review = dict(pending_site_review,
                                    current_livestock_dropoffs=food_tradeoffs["food"].get("livestock_dropoffs", []))
-    shown_reviews = food_tradeoffs.get("due_review", {}).get("temporary_work_reviews", {})
-    prompt_items = [{key: value for key, value in item.items() if key != "temporary_work_review"}
-                    if item["id"] in shown_reviews else item for item in item_view]
+    shown_reviews = food_tradeoffs.get("due_review", {})
+    shown_item_fields = {
+        "temporary_work_review": shown_reviews.get("temporary_work_reviews", {}),
+        "staffing_dispatch_review": shown_reviews.get("staffing_dispatch_reviews", {}),
+    }
+    prompt_items = [
+        {key: value for key, value in item.items() if item["id"] not in shown_item_fields.get(key, {})}
+        for item in item_view
+    ]
     recent_failures = list(action_failures)
     research_options = economic_research_options(observed, commands)
     ages = ("feudal", "castle") if castle_trial else ("feudal",) if not post_feudal else ()
