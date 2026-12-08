@@ -335,7 +335,8 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                     raise ActionCheckError("placement_pending", f"该村民的同点建造仍等地基（上次发送于游戏 {pending['last_sent_game_s']} 秒）")
             check_window()
             verb, current = validate_action(decision, view, collector, deadline, placements=placements,
-                                            queue_predecessor=predecessor, commands=commands)
+                                            queue_predecessor=predecessor, commands=commands,
+                                            task_profile=task_profile, task_panel=task_panel)
             if name == "build":
                 site_key = site_review_key(decision)
                 report = economy_observation.allocation["resource_report"] if feudal_trial else None
@@ -587,7 +588,8 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                                 query, view, economy_observation, samples, commands, turn=turn,
                                 site_reviews=site_reviews, castle=castle_trial, army=army_trial,
                                 task_mode=task_profile is not None,
-                                match_tasks=partial(match_remaining_tasks, action_samples=samples, snapshot=observed)),
+                                 match_tasks=partial(match_remaining_tasks, action_samples=samples, snapshot=observed),
+                                 task_profile=task_profile, task_panel=task_panel),
                         })
                     previous_observation = observed
                 else:

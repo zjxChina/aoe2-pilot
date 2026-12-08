@@ -58,7 +58,7 @@ GAME_ACTIONS_GUIDE = """\n每轮只返回一个JSON对象。action 是本轮请�
 {"action":"batch","actions":[{"action":"build","building":"house","actors":[村民数字ID],"site":"view","reason":"建房依据"},{"action":"gather","actors":[同一名村民数字ID],"target":你已选定的本轮可采资源编号,"queue":true,"depends_on":[1],"reason":"后续派工依据"}]}
 村民的 move、build、gather 可用 queue:true 追加。每条追加只指定一人，depends_on 指向同一村民本批刚提交的上一项动作，省略 reassign。例如让一人先移动、再盖房、最后接采集。资源建筑完工后，建造者通常会自行采集附近对应资源。recent_worker_queue_requests 和 queued_gather_requests 记录已请求追加的动作，实际开始用新观察核对。
 {"action":"build","building":"mill","actors":[一名村民ID],"point":[地图X,地图Y],"reason":"依据"}。建筑可选 mill、lumber_camp、mining_camp、house、barracks、farm。资源建筑的服务区见下一条。木材费用见 costs.building_wood。用原图选空地，用标注图白色十字确认中心坐标，允许半格。build 改变施工者的工作。房屋与资源营地占2×2格，兵营和农田3×3格。
-伐木场、采矿营地、磨坊须用本轮 resource_id 或 site 绑定要服务的资源区，即使用作升级前置也需要绑定。wood-* 只用于采木或回查。伐木场须绑定本轮确认的连片树林，自选 point 也一样。采矿营地可绑定当前矿点及其所在矿区。site 可用本轮资源区、工作区编号或资源标签。resource_id 用本轮资源 ID 或标签。两项选一。工作区编号会随分工变化，继续建设前要核对实际区域。可同时给 point 自选落点，也可省略 point 让工具找空地。只知道历史位置时先回查或补视野。磨坊若用于在周围发展农田，可给 point 和 unbound_purpose:"farm_area"，省略 site 和 resource_id。在 reason 写明准备在哪里造田，先复核周围空间和已有交粮点。
+伐木场、采矿营地、服务指定资源的磨坊须用本轮 resource_id 或 site 绑定服务区，用作升级前置时也一样。wood-* 只用于采木或回查。伐木场须绑定本轮确认的连片树林，自选 point 也一样。采矿营地可绑定当前矿点及其所在矿区。site 可用本轮资源区、工作区编号或资源标签。resource_id 用本轮资源 ID 或标签。两项选一。工作区编号会随分工变化，继续建设前要核对实际区域。可同时给 point 自选落点，也可省略 point 让工具找空地。只知道历史位置时先回查或补视野。也可先建独立磨坊、日后再开田。此时用 point 和 unbound_purpose:"farm_area"，省略 site 和 resource_id，复核会显示周边有没有看得到的田位和已有交粮点。
 """ + (f"磨坊、伐木场和采矿营地的占地边缘须与己方城镇中心至少相隔 {MIN_TOWN_CENTER_DROPOFF_GAP_TILES} 格。"
        "间距不足会直接拒绝，满足间距的提案才可确认选址取舍。农田可以贴着交粮点建。"
        "同一服务区已有实际交付，且拟建落点对逐个资源均无改善、也没有可受益的其他资源时，工具会拒绝重复建造。") + """

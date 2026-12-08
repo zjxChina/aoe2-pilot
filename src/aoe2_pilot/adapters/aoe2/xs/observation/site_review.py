@@ -10,8 +10,8 @@ RESOURCE_NAMES = {"food": "食物", "livestock": "家畜", "hunt": "猎物", "be
                   "wood": "木材", "gold": "黄金", "stone": "石料"}
 
 
-SITE_REVIEW_PROTOCOL = ("\naccept_site_tradeoff:true 和 reason 是对经复核的同一建造提案明确接受取舍的参数，"
-                        "仅在该提案允许确认时生效。")
+SITE_REVIEW_PROTOCOL = ("\n复核后重提同一建造提案时，用 accept_site_tradeoff:true 和 reason 明确接受取舍。"
+                        '独立磨坊（unbound_purpose:"farm_area"）用 accept_site_tradeoff:"farm_area" 确认用途。')
 
 
 def site_review_key(proposal):
@@ -38,7 +38,7 @@ CHECKS = {
     "adjacent_dropoff_serves_same_area": "紧邻已经覆盖这片资源的同类交付建筑",
     "far_from_current_economy": "离城镇中心较远且附近工作村民少",
     "no_confirmed_wood_at_site": "拟建点附近尚未确认可采树",
-    "unbound_mill_layout": "该磨坊拟用于发展农田，当前无绑定的采食区",
+    "unbound_mill_layout": "独立磨坊的周边空间和交粮点",
 }
 
 
@@ -132,8 +132,13 @@ def site_review_feedback(review):
         lines.append(resource_area_text(group, site) + " " + dropoff_distance_text(group))
         history = group.get("area_history")
     elif review.get("unbound_purpose"):
-        purpose = "在拟建磨坊周围发展农田"
-        lines.append(f"这座磨坊暂未指定服务区，声明用途为{purpose}。")
+        lines.append("本提案是独立磨坊，可先建立交粮点，之后再选田位。"
+                     "若目的是给某片浆果或其他可采食物交粮，请用对应的资源区编号提交。")
+        if "farm_space_example" in review:
+            if example := review["farm_space_example"]:
+                lines.append(f"按可见范围和已知占地，周围有可考虑的 3×3 田位，例如 {example}。")
+            else:
+                lines.append("本轮尚未确认磨坊旁有完整的 3×3 田位。")
     elif building in RESOURCES:
         lines.append("这个落点的拟服务资源仍待确认。")
     if building == "mill":
@@ -237,5 +242,8 @@ def site_review_feedback(review):
     if blocker := review.get("blocked_by"):
         lines.append("拦截原因为" + CHECKS.get(blocker, blocker) + "。")
     elif review.get("requires_confirmation"):
-        lines.append("此提案等待确认选址取舍。")
+        if review.get("unbound_purpose") == "farm_area":
+            lines.append('若仍选择这座独立磨坊，可重提原落点并用 accept_site_tradeoff:"farm_area" 确认。')
+        else:
+            lines.append("此提案等待确认选址取舍。")
     return "\n" + "\n".join(lines)

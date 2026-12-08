@@ -2,14 +2,16 @@
 
 from math import dist
 
-from ..bridge.xs_bridge import SOURCES, STOCK_BY_SOURCE, available_worker, idle
+from ..bridge.xs_bridge import LABELS, SOURCES, STOCK_BY_SOURCE, available_worker, idle
 from ..trials.build_evidence import complete
+from .food_transition import FOOD_KINDS
 from .game_observation import RESOURCE_QUANTITY
+from .observed_event import event_history, harvest_evidence
 from .resource_report import dropoff_site_option
 from .staffing_balance import (
     current_options, farm_build_options, farm_construction, shortage_options, staffing_resource_comparison,
 )
-from .workforce import worker_jobs
+from .workforce import observed_actor_jobs, worker_jobs
 
 
 STAFFING_BLOCKERS = {
@@ -40,6 +42,8 @@ class StaffingReview:
             self.food_recovery = dict(self.food_recovery, redirected={
                 int(ident): order for ident, order in self.food_recovery["redirected"].items()
             })
+        self.depleted_food_workers = {int(ident): dict(row)
+                                      for ident, row in state.get("depleted_food_workers", {}).items()}
         self.wood_recheck = state.get("wood_recheck")
         if self.wood_recheck is not None:
             self.wood_recheck = dict(self.wood_recheck, workers={
@@ -55,7 +59,8 @@ class StaffingReview:
                     waiting_newcomers=list(self.waiting_newcomers.values()),
                     stocked_dispatches=list(self.stocked_dispatches.values()),
                     recent_dispatches=self.recent_dispatches, rally_reviews=self.rally_reviews,
-                    food_recovery=self.food_recovery, wood_recheck=self.wood_recheck)
+                    food_recovery=self.food_recovery, wood_recheck=self.wood_recheck,
+                    depleted_food_workers=self.depleted_food_workers)
 
     def acknowledge(self, notice_ids=None):
         """Record delivery after a valid final reply, or reapply a delivery during resume."""
@@ -73,8 +78,10 @@ class StaffingReview:
     def observe(self, snapshot, allocation, production, action_summary, *, turn, samples=(), jobs=None, rallies=()):
         """Reconcile outstanding notices with fresh telemetry and offer relevant undelivered facts."""
         workers = snapshot.records("worker")
-        current_jobs = observed_jobs(allocation, worker_jobs(snapshot, samples, {}) if jobs is None else jobs)
+        worker_states = worker_jobs(snapshot, samples, {}) if jobs is None else jobs
+        current_jobs = observed_jobs(allocation, worker_states)
         previous = self.previous
+        self.observe_depleted_food_work(snapshot, samples, worker_states, current_jobs)
         intents = production.get("recent_training_intents", ())
         staffing = allocation["staffing"]
         self.previous = dict(game_s=snapshot.game_s, turn=turn, created=snapshot.created,
@@ -148,19 +155,65 @@ class StaffingReview:
                                     notice_ids=[entry["notice_id"]]))
         return notices
 
-    def food_recovery_options(self, allocation, targets):
+    def observe_depleted_food_work(self, snapshot, samples, worker_states, current_jobs):
+        """Keep workers from a confirmed exhausted source until new work is observed."""
+        interrupted = {ident: entry["job"] for ident, entry in self.interruptions.items()}
+        food_jobs = {(ident, job["previous_source"]): job["source_kind"]
+                     for jobs in (interrupted, self.jobs, current_jobs) for ident, job in jobs.items()
+                     if job["source_kind"] in FOOD_KINDS and job["previous_source"] is not None}
+        if not (food_jobs or self.depleted_food_workers):
+            return
+        history = event_history(snapshot, samples, (self.previous or {}).get("game_s", snapshot.game_s))
+        sources = {source: kind for (_, source), kind in food_jobs.items()}
+        depleted = {}
+        for sample in history:
+            for source in sources.keys() & sample.entities.keys():
+                row = sample.entities[source]
+                if row["kind"] == sources[source] and row.get("food") == 0:
+                    depleted.setdefault(source, sample.game_s)
+        workers = snapshot.records("worker")
+        for (ident, source), kind in food_jobs.items():
+            if ident in workers and source in depleted:
+                self.depleted_food_workers.setdefault(
+                    ident, dict(source=f"{LABELS[kind]}{source}", source_id=source, game_s=depleted[source])
+                )
+        for ident, entry in list(self.depleted_food_workers.items()):
+            job = worker_states.get(ident, {})
+            target, resource = job.get("source_id"), job.get("resource")
+            if target is None or target == entry["source_id"] or resource not in SOURCES:
+                continue
+            after_depletion = [sample for sample in history if sample.game_s >= entry["game_s"]]
+            if harvest_evidence(dict(actors=[ident], target=target), after_depletion, known_targets={target: resource}):
+                del self.depleted_food_workers[ident]
+
+    def food_recovery_options(self, allocation, targets, *, snapshot=None, worker_states=None):
         """Show current jobs and ways to revisit known berries without a current target."""
         episode = self.food_recovery
         berry_rechecks = [dict(dropoff_site_option(site), state=site["state"], current_remaining=None)
                           for site in allocation["resource_report"]["food"]["sites"]
                           if site.get("resource_kind") == "berries" and site.get("current_target_count") == 0
                           and (site.get("last_seen_remaining") or 0) > 0]
-        if episode is None and not berry_rechecks:
+        transfers = self.depleted_food_workers if snapshot is not None else {}
+        if episode is None and not (berry_rechecks or transfers):
             return None
         food = current_options(allocation, "food")
         staffing = allocation["staffing"]
         options = dict(food_workers=food["workers_now"], open_farms=staffing["open_farm_ids"],
                        current_food_targets=food["current_target_examples"], **farm_build_options(staffing))
+        if transfers:
+            workers = observed_actor_jobs(sorted(transfers), snapshot, allocation, worker_states or {})
+            for row in workers:
+                ident = row["id"]
+                row["depleted_source"] = transfers[ident]["source"]
+                if carried := snapshot.entities.get(ident, {}).get("food", 0):
+                    row["carried_food"] = carried
+                interruption = self.interruptions.get(ident)
+                if (row["job"] == "unknown" and interruption and interruption["last_seen_s"] == snapshot.game_s
+                        and snapshot.game_s - interruption["stationary_since"] >= INTERRUPTION_GAME_SECONDS):
+                    row["job"] = "awaiting_assignment"
+            options["workers_from_depleted_food"] = workers
+            budget = farm_construction(snapshot)
+            options["farm_budget"] = dict(budget, wood_shortfall=max(0, budget["wood_cost"] - budget["wood"]))
         if berry_rechecks:
             options["berry_rechecks"] = berry_rechecks
         if episode is None:

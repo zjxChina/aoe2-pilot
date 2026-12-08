@@ -101,14 +101,19 @@ def nearby_points(center, radius, offset):
             yield x + offset, y + offset
 
 
+def nearby_farm_points(dropoff, snapshot, size, occupied):
+    """Find clear farm footprints near a real or proposed food drop-off."""
+    for point in nearby_points(dropoff["position"][:2], WORK_AREA_TILES, 0.5):
+        if farm_dropoff(point, dropoff)["gap_tiles"] <= 1 and footprint_clear(point, "farm", snapshot, size, occupied):
+            yield point
+
+
 def base_layout(snapshot, size, occupied):
     """Find usable space for future farms and tile positions near current food work."""
     farm_tiles = set()
     for dropoff in finished_dropoffs(snapshot, "food"):
-        for point in nearby_points(dropoff["position"][:2], WORK_AREA_TILES, 0.5):
-            if farm_dropoff(point, dropoff)["gap_tiles"] <= 1 and footprint_clear(point, "farm", snapshot, size, occupied):
-                left, top, right, bottom = footprint_bounds(point, "farm")
-                farm_tiles.update((x, y) for x in range(left, right) for y in range(top, bottom))
+        for point in nearby_farm_points(dropoff, snapshot, size, occupied):
+            farm_tiles.update(footprint_tiles(footprint_bounds(point, "farm")))
     food_work = set()
     for worker in snapshot.records("worker").values():
         target = snapshot.entities.get(worker["target"], {})
@@ -357,19 +362,29 @@ def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(
         if (anchor_id is not None or (answer.get("point") is None and site is None)
                 or (answer.get("point") is not None and site is not None)):
             raise farm_site_error(targets, snapshot, size, placements)
-    known_sites = []
     resource_building = isinstance(building, str) and building in RESOURCES
+    known_sites = [(stock, row) for stock in AREA_RESOURCES[building]
+                   for row in (resource_report or {}).get(stock, {}).get("sites", ())] if resource_building else []
     purpose = answer.get("unbound_purpose")
     unbound_mill = building == "mill" and purpose == "farm_area" and site is None and anchor_id is None
     if building == "mill" and purpose is not None:
+        if site is not None or anchor_id is not None:
+            area = referenced_site([row for _, row in known_sites], site)
+            options = [service_area_option(area, infer_recheck=False)] if area else []
+            message = ("磨坊同时声明了资源绑定和独立磨坊用途。要服务已选资源区，请保留 site 或 resource_id，"
+                       "删除 unbound_purpose。")
+            if options:
+                message += "resource_options 里有该区域和当前可用的回查信息。"
+            raise ActionCheckError(
+                "mill_purpose_conflict", message, stage="site_resolution",
+                details=dict(selected_site=area["site"] if area else site, resource_options=options))
         if not unbound_mill or (answer.get("point") is None and unbound_mill_area is None):
-            raise ActionCheckError("service_area_required",
-                                   "磨坊需要绑定可核对的采食区。若准备在磨坊周围造田，"
-                                   '请提供 point 和 unbound_purpose:"farm_area"，并省略 site 和 resource_id。',
-                                   stage="site_resolution")
+            raise ActionCheckError(
+                "service_area_required",
+                '磨坊可用 site 或 resource_id 绑定采食区。若要先建独立磨坊，请同时给出 point 和 '
+                'unbound_purpose:"farm_area"。',
+                stage="site_resolution")
     if resource_building and not unbound_mill:
-        known_sites = [(stock, row) for stock in AREA_RESOURCES[building]
-                       for row in (resource_report or {}).get(stock, {}).get("sites", ())]
         if area := referenced_site([row for _, row in known_sites], site):
             site = area["site"]
         elif site is not None and anchor_id is None and working_area(work_areas, site) is None:
@@ -385,7 +400,7 @@ def resolve_build_site(answer, targets, snapshot, size, work_areas, placements=(
                              if area and area.get("dropoff_building", AREA_BUILDINGS.get(area["site"])) == building]
             options = [service_area_option(row) for row in (*working_sites, *(row for _, row in known_sites))]
             message = ("磨坊须用 site 或本轮 resource_id 绑定采食区。"
-                       '计划在磨坊周围造田时可用 point 和 unbound_purpose:"farm_area"。' if building == "mill" else
+                       '若要先建独立磨坊，可用 point 和 unbound_purpose:"farm_area"。' if building == "mill" else
                        "伐木场和采矿营地须用 site 或本轮 resource_id 绑定服务区，用作升级前置时也一样。"
                        "可保留原 point。如还没确认合适的资源区，可以回查，或选择另一种前置建筑。")
             raise ActionCheckError("service_area_required", message,

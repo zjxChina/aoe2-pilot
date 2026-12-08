@@ -51,14 +51,17 @@ class XSBridgeTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "本轮己方城镇中心"):
                 parse_decision(dict(action="train", target=target), view.entities, feudal=True)
 
-    def test_hunt_life_state_is_backward_compatible(self):
+    def test_animal_life_state_is_backward_compatible(self):
         head = ROW.pack(MAGIC, 42, 2, 1, 6, 1000, 7, 15, 150, 0, 1000, 2000, 0, 6, END)
-        tail = ROW.pack(MAGIC, 42, 2, 8, 2, *([0] * 9), END)
+        tail = ROW.pack(MAGIC, 42, 2, 8, 3, *([0] * 9), END)
         for flag, state in ((0, "unknown"), (1, "alive"), (2, "dead")):
             hunt = ROW.pack(MAGIC, 42, 2, 22, 15, 2737, flag, -1, 0, 380, 5000, 5000, 0, 910, END)
-            row = decode(head + hunt + tail, 42).entities[15]
-            self.assertEqual(row["life_state"], state)
-            self.assertTrue(row["predator"])
+            sheep = ROW.pack(MAGIC, 42, 2, 5, 16, 594, flag, -1, 0, 100, 6000, 5000, 0, 0, END)
+            entities = decode(head + hunt + sheep + tail, 42).entities
+            self.assertEqual(entities[15]["life_state"], state)
+            self.assertTrue(entities[15]["predator"])
+            self.assertEqual(entities[16]["life_state"], state)
+            self.assertNotIn("predator", entities[16])
 
     def test_incomplete_and_foreign_snapshots_are_ignored(self):
         header = [MAGIC, 42, 2, 1, 6, 1000, 7, 15, 150, 0, 1000, 2000, 0, 6, END]

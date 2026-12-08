@@ -416,6 +416,52 @@ class StaffingReviewTests(unittest.TestCase):
         repeated = tracker.observe(replace(lost, game_s=25), offered, {}, (), turn=7)
         self.assertNotIn("food_recovery", repeated)
 
+    def test_depleted_food_workers_stay_with_farm_options_until_each_is_observed_harvesting(self):
+        tracker = StaffingReview()
+        center = entity(99, "town_center")
+        berry = entity(21, "berries", food=20)
+        tree = entity(31, "wood", wood=100)
+        first = entity(11, action=609, target=21)
+        second = dict(first, id=12)
+        active = sample(10, center, berry, tree, first, second)
+        tracker.observe(active, allocation(food_workers=[11, 12], targets=["B21"]), {}, (), turn=1)
+
+        state = allocation(food_workers=[11, 12])
+        state["staffing"]["open_farm_ids"] = []
+        exhausted = replace(sample(14, center, dict(berry, food=0), dict(first, food=5), second, wood=39),
+                            farm_available=True, building_wood_costs={"farm": 60})
+        tracker.observe(exhausted, state, {}, (), turn=2, samples=[active, exhausted])
+        options = tracker.food_recovery_options(state, exhausted.entities, snapshot=exhausted)
+        self.assertEqual([row["id"] for row in options["workers_from_depleted_food"]], [11, 12])
+        self.assertEqual(options["workers_from_depleted_food"][0]["carried_food"], 5)
+        self.assertEqual(options["farm_budget"]["wood_shortfall"], 21)
+
+        farm = dict(entity(50, "farm"), build_points=15, required_points=15)
+        stopped = sample(15, center, farm, dict(first, target=-1), dict(second, target=-1), wood=100)
+        waiting = replace(stopped, game_s=20, farm_available=True)
+        state = allocation()
+        state["staffing"].update(open_farm_ids=["P50"], farm_jobs={
+            "new_farm": {"wood_cost": 60, "dropoff_sites": ["T99"]},
+        })
+        tracker.observe(waiting, state, {}, (), turn=3, samples=[exhausted, stopped, waiting])
+        tracker.acknowledge()
+        tracker = StaffingReview(json.loads(json.dumps(tracker.state())))
+        walking = sample(21, center, farm, dict(first, action=610, target=50), dict(second, target=-1))
+        tracker.observe(walking, state, {}, (), turn=4, samples=[waiting, walking])
+        options = tracker.food_recovery_options(state, walking.entities, snapshot=walking)
+        self.assertEqual([row["depleted_source"] for row in options["workers_from_depleted_food"]], ["B21", "B21"])
+        self.assertEqual(options["open_farms"], ["P50"])
+        self.assertEqual(options["farm_builds"], [dict(action="build", building="farm", site="T99")])
+
+        harvesting = sample(22, center, farm, dict(first, target=50, food=1), dict(second, action=610, target=31))
+        state["staffing"]["open_farm_ids"] = []
+        tracker.observe(harvesting, state, {}, (), turn=5, samples=[walking, harvesting])
+        options = tracker.food_recovery_options(state, harvesting.entities, snapshot=harvesting)
+        self.assertEqual([row["id"] for row in options["workers_from_depleted_food"]], [12])
+        chopping = sample(23, center, farm, dict(first, target=50, food=2), dict(second, target=31, wood=1))
+        tracker.observe(chopping, state, {}, (), turn=6, samples=[active, harvesting, chopping])
+        self.assertEqual(tracker.depleted_food_workers, {})
+
     def test_food_recovery_starts_when_former_gatherers_are_already_on_other_jobs(self):
         center = entity(99, "town_center")
         food = entity(20, "berries", food=10)

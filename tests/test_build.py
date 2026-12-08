@@ -7,12 +7,12 @@ from aoe2_pilot.adapters.aoe2.xs.actions.action_feedback import ActionCheckError
 
 from aoe2_pilot.adapters.aoe2.xs.trials.build_evidence import deposit, evaluate_build
 from aoe2_pilot.adapters.aoe2.xs.actions.map_action_checks import (
-    build_site_review, local_activity, map_command, needs_site_review, site_context,
+    assess_build_site, build_site_review, local_activity, map_command, needs_site_review, site_context,
 )
 from aoe2_pilot.adapters.aoe2.xs.bridge.xs_bridge import BUILDINGS, END, MAGIC, PACKET, encode
 from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
 from aoe2_pilot.adapters.aoe2.xs.actions.build_site import resolve_build_site
-from aoe2_pilot.adapters.aoe2.xs.observation.site_review import site_review_feedback
+from aoe2_pilot.adapters.aoe2.xs.observation.site_review import site_review_feedback, site_review_key
 from xs_fixtures import entity, sample
 
 
@@ -118,9 +118,9 @@ class BuildTests(unittest.TestCase):
         changed = build_site_review(dict(proposed, **site_context(proposed, complete, construction=[pending])))
         self.assertTrue(needs_site_review(changed, review, True))
 
-    def test_unbound_mill_can_be_confirmed_after_a_layout_review(self):
+    def test_standalone_mill_can_be_confirmed_before_farms_are_unlocked(self):
         town_center = entity(99, "town_center", position=(4, 5, 0))
-        snapshot = sample(20, entity(11), town_center)
+        snapshot = replace(sample(20, entity(11), town_center), farm_available=False)
         request = dict(action="build", building="mill", actors=[11], point=[10, 5])
         sizes = (1616, 909)
         for purpose in ("prerequisite", "prebuild"):
@@ -131,17 +131,39 @@ class BuildTests(unittest.TestCase):
         decision = resolve_build_site(request, snapshot.entities, snapshot, sizes, {})
         legacy = resolve_build_site(dict(request, site=None), snapshot.entities, snapshot, sizes, {})
         self.assertEqual(decision, legacy)
-        with self.assertRaises(ActionCheckError) as conflict:
-            resolve_build_site(dict(request, site="F1"), snapshot.entities, snapshot, sizes, {})
-        self.assertEqual(conflict.exception.reason_code, "service_area_required")
-        review = build_site_review(dict(decision, **site_context(decision, snapshot, sizes)))
+        review, _, blocked = assess_build_site(
+            dict(decision), request, snapshot, sizes, (), (), {}, resource_report={})
+        self.assertTrue(blocked)
         self.assertIn("unbound_mill_layout", review["checks"])
         self.assertTrue(review["requires_confirmation"])
         self.assertIsNone(review["blocked_by"])
+        self.assertIsNotNone(review["farm_space_example"])
         self.assertEqual(review["nearest_food_dropoff"]["id"], 99)
-        self.assertIn("已完工交粮点 town_center 99", site_review_feedback(review))
-        self.assertTrue(needs_site_review(review, None, True))
-        self.assertFalse(needs_site_review(review, review, True))
+        feedback = site_review_feedback(review)
+        self.assertIn("已完工交粮点 town_center 99", feedback)
+        self.assertIn('accept_site_tradeoff:"farm_area"', feedback)
+        reviews = {site_review_key(review): review}
+        for value, should_block in ((True, True), ("farm_area", False)):
+            proposal = dict(request, accept_site_tradeoff=value)
+            _, _, blocked = assess_build_site(
+                dict(decision), proposal, snapshot, sizes, (), (), reviews, resource_report={})
+            self.assertEqual(blocked, should_block)
+        self.assertEqual(map_command(decision, snapshot, snapshot, sizes), 3)
+
+    def test_conflicting_mill_purpose_keeps_the_chosen_berry_recheck(self):
+        snapshot = sample(20, entity(11))
+        camera = dict(action="camera", site="berries-91")
+        berries = dict(site="berries-91", aliases=["berries-92"], tile=[12, 12], resource_kind="berries",
+                       state="recheck", current_target_count=0, camera_action=camera)
+        request = dict(action="build", building="mill", actors=[11], site="berries-92", unbound_purpose="farm_area")
+        with self.assertRaises(ActionCheckError) as conflict:
+            resolve_build_site(request, snapshot.entities, snapshot, (1616, 909), {},
+                               resource_report={"food": {"sites": [berries]}})
+        error = conflict.exception
+        self.assertEqual(error.reason_code, "mill_purpose_conflict")
+        self.assertEqual(error.details["selected_site"], "berries-91")
+        self.assertEqual(error.details["resource_options"][0]["camera_action"], camera)
+        self.assertIn("保留 site 或 resource_id", str(error))
 
     def test_build_packet_serializes_chosen_builder_and_site(self):
         raw = encode(123, 10, 3, BUILDINGS["lumber_camp"], [11], [9, 10])

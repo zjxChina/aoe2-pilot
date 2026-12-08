@@ -6,12 +6,12 @@ from statistics import median
 
 from ..trials.build_evidence import STOCKS, complete, deposit
 from .building_space import delivery_distances, delivery_occupancy, farm_dropoff, finished_dropoffs
-from .building_space import footprint_bounds, footprint_relation, site_space
+from .building_space import footprint_bounds, footprint_relation, footprint_tiles, site_space
 from .build_site import BASE_BUILDINGS, EXTRA_OCCUPANCY_BUILDINGS, MAX_EDGE_TILES, area_anchor, base_layout
 from .build_site import farm_view_error, footprint_clear
 from .build_site import build_footprint_conflict, redundant_dropoff_error, resource_grounding
 from .dropoff_conflict import dropoff_conflict_check
-from .build_site import layout_for_point, occupied_tiles, overlaps_resource_tiles, recent_resource_obstacles
+from .build_site import layout_for_point, nearby_farm_points, occupied_tiles, overlaps_resource_tiles, recent_resource_obstacles
 from .action_feedback import ActionCheckError
 from .worker_queue import bind_worker_queue
 from ..bridge.xs_bridge import LABELS, RESOURCES, available_worker, command_verb, constructing
@@ -258,6 +258,11 @@ def site_context(decision, snapshot, size=None, placements=(), *, previous_revie
     if decision.get("service_area_unbound"):
         existing = min(finished_dropoffs(snapshot, "food"),
                        key=lambda row: (dist(point, row["position"][:2]), row["id"]), default=None)
+        if size is not None:
+            mill = dict(id=None, kind="mill", position=point)
+            occupied = occupied_tiles(snapshot, placements) | footprint_tiles(footprint_bounds(point, "mill"))
+            example = next(nearby_farm_points(mill, snapshot, size, occupied), None)
+            context["farm_space_example"] = list(example) if example is not None else None
         return dict(context, site_resource_status="no_declared_service_area",
                     nearest_food_dropoff=None if existing is None else
                     dict(id=existing["id"], kind=existing["kind"],
@@ -495,6 +500,8 @@ def build_site_review(decision, *, resource_report=None, snapshot=None, placemen
                   **({"unbound_purpose": decision["unbound_purpose"],
                       "nearest_food_dropoff": decision["nearest_food_dropoff"]}
                      if decision.get("service_area_unbound") else {}))
+    if "farm_space_example" in decision:
+        review["farm_space_example"] = decision["farm_space_example"]
     return review
 
 
@@ -578,7 +585,9 @@ def assess_build_site(decision, request, snapshot, size, placements, constructio
                                  construction=construction))
     review = build_site_review(decision, resource_report=resource_report, snapshot=snapshot, placements=placements)
     bound = "source_ids" in (decision.get("site_grounding") or {})
-    accepts = request.get("accept_site_tradeoff") is True
+    confirmation = request.get("accept_site_tradeoff")
+    accepts = (confirmation == decision["unbound_purpose"] if decision.get("service_area_unbound")
+               else confirmation is True)
     if review and bound and accepts and previous is None:
         previous = matching_site_review(review, known_reviews.values())
     requires_review = bool(review and (review["requires_confirmation"] or (bound and accepts)))

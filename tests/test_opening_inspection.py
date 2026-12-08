@@ -190,6 +190,32 @@ class BatchPreviewTests(TestCase):
         self.assertEqual(short["shortfall_against_projected_stock"], {"food": 25})
         self.assertEqual(result["budget"]["requested_cost_shortfall"], {"food": 75})
 
+    def test_reserved_upgrade_food_blocks_only_training_in_a_mixed_batch(self):
+        camp = dict(entity(43, "lumber_camp", position=(29, 27, 0)), build_points=35, required_points=35,
+                    hit_points=600, max_hit_points=600)
+        mill = dict(entity(44, "mill", position=(22, 31, 0)), build_points=35, required_points=35,
+                    hit_points=600, max_hit_points=600)
+        tree = entity(51, "wood", wood=100, position=(21, 26, 0))
+        frame = replace(self.snapshot, food=479, feudal_state=-1, feudal_food_cost=500, villager_food_cost=50,
+                        entities={**self.snapshot.entities, 43: camp, 44: mill, 51: tree})
+        self.view = turn_view(frame)
+        self.context = describe_feudal_turn(self.view, (), (), (), {}, None, post_feudal=False)
+        tasks = dict(rows=[
+            dict(objective="villagers", target=3, checked=True),
+            dict(objective="lumber_camp", checked=True), dict(objective="mill", checked=True),
+            dict(objective="feudal", checked=False),
+        ])
+        result = self.preview([
+            dict(action="production", operation="train", item="villager", target="T10"),
+            dict(action="build", building="farm", actors=[31], site="T10"),
+            dict(action="gather", resource="wood", actors=[32], target="W51"),
+        ], task_mode=True, task_profile=EARLY_ECONOMY, task_panel=tasks)
+        training, farm, gather = result["actions"]
+        self.assertEqual(training["reason_code"], "upgrade_food_reserved")
+        self.assertEqual(training["details"]["food_after_training"], 429)
+        self.assertEqual([farm["status"], gather["status"]], ["ready_to_attempt", "ready_to_attempt"])
+        self.assertEqual(result["budget"]["estimated_cost_of_feasible_steps"], {"wood": 60})
+
     def test_camera_must_be_last_and_actor_conflicts_only_block_dependencies(self):
         move = dict(action="move", actors=[31], point=[30, 25])
         camera = dict(action="camera", target="T10")

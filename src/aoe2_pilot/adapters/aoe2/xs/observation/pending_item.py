@@ -13,7 +13,7 @@ from .review_condition import conflicting_step_condition, evaluate_review, read_
 from .staffing_balance import farm_build_options
 from .work_area import WORK_AREA_TILES
 from .work_continuity import delivery_review
-from .workforce import worker_jobs
+from .workforce import observed_actor_jobs, worker_jobs
 
 OPEN_STATUSES = ("active", "deferred")
 CLOSED_STATUSES = ("completed", "closed")
@@ -485,35 +485,6 @@ def pending_item_site(item, sites):
         if len(matches) == 1:
             return next(iter(matches.values()))
     return None
-
-
-def observed_actor_jobs(actors, snapshot, allocation, worker_states):
-    resources = allocation["resources"]
-    jobs = {ident: kind for kind, data in resources.items() for ident in data["worker_ids"]}
-    staffing = allocation["staffing"]
-    current_jobs = []
-    for ident in actors:
-        worker = snapshot.entities.get(ident)
-        if worker is None or worker["kind"] != "worker":
-            current_jobs.append(dict(id=ident, job="not_observed"))
-            continue
-        can_reassign = available_worker(worker, reassign=True)
-        if ident in staffing["idle_ids"]:
-            job = "idle"
-        elif ident in staffing["stalled_ids"]:
-            job = "stalled"
-        elif not can_reassign:
-            job = "building"
-        else:
-            job = jobs.get(ident, "unknown")
-        detail = dict(id=ident, job=job, available_for_reassign=can_reassign)
-        state = worker_states.get(ident, {})
-        if (target := state.get("source_id", worker["target"])) >= 0:
-            detail["target_id"] = target
-        if job in resources:
-            detail.update({key: state[key] for key in ("phase", "source_status", "dropoff_id") if key in state})
-        current_jobs.append(detail)
-    return current_jobs
 
 
 def staffing_intent_review(item, snapshot, allocation, worker_states):

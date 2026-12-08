@@ -620,6 +620,13 @@ void openingMilitary(int objectId = -1) {
     }
 }
 
+int openingAnimalState(int unit = -1) {
+    if (xsGetUnitProperty(unit, cUnitHitpoints, 0) > 0.0) {
+        return (1);
+    }
+    return (2);
+}
+
 void openingResourceRow(int unit = -1, int kind = 0, vector point = cInvalidVector) {
     if (kind == 12 || kind == 13) {
         openingRow(kind, unit, xsGetUnitObjectId(unit), 0, -1,
@@ -627,16 +634,13 @@ void openingResourceRow(int unit = -1, int kind = 0, vector point = cInvalidVect
     } else if (kind == 22) {
         int unitClass = xsGetUnitClass(unit);
         if (openingHuntable(unit, unitClass)) {
-            int lifeState = 2;
-            float hp = xsGetUnitProperty(unit, cUnitHitpoints, 0);
-            if (hp > 0.0) {
-                lifeState = 1;
-            }
-            openingRow(kind, unit, xsGetUnitObjectId(unit), lifeState, -1, 0,
+            openingRow(kind, unit, xsGetUnitObjectId(unit), openingAnimalState(unit), -1, 0,
                        xsGetUnitAttributeHeld(unit, cAttributeFood), point, unitClass);
         }
     } else {
-        openingRow(kind, unit, xsGetUnitObjectId(unit), 0, -1,
+        int lifeState = 0;
+        if (kind == 5) { lifeState = openingAnimalState(unit); }
+        openingRow(kind, unit, xsGetUnitObjectId(unit), lifeState, -1,
                    xsGetUnitAttributeHeld(unit, cAttributeWood), xsGetUnitAttributeHeld(unit, cAttributeFood), point);
     }
 }

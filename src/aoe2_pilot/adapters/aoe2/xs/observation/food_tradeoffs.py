@@ -149,6 +149,10 @@ def food_tradeoff_context(snapshot, facts, allocation, production, training_prog
     if returning:
         livestock_note += ("livestock_on_route 中 in_transit 表示位置已变化、正在赶路，"
                            "movement_unconfirmed 表示刚下令，位置待更新。需要改去另一处时可指定新目的地。")
+    if any(target["kind"] == "livestock" for target in food_report["ordinary_targets"]):
+        livestock_note += ("牲畜的 life_state 为 dead 表示已宰、余量会逐渐腐坏，alive 表示活体，unknown 表示状态未知。"
+                           "同一处优先集中采一只有余量的尸体。可先把下一只活的赶回等候，采完再宰。"
+                           "直接派工采活体，或把新人集结点指向活体，都可能提前宰杀。")
     prompt = (f"{FOOD_TRADEOFF_HEADING}\n" + json.dumps(tradeoffs, ensure_ascii=False, separators=(",", ":"))
               + "\n" + livestock_note
               + "remaining_trends 按同一目标列出近期实测余量，unknown 表示样本不足或本轮余量不可见。"

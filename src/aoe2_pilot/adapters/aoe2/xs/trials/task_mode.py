@@ -154,6 +154,32 @@ def task_training_progress(profile, production, progress=None):
     return result
 
 
+def upgrade_food_reserve(profile, snapshot, progress, training):
+    """Protect the unpaid upgrade once the scenario's workforce and buildings are covered."""
+    if profile.objective_source != "scenario" or snapshot.age not in (0, 1):
+        return None
+    age = ("feudal", "castle")[snapshot.age]
+    state = TECH_STATES.get(getattr(snapshot, f"{age}_state"))
+    cost = getattr(snapshot, f"{age}_food_cost")
+    if state not in ("disabled", "not_ready", "ready") or cost is None or snapshot.villager_food_cost is None:
+        return None
+    remaining = progress["remaining_tasks"]
+    if not any(task.key in remaining and (f"research_{age}", None) in task.actions
+               for task in profile.objectives):
+        return None
+    villager_tasks = [task.key for task in profile.objectives if task.villager_target is not None]
+    if not villager_tasks or any(training.get(key, {}).get("remaining_after_accepted_orders") != 0
+                                for key in villager_tasks):
+        return None
+    buildings = [task.key for task in profile.objectives if task.building is not None]
+    # A scenario can keep the technology disabled until its other objectives are met.
+    if (not buildings and state != "ready"
+            or any(not progress["tasks"].get(key, {}).get("complete") for key in buildings)):
+        return None
+    return dict(item=age, food_required=cost, food=snapshot.food,
+                training_food_cost=snapshot.training_food, food_after_training=snapshot.food - snapshot.training_food)
+
+
 def task_stockpile_targets(progress):
     targets = {}
     for name in progress["remaining_tasks"]:

@@ -56,6 +56,8 @@ def preview_build(request, view, context, samples):
                                                                  "existing_dropoffs", "same_area_buildings")}
             elif facts.get("site_dropoff"):
                 row["delivery"] = facts["site_dropoff"]
+            if "farm_space_example" in facts:
+                row["farm_space_example"] = facts["farm_space_example"]
             candidates.append(row)
     except ValueError as error:
         return dict(status="unavailable", reason=getattr(error, "reason_code", "invalid_preview"),

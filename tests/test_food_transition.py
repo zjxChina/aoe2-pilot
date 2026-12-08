@@ -65,6 +65,23 @@ class FoodTransitionTests(unittest.TestCase):
         self.assertTrue(known["hunt_with_retaliation_risk"][0]["can_retaliate"])
         self.assertEqual(known["confirmed_depleted"], ["B44"])
 
+    def test_livestock_choices_put_carcasses_first_and_keep_unknown_state(self):
+        live = entity(60, "livestock", food=100)
+        legacy_carcass = entity(61, "livestock", food=76)
+        unknown = entity(62, "livestock", food=100)
+        new_carcass = dict(entity(63, "livestock", food=100), life_state="dead")
+        depleted = dict(entity(64, "livestock", food=0), life_state="dead")
+        worker = entity(11, target=61, action=609)
+        before = replace(full(10, live, legacy_carcass, unknown), owned_livestock={
+            60: live, 61: dict(legacy_carcass, food=100), 62: unknown,
+        })
+        now = replace(full(11, live, legacy_carcass, unknown, new_carcass, depleted, worker),
+                      owned_livestock={60: live})
+        choices = food_context(now, [before], [], {60, 61, 62, 63, 64})["food_choices"]["ordinary_targets"]
+        self.assertEqual([(row["target"], row["life_state"], row["remaining"]) for row in choices],
+                         [("F61", "dead", 76), ("F63", "dead", 100), ("F60", "alive", 100), ("F62", "unknown", 100)])
+        self.assertEqual(choices[0]["worker_ids"], [11])
+
     def test_unknown_food_preserves_last_known_site_until_actual_depletion(self):
         worker = entity(11, target=44, action=609)
         berries = entity(44, "berries", food=20)

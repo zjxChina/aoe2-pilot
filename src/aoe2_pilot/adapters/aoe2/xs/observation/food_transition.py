@@ -25,6 +25,8 @@ FOOD_CONTINUITY_GUIDE = (
     "赶家畜用 move，target 可直接用 livestock_dropoffs 的编号，交粮点在画面外也可以下令。"
     "可结合现有食物余量，提前比较接羊、继续采集和新开田。"
     "food_recovery_options 并列显示当前食物、可造田的位置和旧浆果点的回查。"
+    "workers_from_depleted_food 是原食物已采空、尚待确认接上新工作的村民。"
+    "结合他们当前的岗位、open_farms 和 farm_budget 决定如何安排。"
     "berry_rechecks 的 last_seen_remaining 是上次观测余量，current_remaining 为 null 表示本轮余量未知。"
     "farm_builds 是可委托选址的建造参数，仍须自行选择一名村民；reassign_worker_ids 按当前岗位列出，"
     "改派时填 reassign:true。回查后用新观察的资源编号。"
@@ -72,6 +74,20 @@ def food_continuity(snapshot, descriptions, *, open_farms=(), rejected_targets=(
 
 def food_rows(snapshot):
     return (row for row in snapshot.entities.values() if row["kind"] in FOOD_KINDS)
+
+
+def livestock_life_state(snapshot, row, samples):
+    """Read the XS state, with food-loss evidence for older snapshots."""
+    if row.get("life_state") in ("alive", "dead"):
+        return row["life_state"]
+    ident = row["id"]
+    if ident in snapshot.owned_livestock:
+        return "alive"
+    last_alive = next((view.owned_livestock[ident] for view in reversed(samples)
+                       if ident in view.owned_livestock), None)
+    if last_alive is not None and last_alive.get("food", -1) > row["food"]:
+        return "dead"
+    return "unknown"
 
 
 def food_remaining_trends(snapshot, full_views, actionable):
@@ -238,12 +254,18 @@ def food_context(snapshot, samples, commands, actionable, *, camera_steps=None):
         rows = [row for row in known if row["id"] in actionable and row["food"] > 0]
         current_food_targets.update(row["id"] for row in rows)
         wild_food[kind] = dict(targets=len(rows), remaining=sum(row["food"] for row in rows) if rows else None)
+        ordinary = []
         for row in rows:
             entry = source_status(kind, row["id"], row)
+            if kind == "livestock":
+                entry["life_state"] = livestock_life_state(snapshot, row, through_now)
             if assigned := workers_by_target.get(row["id"]):
                 entry["worker_ids"] = sorted(assigned)
             risky = entry.get("can_retaliate")
-            food_choices["hunt_with_retaliation_risk" if risky else "ordinary_targets"].append(entry)
+            (food_choices["hunt_with_retaliation_risk"] if risky else ordinary).append(entry)
+        if kind == "livestock":
+            ordinary.sort(key=lambda entry: entry["life_state"] != "dead")
+        food_choices["ordinary_targets"].extend(ordinary)
         food_choices["confirmed_depleted"].extend(
             f"{LABELS[kind]}{row['id']}" for row in known if row["food"] == 0
             and last_seen.get(row["id"], (None,))[0] == snapshot.game_s

@@ -375,9 +375,10 @@ def decode(data, token):
             if label in FEUDAL_BUILDINGS:
                 row_entity.update(build_points=action / 1000, required_points=target / 1000,
                                   hit_points=wood / 1000, max_hit_points=food / 1000)
+            if label in ("hunt", "livestock"):
+                row_entity["life_state"] = {1: "alive", 2: "dead"}.get(action, "unknown")
             if label == "hunt":
                 row_entity["predator"] = extra == PREDATOR_CLASS
-                row_entity["life_state"] = {1: "alive", 2: "dead"}.get(action, "unknown")
             entities[unit] = row_entity
         else:
             return None

@@ -338,7 +338,8 @@ def economy_decision_context(view, context, samples, commands, *, research_costs
     review = (staffing_review.observe(view.snapshot, allocation, context.production, actions[-6:], turn=turn, samples=samples,
                                       jobs=view.worker_jobs, rallies=rallies)
               if staffing_review is not None else {})
-    if staffing_review is not None and (recovery := staffing_review.food_recovery_options(allocation, view.targets)):
+    if staffing_review is not None and (recovery := staffing_review.food_recovery_options(
+            allocation, view.targets, snapshot=view.snapshot, worker_states=view.worker_jobs)):
         allocation["food_recovery_options"] = recovery
     if balance := staffing_balance_context(view.snapshot, allocation, view.targets):
         allocation["staffing_balance"] = balance

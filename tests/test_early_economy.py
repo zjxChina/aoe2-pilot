@@ -13,8 +13,10 @@ from unittest.mock import Mock, patch
 from PIL import Image, ImageDraw
 
 from aoe2_pilot.adapters.aoe2.knowledge import read_card
+from aoe2_pilot.adapters.aoe2.xs.actions.action_feedback import ActionCheckError
+from aoe2_pilot.adapters.aoe2.xs.actions.action_preflight import check_action_snapshot
 from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import WORK_ACTIONS_GUIDE, parse_decision
-from aoe2_pilot.adapters.aoe2.xs.bridge.xs_bridge import PACKET
+from aoe2_pilot.adapters.aoe2.xs.bridge.xs_bridge import PACKET, command_verb
 from aoe2_pilot.adapters.aoe2.xs.observation.production import town_center_production
 from aoe2_pilot.adapters.aoe2.xs.observation.prompt_context import DROPOFF_COMPARISON_GUIDE, GAME_ACTIONS_GUIDE
 from aoe2_pilot.adapters.aoe2.xs.observation.task_observation import (
@@ -360,6 +362,40 @@ class EarlyEconomyTests(TestCase):
         self.assertIn("出生后的空位未确认", prompt)
         self.assertNotIn("已排村民会用完所有空位", prompt)
         self.assertIn(train, state["task_actions"])
+
+    def test_reserve_uses_live_costs_and_only_blocks_extra_training_after_confirmed_prerequisites(self):
+        center = entity(10, "town_center")
+        camp = dict(entity(20, "lumber_camp"), build_points=35, required_points=35)
+        mill = dict(entity(30, "mill"), build_points=35, required_points=35)
+        workers = [entity(ident) for ident in range(100, 120)]
+        before = replace(sample(612, center, camp, mill, *workers, food=400), created=20, population=21, cap=25,
+                         age=0, feudal_state=-1, feudal_food_cost=420, villager_food_cost=45)
+        current = replace(before, game_s=613)
+        accepted = dict(action="train", code=2, game_s=613, target=10)
+        request = dict(action="train", target=10)
+        panel = read_task_panel(EARLY_ECONOMY, {"screen_tasks": [*OPENING_TASK_LINES, *BUILDING_TASK_LINES]}, 612)
+        view = SimpleNamespace(snapshot=before)
+        with self.assertRaises(ActionCheckError) as blocked:
+            check_action_snapshot(request, view, current, samples=[before], commands=[accepted],
+                                  task_profile=EARLY_ECONOMY, task_panel=panel)
+        self.assertEqual(blocked.exception.reason_code, "upgrade_food_reserved")
+        self.assertEqual(blocked.exception.details, dict(item="feudal", food=400, food_required=420,
+                                                         training_food_cost=45, food_after_training=355))
+
+        for description, reading, history, orders, profile, tasks in (
+            ("one order still needed", current, [before], [], EARLY_ECONOMY, panel),
+            ("pending birth count unknown", current, [], [accepted], EARLY_ECONOMY, panel),
+            ("mill unfinished", replace(current, entities={**current.entities, 30: dict(mill, build_points=5)}),
+             [before], [accepted], EARLY_ECONOMY, panel),
+            ("food budget remains covered", replace(current, food=465), [before], [accepted], EARLY_ECONOMY, panel),
+            ("research paid and queued", replace(current, feudal_state=4), [before], [accepted], EARLY_ECONOMY, panel),
+            ("live price unknown", replace(current, feudal_food_cost=None), [before], [accepted], EARLY_ECONOMY, panel),
+            ("task panel unknown", current, [before], [accepted], EARLY_ECONOMY, None),
+            ("ordinary opening", current, [before], [accepted], None, None),
+        ):
+            with self.subTest(description):
+                self.assertEqual(check_action_snapshot(request, view, reading, samples=history, commands=orders,
+                                                       task_profile=profile, task_panel=tasks), command_verb("train"))
 
     def test_task_matching_uses_current_goals_and_can_configure_a_different_objective(self):
         workers = [entity(ident) for ident in range(100, 121)]

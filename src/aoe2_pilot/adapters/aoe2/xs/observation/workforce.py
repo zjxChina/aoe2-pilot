@@ -137,6 +137,35 @@ def workforce_context(snapshot, samples, *, jobs=None):
                 stalled_ids=sorted(stalled), stall_window_game_s=snapshot.game_s - recent[0].game_s)
 
 
+def observed_actor_jobs(actors, snapshot, allocation, worker_states):
+    resources = allocation["resources"]
+    jobs = {ident: kind for kind, data in resources.items() for ident in data["worker_ids"]}
+    staffing = allocation["staffing"]
+    current_jobs = []
+    for ident in actors:
+        worker = snapshot.entities.get(ident)
+        if worker is None or worker["kind"] != "worker":
+            current_jobs.append(dict(id=ident, job="not_observed"))
+            continue
+        can_reassign = available_worker(worker, reassign=True)
+        if ident in staffing["idle_ids"]:
+            job = "idle"
+        elif ident in staffing["stalled_ids"]:
+            job = "stalled"
+        elif not can_reassign:
+            job = "building"
+        else:
+            job = jobs.get(ident, "unknown")
+        detail = dict(id=ident, job=job, available_for_reassign=can_reassign)
+        state = worker_states.get(ident, {})
+        if (target := state.get("source_id", worker["target"])) >= 0:
+            detail["target_id"] = target
+        if job in resources:
+            detail.update({key: state[key] for key in ("phase", "source_status", "dropoff_id") if key in state})
+        current_jobs.append(detail)
+    return current_jobs
+
+
 def work_source_status(jobs, worker_ids):
     """Group the states already read for individual workers."""
     status = {}

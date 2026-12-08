@@ -8,7 +8,7 @@ import numpy as np
 from PIL import Image
 
 from ..trials.feudal_goal import opening_tool_instructions
-from ..trials.task_mode import action_options, actions_for_tasks, task_progress, task_training_progress
+from ..trials.task_mode import action_options, actions_for_tasks, task_progress, task_training_progress, upgrade_food_reserve
 from .production import production_summary
 from .production_rally import production_rallies
 
@@ -17,7 +17,8 @@ TASK_GUIDE = """
 第 3 张图放大右上角原版任务栏，教学字幕见主画面。在同一个 JSON 顶层先写 screen_tasks，再提交动作或短批次。
 screen_tasks 按行照录任务原文和数字，例如 [{"text":"任务栏中实际显示的一行","mark":"plain"}]。mark 描述可见标记，绿色文字或划线写 green，打勾写 checked，普通白字且未勾写 plain，看不清标记写 unclear。任务栏遮挡或无法读全时写 screen_tasks:null。同轮查阅后可沿用刚才的读数。
 mark 取本帧画面上的颜色、划线或勾选。screen_green_strikes 是本帧直接读到的绿色划线数，与任务行数相同表示各行均有完成标记。用 task_progress.last_screen_read 回看上次读数，用 tasks 单独核对 XS。库存、在研状态和屏幕完成标记可以同时保留。教学字幕和升级前置供选择做法。
-task_actions 说明哪些动作可能推进已知任务。造房、建设交付点和其他合法准备动作仍可用通用工具提交，顺序、人手和选址由你决定。"""
+task_actions 说明哪些动作可能推进已知任务。造房、建设交付点和其他合法准备动作仍可用通用工具提交，顺序、人手和选址由你决定。
+upgrade_food_reserve 出现时，生产工具为关卡的未受理升级保留实际所需食物。额外出村须在付费后仍保有这笔食物。"""
 
 PANEL_MARKS = {"green": True, "checked": True, "plain": False, "unclear": None}
 
@@ -124,6 +125,8 @@ def task_turn_context(profile, snapshot, samples, *, production, foundations, pa
         rallies = production_rallies(snapshot)
     goals = dict(task_progress=progress, task_training_progress=training,
                  task_actions=action_options(allowed, foundations, rally_kinds={row["kind"] for row in rallies}))
+    if reserve := upgrade_food_reserve(profile, snapshot, progress, training):
+        goals["upgrade_food_reserve"] = reserve
     if green_strikes is not None:
         goals["screen_green_strikes"] = green_strikes
     visible_training = [counts for key, counts in training.items()

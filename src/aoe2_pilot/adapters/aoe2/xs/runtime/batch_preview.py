@@ -51,7 +51,7 @@ def budget_shortfall(cost, balance):
 
 
 def batch_preview(request, view, context, samples, commands, *, turn, site_reviews, castle=False, army=False,
-                  task_mode=False, match_tasks=None):
+                  task_mode=False, match_tasks=None, task_profile=None, task_panel=None):
     """Share parsing and preflight with dispatch without a collector or a mailbox."""
     try:
         actions, overflow = decision_actions(dict(action="batch", actions=request.get("actions")), allow_batch=True)
@@ -101,7 +101,8 @@ def batch_preview(request, view, context, samples, commands, *, turn, site_revie
                               minerals={resource: balance[resource] for resource in snapshot.minerals if resource in balance})
             try:
                 check_action_snapshot(decision, view, current, samples=samples, placements=placements,
-                                      queue_predecessor=predecessor, commands=commands)
+                                      queue_predecessor=predecessor, commands=commands,
+                                      task_profile=task_profile, task_panel=task_panel)
             except ActionCheckError as error:
                 if error.reason_code != "queue_construction_unconfirmed":
                     raise

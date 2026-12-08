@@ -125,12 +125,12 @@ def worker_deliveries(history, resource, actors):
     return dict(delivery_game_s=delivered, unconfirmed_actors=sorted(set(actors) - delivered.keys()))
 
 
-def harvest_evidence(condition, history):
+def harvest_evidence(condition, history, *, known_targets=None):
     """A resource target alone can describe a worker walking there."""
     actors = condition["actors"]
     targets = ({condition["target"]} if "target" in condition else
                {sample.entities.get(actor, {}).get("target") for sample in history for actor in actors})
-    known = {}
+    known = {} if known_targets is None else dict(known_targets)
     seen = {}
     for before, after in zip(history, history[1:]):
         for sample in (before, after):

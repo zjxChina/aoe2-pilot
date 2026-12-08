@@ -475,7 +475,8 @@ class ResourceReportTests(unittest.TestCase):
             food = choices["food"]
             self.assertEqual(due["pending_item_ids"], ["todo-1-1"])
             self.assertEqual(due["current_targets"]["food"], ["F22"])
-            self.assertEqual(food["gather_targets"], [dict(kind="livestock", target="F22", remaining=100)])
+            self.assertEqual(food["gather_targets"],
+                             [dict(kind="livestock", target="F22", remaining=100, life_state="unknown")])
             self.assertEqual(food["visible_berry_sites"], [])
             remembered, = food["berry_rechecks"]
             self.assertEqual(remembered["last_seen_remaining"], 100)

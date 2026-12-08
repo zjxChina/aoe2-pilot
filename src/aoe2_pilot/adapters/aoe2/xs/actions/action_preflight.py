@@ -14,6 +14,8 @@ from .unit_orders import UNIT_ACTIONS, validate_unit_order
 from .worker_queue import QUEUE_PREDECESSORS
 from ..bridge.xs_bridge import VIEW_RESPONSE_TIMEOUT
 from ..observation.game_observation import owned_building_status
+from ..observation.production import town_center_production
+from ..trials.task_mode import task_progress, task_training_progress, upgrade_food_reserve
 
 
 def check_batch_conflicts(decision, sent, *, depends_on=()):
@@ -73,7 +75,8 @@ def require_market_review(decision, snapshot, placements):
                                stage="review", details=dict(existing_markets=markets, market_trade_supported=False))
 
 
-def validate_action(decision, view, collector, deadline, *, placements=(), queue_predecessor=None, commands=()):
+def validate_action(decision, view, collector, deadline, *, placements=(), queue_predecessor=None, commands=(),
+                    task_profile=None, task_panel=None):
     observed = view.snapshot
     current = collector.samples()[-1]
     require_current_view(observed, current)
@@ -101,11 +104,29 @@ def validate_action(decision, view, collector, deadline, *, placements=(), queue
         if current.game_s <= observed.game_s:
             raise ActionCheckError("game_clock_stalled", "游戏时钟未推进，请求未发送。")
     verb = check_action_snapshot(decision, view, current, samples=collector.samples(), placements=placements,
-                                 queue_predecessor=queue_predecessor, commands=commands)
+                                 queue_predecessor=queue_predecessor, commands=commands,
+                                 task_profile=task_profile, task_panel=task_panel)
     return verb, current
 
 
-def check_action_snapshot(decision, view, current, *, samples=(), placements=(), queue_predecessor=None, commands=()):
+def require_training_budget(profile, panel, snapshot, samples, commands):
+    progress = task_progress(profile, snapshot, samples, panel=panel or {})
+    production = town_center_production(snapshot, samples, commands)
+    training = task_training_progress(profile, production, progress)
+    reserve = upgrade_food_reserve(profile, snapshot, progress, training)
+    if reserve is not None and reserve["food_after_training"] < reserve["food_required"]:
+        age = "封建" if reserve["item"] == "feudal" else "城堡"
+        raise ActionCheckError(
+            "upgrade_food_reserved",
+            f"已出生和已受理待出生村民覆盖关卡人数，建筑前置已完工。"
+            f"需为{age}研发保留 {reserve['food_required']:g} 食物，当前 {reserve['food']:g}，"
+            f"额外出村后只剩 {reserve['food_after_training']:g}，训练请求未发送。",
+            details=reserve,
+        )
+
+
+def check_action_snapshot(decision, view, current, *, samples=(), placements=(), queue_predecessor=None, commands=(),
+                          task_profile=None, task_panel=None):
     """Run action checks against supplied observations without requesting or sending anything."""
     observed = view.snapshot
     require_current_view(observed, current)
@@ -123,7 +144,10 @@ def check_action_snapshot(decision, view, current, *, samples=(), placements=(),
     try:
         if decision["action"] == "build" and "source_ids" in decision.get("site_grounding", {}):
             recheck_build_binding(decision, current, view.capture_size)
-        return validate(current)
+        verb = validate(current)
+        if decision["action"] == "train" and task_profile is not None:
+            require_training_budget(task_profile, task_panel, current, samples, commands)
+        return verb
     except ActionCheckError as exc:
         exc.snapshot = current
         raise
