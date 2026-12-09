@@ -189,7 +189,7 @@ class EarlyEconomyTests(TestCase):
             result = play(args, collector, model, stocked, time.monotonic() + 30,
                           initial=set(stocked.records("worker")), commands=[feudal_order])
             self.assertTrue((output / "task-result.jpg").is_file())
-            self.assertTrue((output / "task-statistics.jpg").is_file())
+            self.assertTrue((output / "task-statistics.png").is_file())
             self.assertEqual(read_text.call_count, 4)
             self.assertEqual(read_text.call_args.args[0].size, (1616, 181))
             clicker.return_value.left_click.assert_called_once()
@@ -288,6 +288,20 @@ class EarlyEconomyTests(TestCase):
         self.assertEqual(statistics_evidence(("Statistics", "Time: 00:13:77")), {})
         self.assertEqual(statistics_evidence(("统计 时间：00:13:07", "黄金")),
                          dict(settlement_game_s=787, settlement_source="game_statistics"))
+        self.assertEqual(statistics_evidence(("得分",), clock_lines=("0 44 ： 14",)), {})
+        self.assertEqual(statistics_evidence(("统计",), clock_lines=("0 44 ： 14", "0 44 ： 15")), {})
+
+    def test_task_result_replay_uses_statistics_title_and_clock_from_separate_crops(self):
+        with (TemporaryDirectory() as tmp,
+              patch("aoe2_pilot.adapters.aoe2.xs.observation.task_result.read_text_lines",
+                    side_effect=(("得 分",), ("统 计",), ("0 44 ： 14",)))):
+            output = Path(tmp)
+            Image.new("RGB", (1294, 145)).save(output / "task-statistics.png")
+            outcome = replay_task_result(output, {"status": "victory", "statistics_read_error": "statistics_clock_unconfirmed"})
+        self.assertEqual(outcome["settlement_game_s"], 2654)
+        self.assertEqual(outcome["settlement_source"], "game_statistics")
+        self.assertNotIn("statistics_read_error", outcome)
+        self.assertNotIn("medal_awarded", outcome)
 
     def test_task_result_requires_the_banner_and_continue_in_the_fresh_frame(self):
         window = SimpleNamespace(handle=1, process_id=2, process="aoe2", title="fixture",
@@ -307,6 +321,29 @@ class EarlyEconomyTests(TestCase):
                 self.assertEqual(outcome["status"], "victory")
                 self.assertEqual(outcome["statistics_read_error"], "result_continue_unconfirmed")
                 clicker.left_click.assert_not_called()
+
+    def test_unreadable_statistics_header_is_retained_after_continue(self):
+        size = (1616, 909)
+        window = SimpleNamespace(handle=1, process_id=2, process="aoe2", title="fixture", foreground=True,
+                                 client_origin=(0, 0), client_size=size)
+        capture = Mock(return_value=(None, Image.new("RGB", size), None, None, None,
+                                     SimpleNamespace(window=window, size=size, captured_at=10)))
+        clock = Mock()
+        clock.monotonic.return_value = 11
+        clicker = Mock()
+        clicker.left_click.return_value = SimpleNamespace(status="sent")
+        banner = ("您获胜了！",)
+        with (TemporaryDirectory() as tmp,
+              patch("aoe2_pilot.adapters.aoe2.xs.observation.task_result.read_text_lines",
+                    side_effect=[banner, banner, ("继续",), *([()] * 6)])):
+            output = Path(tmp)
+            _, outcome = observe_task_result(output, capture, lambda current: current == window,
+                                             clock=clock, clicker=clicker)
+            self.assertTrue((output / outcome["statistics_image"]).is_file())
+        self.assertEqual(outcome["status"], "victory")
+        self.assertEqual(outcome["statistics_read_error"], "statistics_clock_unconfirmed")
+        self.assertNotIn("settlement_game_s", outcome)
+        clicker.left_click.assert_called_once()
 
     def test_task_result_replay_recovers_screen_evidence_from_saved_crops(self):
         with (TemporaryDirectory() as tmp,

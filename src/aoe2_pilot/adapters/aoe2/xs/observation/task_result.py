@@ -3,7 +3,7 @@
 import re
 import unicodedata
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from aoe2_pilot.adapters.aoe2.action_gate import Blocked, guarded_input
 from aoe2_pilot.adapters.windows.ocr import read_text_lines
@@ -24,12 +24,15 @@ _MEDAL_LABELS = {
 }
 _MEDAL_PREFIX = re.compile(r"^(?:(?:您|你)?(?:已)?(?:获得|赢得|荣获)(?:了)?(?:一枚|一块)?|本局奖牌|"
                            r"you(?:have)?(?:earned|won|received)(?:a|the)?|medal(?:earned|awarded))")
-_STATISTICS_HEADING = re.compile(r"^(?:统\s*计|統\s*計|statistics)(?:$|\s*(?:时\s*间|時\s*間|time)\s*:)", re.IGNORECASE)
-_STATISTICS_CLOCK = re.compile(r"(?:时\s*间|時\s*間|\btime)\s*:\s*([0-9]{1,3}(?:\s*:\s*[0-5][0-9]){1,2})"
-                               r"(?!\s*:|[0-9])", re.IGNORECASE)
+_STATISTICS_HEADING = re.compile(r"^(?:统\s*计|統\s*計|statistics)(?:$|\s*(?:时\s*间|時\s*間|time)\s*[:;])",
+                                 re.IGNORECASE)
+_STATISTICS_CLOCK = re.compile(r"(?:时\s*间|時\s*間|\btime)\s*[:;]\s*([0-9]{1,3}(?:\s*[:;]\s*[0-5][0-9]){1,2})"
+                               r"(?!\s*[:;]|[0-9])", re.IGNORECASE)
+_STATISTICS_CLOCK_FIELD = re.compile(r"([0-9]{1,3})(?:\s*[:;]\s*|\s+)([0-5][0-9])(?:\s*[:;]\s*|\s+)([0-5][0-9])")
 _READ_ERRORS = (OSError, RuntimeError, ValueError)
 _RESULT_IMAGE = "task-result.jpg"
-_STATISTICS_IMAGE = "task-statistics.jpg"
+_STATISTICS_IMAGE = "task-statistics.png"
+_LEGACY_STATISTICS_IMAGE = "task-statistics.jpg"
 
 
 def normalized_label(line):
@@ -58,22 +61,28 @@ def banner_evidence(lines):
     return dict(status=status, source="game_result_banner", heading=heading, **medals)
 
 
-def statistics_evidence(lines):
+def clock_seconds(parts):
+    seconds = 0
+    for part in parts:
+        seconds = seconds * 60 + int(part)
+    return seconds
+
+
+def statistics_evidence(lines, *, clock_lines=()):
     # The statistics title identifies this clock even if no result banner is available.
     lines = [unicodedata.normalize("NFKC", line).strip() for line in lines]
     if not any(_STATISTICS_HEADING.match(line) for line in lines):
         return {}
     # Windows OCR sometimes splits the two digits of a clock field into words.
     text = "\n".join(re.sub(r"(?<=[0-9])\s+(?=[0-9])", "", line) for line in lines)
-    clocks = set()
-    for match in _STATISTICS_CLOCK.finditer(text):
-        game_s = 0
-        for part in match[1].split(":"):
-            game_s = game_s * 60 + int(part)
-        clocks.add(game_s)
-    if len(clocks) != 1:
-        return {}
-    return dict(settlement_game_s=clocks.pop(), settlement_source="game_statistics", **medal_evidence(lines))
+    clocks = {clock_seconds(re.split(r"[:;]", match[1])) for match in _STATISTICS_CLOCK.finditer(text)}
+    if not clocks:
+        clocks = {clock_seconds(match.groups()) for line in clock_lines
+                  if (match := _STATISTICS_CLOCK_FIELD.fullmatch(unicodedata.normalize("NFKC", line).strip()))}
+    result = medal_evidence(lines)
+    if len(clocks) == 1:
+        result.update(settlement_game_s=clocks.pop(), settlement_source="game_statistics")
+    return result
 
 
 def result_panel(image):
@@ -82,19 +91,45 @@ def result_panel(image):
 
 
 def save_evidence(image, output, filename, result, *, key="image"):
+    options = {"quality": 88} if filename.endswith(".jpg") else {}
     try:
-        image.convert("RGB").save(output / filename, quality=88)
+        image.convert("RGB").save(output / filename, **options)
     except OSError as error:
         result[f"{key}_error"] = str(error)
     else:
         result[key] = filename
 
 
-def read_statistics(image, output):
+def read_statistics_header(header):
+    lines = read_text_lines(header)
+    result = statistics_evidence(lines)
+    if "settlement_game_s" in result:
+        return result
+
+    # The parchment decorations interfere with OCR of the small title and time on some window sizes.
+    width, height = header.size
+    title = header.crop((round(.45 * width), round(.515 * height), round(.55 * width), round(.66 * height)))
+    title = title.resize((3 * title.width, 3 * title.height), Image.Resampling.LANCZOS)
+    lines = (*lines, *read_text_lines(title))
+    if not any(_STATISTICS_HEADING.match(unicodedata.normalize("NFKC", line).strip()) for line in lines):
+        return result
+    clock = header.crop((round(.755 * width), round(.445 * height), round(.837 * width), round(.615 * height)))
+    clock = ImageOps.autocontrast(clock.convert("L"), cutoff=1)
+    clock = clock.resize((3 * clock.width, 3 * clock.height), Image.Resampling.LANCZOS)
+    clock = ImageOps.expand(clock, border=8, fill=255)
+    return statistics_evidence(lines, clock_lines=read_text_lines(clock))
+
+
+def read_statistics(image, output, *, retain_unread=False):
     width, height = image.size
     header = image.crop((0, 0, width, height // 5))
-    result = statistics_evidence(read_text_lines(header))
-    if result:
+    try:
+        result = read_statistics_header(header)
+    except _READ_ERRORS as error:
+        if not retain_unread:
+            raise
+        result = dict(statistics_read_error=str(error))
+    if result or retain_unread:
         save_evidence(header, output, _STATISTICS_IMAGE, result, key="statistics_image")
     return result
 
@@ -115,6 +150,7 @@ def observe_statistics(output, capture, same_window, captured, outcome, *, clock
         width, height = fresh_image.size
         return width // 2, round(.668 * height)
 
+    statistics = {}
     try:
         receipt, _ = guarded_input(clock=clock, captured=captured, expires_at=captured.captured_at + 8,
                                    recapture=capture, clicker=clicker, action="left_click", resolve_point=confirm_button)
@@ -126,13 +162,16 @@ def observe_statistics(output, capture, same_window, captured, outcome, *, clock
             _, frame, *_, fresh = capture(foreground_timeout_seconds=0, capture_timeout_seconds=2)
             if not same_window(fresh.window):
                 return dict(statistics_read_error="window_changed")
-            if statistics := read_statistics(frame, output):
+            reading = read_statistics(frame, output, retain_unread=True)
+            statistics = merge_result_readings(statistics, reading)
+            if "settlement_game_s" in statistics:
                 return statistics
     except Blocked as error:
         return dict(statistics_read_error=error.reason)
     except (OSError, RuntimeError, ValueError, TimeoutError) as error:
         return dict(statistics_read_error=str(error))
-    return dict(statistics_read_error="statistics_clock_unconfirmed")
+    statistics.setdefault("statistics_read_error", "statistics_clock_unconfirmed")
+    return statistics
 
 
 def observe_task_result(output, capture, same_window, *, clock, clicker):
@@ -165,7 +204,10 @@ def read_task_result(image, output):
 
 def merge_result_readings(result, statistics):
     combined = dict(result, **statistics)
-    if (banner_medal := result.get("medal_awarded")) and statistics.get("medal_awarded", banner_medal) != banner_medal:
+    if "settlement_game_s" in statistics:
+        combined.pop("statistics_read_error", None)
+    old_medal, new_medal = result.get("medal_awarded"), statistics.get("medal_awarded")
+    if combined.get("medal_read_error") or (old_medal and new_medal and old_medal != new_medal):
         combined.pop("medal_awarded", None)
         combined.pop("medal_text", None)
         combined["medal_read_error"] = "conflicting_screen_readings"
@@ -183,12 +225,18 @@ def replay_task_result(output, recorded):
                 result.update(reading, image=_RESULT_IMAGE)
         except _READ_ERRORS:
             pass
-    if result.get("settlement_game_s") is None:
+    if result.get("settlement_game_s") is None or not (result.get("medal_awarded") or result.get("medal_read_error")):
         try:
-            with Image.open(output / _STATISTICS_IMAGE) as header:
-                statistics = statistics_evidence(read_text_lines(header))
+            path = output / _STATISTICS_IMAGE
+            if not path.is_file():
+                path = output / _LEGACY_STATISTICS_IMAGE
+            with Image.open(path) as header:
+                statistics = read_statistics_header(header)
+            if result.get("settlement_game_s") is not None:
+                statistics.pop("settlement_game_s", None)
+                statistics.pop("settlement_source", None)
             if statistics:
-                result = merge_result_readings(result, dict(statistics, statistics_image=_STATISTICS_IMAGE))
+                result = merge_result_readings(result, dict(statistics, statistics_image=path.name))
         except _READ_ERRORS:
             pass
     return result

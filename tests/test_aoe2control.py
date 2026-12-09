@@ -25,7 +25,7 @@ from aoe2_pilot.adapters.aoe2.xs.runtime.action_planning import resolve_action
 from aoe2_pilot.adapters.aoe2.xs.trials.build_evidence import complete, unfinished_building
 from aoe2_pilot.adapters.aoe2.xs.trials.early_economy import EARLY_ECONOMY
 from aoe2_pilot.adapters.aoe2.xs.trials.fast_castle import FAST_CASTLE
-from aoe2_pilot.adapters.aoe2.xs.trials.task_mode import actions_for_tasks, matched_tasks, task_progress
+from aoe2_pilot.adapters.aoe2.xs.trials.task_mode import actions_for_tasks, evaluate_tasks, matched_tasks, task_progress
 
 
 def entity(ident, kind, owner, **fields):
@@ -319,6 +319,30 @@ class AoE2ControlTest(unittest.TestCase):
                                      foundations=[], panel=panel)
         rallies = [entry["subject"] for entry in goals["task_actions"] if entry["action"] == "set_rally"]
         self.assertEqual(rallies, ["train"])
+
+    def test_fast_castle_result_keeps_accepted_order_and_observed_age_separate(self):
+        snapshot = snapshot_from(observation(), (20, 25, 1))
+        researching = replace(snapshot, game_s=2653, age=1, castle_state=2)
+        orders = [dict(action="research_castle", code=0, game_s=2637),
+                  dict(action="research_castle", code=9, game_s=2638)]
+        victory = dict(status="victory", settlement_game_s=2654)
+
+        evidence = evaluate_tasks(FAST_CASTLE, [researching], orders, scenario_result=victory)
+        self.assertTrue(evidence["verified"])
+        self.assertEqual(evidence["castle_order_accepted_game_s"], 2638)
+        self.assertEqual(evidence["settlement_game_s"], 2654)
+        self.assertFalse(evidence["player_age"]["castle_observed"])
+        self.assertIsNone(evidence["player_age"]["first_castle_game_s"])
+        self.assertEqual(evidence["player_age"]["castle_research_state"], "researching")
+        self.assertEqual((evidence["medal_awarded"], evidence["medal_status"]), (None, "unknown"))
+
+        reached = replace(researching, game_s=2798, age=2, castle_state=3)
+        evidence = evaluate_tasks(FAST_CASTLE, [researching, reached], orders)
+        self.assertEqual(evidence["castle_order_accepted_game_s"], 2638)
+        self.assertIsNone(evidence["settlement_game_s"])
+        self.assertTrue(evidence["player_age"]["castle_observed"])
+        self.assertEqual(evidence["player_age"]["first_castle_game_s"], 2798)
+        self.assertEqual(evidence["player_age"]["castle_research_state"], "done")
 
     def test_fast_castle_keeps_worker_counts_distinct_from_screen_marks_and_telemetry(self):
         panel = read_task_panel(FAST_CASTLE, dict(screen_tasks=[

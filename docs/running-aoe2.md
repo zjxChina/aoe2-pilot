@@ -40,7 +40,7 @@ aoe2-pilot --profile $profilePath run --map early-economy --task-mode --output r
 
 「早期经济」是第一个已接入的关卡。要给其他关卡的屏幕任务补充 XS 进度，可以在场景配置中提供任务行的匹配格式和对应的游戏证据。采食中断期间，`food_recovery_options` 每轮汇总可委托的田位、当前采食目标、回查动作和可选村民。
 
-结束时，运行器用本机 Windows OCR 读取简中或英文的获胜或失败横幅，识别后的画面存为 `task-result.jpg`。确认「继续」后会读取统计页，保存显示用时的页眉 `task-statistics.jpg`。识别依赖本机 OCR 的语言支持。`scenario_result` 记录关卡判定，缺少可读的对应画面时保留 `unknown`。`player_age` 单独记录 XS 最后读到的时代和封建研发状态。`xs_objectives_observed` 记录已读任务的 XS 条件是否达标，`task_victory` 表示读取到了官方获胜横幅。若关卡判胜时仍在研发，封建仍记为尚未观测到。
+结束时，运行器用本机 Windows OCR 读取简中或英文的获胜或失败横幅，识别后的画面存为 `task-result.jpg`。确认「继续」后会读取统计页，保存含用时的页眉 `task-statistics.png`。识别依赖本机 OCR 的语言支持。`scenario_result` 记录关卡判定，缺少可读的对应画面时保留 `unknown`。`player_age` 单独记录 XS 最后读到的时代和封建研发状态。`xs_objectives_observed` 记录已读任务的 XS 条件是否达标，`task_victory` 表示读取到了官方获胜横幅。若关卡判胜时仍在研发，封建仍记为尚未观测到。
 
 `feudal_order_accepted_game_s` 取自游戏接受封建研发的回执，`settlement_game_s` 取自统计页的用时，两者均以游戏秒计。`medal_awarded` 记录结算画面可辨认的本局奖牌，读不到时 `medal_status` 为 `unknown`。
 
@@ -68,6 +68,8 @@ aoe2-pilot audit runs/fast-castle-first --task-mode
 ```
 
 这个入口通过命名管道连接蓝方，使用当前任务栏和教学提示，逐轮选择动作，结算用时和奖牌按游戏画面核对。它直接使用当前打开的关卡。`--profile` 和 `prepare` 属于 XS 入口。普通离线对局也可选 AoE2Control 并使用 `--feudal`、`--castle` 或 `--first-army`。
+
+快速城堡的报告用 `castle_order_accepted_game_s` 记录研发受理时间，用 `player_age.first_castle_game_s` 记录首次实际观测到城堡时代的时间，用 `settlement_game_s` 记录官方统计页的用时。确认「继续」后会保存统计页页眉供离线复核。`medal_awarded` 取自本局结算画面，读不到时 `medal_status` 为 `unknown`。
 
 当前接入派工、续建、建造、移动、停止、自动探路、生产、研发、镜头和生产建筑的地面集结点。地面集结点用 `set_rally` 的 `point` 设置，分别记录命令受理和新单位到达。采集可以在单位出生后另行指派。Shift 追加可用于采集和移动。追加建造、按资源对象设置集结点、直接读回集结点、跨运行恢复和精确交付点归因现阶段使用 XS。如果窗口标题匹配到多个窗口，可以用 `--window-handle` 指定游戏窗口。[Agent Bridge 接口文档](https://aoe2control.github.io/agent-bridge/)
 

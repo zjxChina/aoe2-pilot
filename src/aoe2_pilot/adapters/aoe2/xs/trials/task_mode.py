@@ -203,6 +203,12 @@ def task_stockpile_targets(progress):
     return targets
 
 
+def accepted_age_order_time(commands, age):
+    return min((command["game_s"] for command in commands
+                if command.get("action") == f"research_{age}" and command.get("code") == 9
+                and type(command.get("game_s")) is int), default=None)
+
+
 def evaluate_tasks(profile, samples, commands, *, scenario_result=None, panel=None):
     progress = task_progress(profile, samples[-1], samples, panel=panel) if samples else None
     if panel is None:
@@ -228,16 +234,19 @@ def evaluate_tasks(profile, samples, commands, *, scenario_result=None, panel=No
                feudal_observed=first_feudal is not None if last_age is not None else None,
                first_feudal_game_s=first_feudal,
                feudal_research_state=TECH_STATES.get(samples[-1].feudal_state, "unknown") if samples else "unknown")
-    feudal_order_s = min((command["game_s"] for command in commands
-                         if command.get("action") == "research_feudal" and command.get("code") == 9
-                         and type(command.get("game_s")) is int), default=None)
     medal = outcome.get("medal_awarded")
     verified = status == "victory" or (status == "unknown" and panel is None and objectives_observed)
     evidence = dict(verified=verified, goal_status=goal_status, scenario_result=outcome, player_age=age,
                     task_progress=progress, objectives_observed=objectives_observed,
-                    feudal_order_accepted_game_s=feudal_order_s,
+                    feudal_order_accepted_game_s=accepted_age_order_time(commands, "feudal"),
                     settlement_game_s=outcome.get("settlement_game_s"), medal_awarded=medal,
                     medal_status="observed" if medal else "unknown")
+    if any(task.key == "castle" for task in profile.objectives):
+        first_castle = next((sample.game_s for sample in samples if sample.age is not None and sample.age >= 2), None)
+        age.update(castle_observed=first_castle is not None if last_age is not None else None,
+                   first_castle_game_s=first_castle,
+                   castle_research_state=TECH_STATES.get(samples[-1].castle_state, "unknown") if samples else "unknown")
+        evidence["castle_order_accepted_game_s"] = accepted_age_order_time(commands, "castle")
     if samples and samples[-1].backend == "xs":
         evidence["xs_objectives_observed"] = objectives_observed
     return evidence
