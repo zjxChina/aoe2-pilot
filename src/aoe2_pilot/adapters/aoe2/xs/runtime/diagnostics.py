@@ -5,6 +5,7 @@ import json
 import os
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from threading import Lock
 
 
 @contextmanager
@@ -13,11 +14,13 @@ def runner_diagnostics(output, *, resume):
         was_enabled = faulthandler.is_enabled()
         faulthandler.enable(file=log, all_threads=True)
         pid = os.getpid()
+        lock = Lock()
 
         def record(event, **details):
             timestamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
-            log.write(json.dumps(dict(event=event, timestamp=timestamp, pid=pid, **details)) + "\n")
-            log.flush()
+            with lock:
+                log.write(json.dumps(dict(event=event, timestamp=timestamp, pid=pid, **details)) + "\n")
+                log.flush()
 
         try:
             record("runner_started", resume=resume)

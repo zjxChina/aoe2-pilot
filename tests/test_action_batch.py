@@ -79,16 +79,16 @@ class ActionBatchTests(TestCase):
         require_market_review(continuation, underway, ())
 
     def test_batch_order_and_observation_boundary(self):
-        answers = [dict(action="gather"), dict(action="build"), dict(action="camera")]
+        answers = [dict(action="gather"), dict(action="camera"), dict(action="build")]
         actions, deferred = decision_actions(dict(action="batch", actions=answers), allow_batch=True)
         self.assertEqual(deferred, ())
-        execute = Mock(side_effect=[StepResult("accepted"), StepResult("accepted"),
-                                    StepResult("accepted", boundary="camera_requires_new_view")])
+        execute = Mock(side_effect=[StepResult("accepted"), StepResult("accepted")])
         skipped = Mock()
-        run_batch(actions, 171, execute, skipped)
+        results = run_batch(actions, 171, execute, skipped)
         self.assertEqual([call.args for call in execute.call_args_list],
-                         list(zip(answers, ["171.1", "171.2", "171.3"])))
-        skipped.assert_not_called()
+                         list(zip(answers[:2], ["171.1", "171.2"])))
+        self.assertEqual(results[3], StepResult("not_attempted", "camera_requires_new_view"))
+        skipped.assert_called_once_with(answers[2], "171.3", "camera_requires_new_view")
         for bad in ([], {}, None):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 decision_actions(dict(action="batch", actions=bad), allow_batch=True)
@@ -97,8 +97,7 @@ class ActionBatchTests(TestCase):
     def test_bad_batch_items_keep_their_ids_and_only_skip_dependent_steps(self):
         dependent = dict(action="build", depends_on=[1])
         train = dict(action="train")
-        for invalid in (None, dict(action=[]), dict(action="observe"), dict(action="cancel_villager"),
-                        dict(action="camera")):
+        for invalid in (None, dict(action=[]), dict(action="observe"), dict(action="cancel_villager")):
             with self.subTest(invalid=invalid):
                 actions, _ = decision_actions(dict(action="batch", actions=[invalid, dependent, train]),
                                               allow_batch=True)

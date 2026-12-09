@@ -50,7 +50,8 @@ def villager_task_orders(counts):
 
 
 def housing_progress_summary(production):
-    progress = [f"{house['tag']} 施工 {house['build_points']:g}/{house['required_points']:g}"
+    progress = [(f"{house['tag']} 施工 {house['build_points']:g}/{house['required_points']:g}"
+                 if house["build_points"] is not None else f"{house['tag']} 正在施工，进度未读到")
                 for house in production.get("houses_under_construction", ())]
     if awaiting := production.get("houses_pending_foundation"):
         progress.append(f"{awaiting} 座住房已下令，地基待确认")
@@ -169,12 +170,21 @@ def town_center_production(snapshot, samples, commands):
                    and order["game_s"] <= snapshot.game_s
                    and (order["action"] == "cancel_villager"
                         or (order["action"] == "train" and order.get("code") == 2))]
-        center.update(accepted_pending_birth_at_least=pending_villager_births(snapshot, samples, changes),
+        native_queue = snapshot.entities[center["id"]].get("villager_queue_count")
+        if native_queue is not None:
+            center["observed_villager_queue"] = native_queue
+        pending_count = (native_queue if native_queue is not None or snapshot.backend == "aoe2control"
+                         else pending_villager_births(snapshot, samples, changes))
+        center.update(accepted_pending_birth_at_least=pending_count,
                       last_training_game_s=latest.get("game_s"),
                       player_births_since_last_training_receipt=births_since_receipt)
     counts = [center["accepted_pending_birth_at_least"] for center in production["centers"]]
     known = [count for count in counts if count is not None]
-    pending = sum(known) if known or not counts else None
+    pending = snapshot.queued_units.get("villager") if snapshot.backend == "aoe2control" else (
+        sum(known) if known or not counts else None)
+    # Older Bridge journals may only have the single-center count.
+    if pending is None and snapshot.backend == "aoe2control" and len(counts) == 1:
+        pending = counts[0]
     room = production["population_room"]
     houses = [
         dict(tag=f"{LABELS['house']}{ident}", build_points=house["build_points"],

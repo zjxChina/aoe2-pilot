@@ -17,11 +17,15 @@ def stock(snapshot, resource):
 
 
 def complete(unit):
+    if "building_state" in unit:
+        return unit["building_state"] == "completed"
     return (unit.get("required_points", 0) > 0 and unit.get("build_points", 0) >= unit["required_points"] - 0.01
             or unit.get("max_hit_points", 0) > 0 and unit.get("hit_points", 0) >= unit["max_hit_points"] - 0.01)
 
 
 def unfinished_building(unit):
+    if "building_state" in unit:
+        return unit.get("kind") in FEUDAL_BUILDINGS and unit["building_state"] == "foundation"
     return (unit.get("kind") in FEUDAL_BUILDINGS and unit.get("required_points", 0) > 0
             and unit.get("build_points", -1) >= 0 and not complete(unit))
 

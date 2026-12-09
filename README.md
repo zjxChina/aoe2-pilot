@@ -2,7 +2,7 @@
 
 *An experimental autonomous AI player for Age of Empires II: Definitive Edition.*
 
-一个自主游玩《帝国时代 II：决定版》的实验性 AI 玩家。模型根据真实游戏画面和当前局势决定如何探索、派工和建造。游戏内的 XS 脚本执行命令，并回传游戏反馈。
+一个自主游玩《帝国时代 II：决定版》的实验性 AI 玩家。模型根据真实游戏画面和当前局势决定如何探索、派工和建造。运行器可通过 XS 或 AoE2Control 下令，并读取游戏反馈。
 
 `v0.2.0` 支持 Windows 上的定制竞技场和阿拉伯半岛，已实机验证从黑暗时代自主升到城堡时代、建造资源建筑和就地交付。模型可以跨轮保留待办，每轮按顺序提交一组短批次动作，并根据采集区和实际交付反馈调整经济。完整对局仍待验证。
 
@@ -17,6 +17,8 @@ aoe2-pilot --help
 
 按[实机运行指南](docs/running-aoe2.md)从本机游戏生成定制地图，或通过本地模组运行原版「早期经济」。仓库附带项目自己的 XS 监听脚本。原版地图由本机游戏安装提供。
 
+原版「快速城堡时代」可选用 [AoE2Control 后端](docs/running-aoe2.md#运行原版快速城堡时代)。两种后端共用模型动作格式、任务流程和日志。
+
 ## 离线开发
 
 安装项目后，可直接运行单元测试。测试使用模拟窗口、合成数据和临时文件。
@@ -27,7 +29,8 @@ python -m unittest discover -s tests
 
 | 路径 | 职责 |
 | --- | --- |
-| [`src/aoe2_pilot/adapters/aoe2/xs/`](src/aoe2_pilot/adapters/aoe2/xs/) | 命令行、实机运行、XS 通信和日志回放 |
+| [`src/aoe2_pilot/adapters/aoe2/xs/`](src/aoe2_pilot/adapters/aoe2/xs/) | 共用运行器、XS 通信和日志回放 |
+| [`src/aoe2_pilot/adapters/aoe2/aoe2control/`](src/aoe2_pilot/adapters/aoe2/aoe2control/) | AoE2Control 命名管道、观测转换和镜头模块 |
 | [`src/aoe2_pilot/adapters/aoe2/knowledge/`](src/aoe2_pilot/adapters/aoe2/knowledge/) | 按当前局势提供给模型的经济知识卡 |
 | [`src/aoe2_pilot/adapters/windows/`](src/aoe2_pilot/adapters/windows/) | 窗口截图和受控输入 |
 | [`src/aoe2_pilot/providers/`](src/aoe2_pilot/providers/) | DeepSeek 和 OpenAI 兼容模型 API |

@@ -7,7 +7,7 @@ import unicodedata
 import numpy as np
 from PIL import Image
 
-from ..trials.feudal_goal import opening_tool_instructions
+from ..trials.feudal_goal import CASTLE_TOOL, RESEARCH_TOOL, opening_tool_instructions
 from ..trials.task_mode import action_options, actions_for_tasks, task_progress, task_training_progress, upgrade_food_reserve
 from .production import production_summary
 from .production_rally import production_rallies
@@ -16,7 +16,8 @@ from .production_rally import production_rallies
 TASK_GUIDE = """
 第 3 张图放大右上角原版任务栏，教学字幕见主画面。在同一个 JSON 顶层先写 screen_tasks，再提交动作或短批次。
 screen_tasks 按行照录任务原文和数字，例如 [{"text":"任务栏中实际显示的一行","mark":"plain"}]。mark 描述可见标记，绿色文字或划线写 green，打勾写 checked，普通白字且未勾写 plain，看不清标记写 unclear。任务栏遮挡或无法读全时写 screen_tasks:null。同轮查阅后可沿用刚才的读数。
-mark 取本帧画面上的颜色、划线或勾选。screen_green_strikes 是本帧直接读到的绿色划线数，与任务行数相同表示各行均有完成标记。用 task_progress.last_screen_read 回看上次读数，用 tasks 单独核对 XS。库存、在研状态和屏幕完成标记可以同时保留。教学字幕和升级前置供选择做法。
+mark 取本帧画面上的颜色、划线或勾选。screen_green_strikes 是本帧直接读到的绿色划线数，与任务行数相同表示各行均有完成标记。用 task_progress.last_screen_read 回看上次读数，用 tasks 核对游戏遥测。库存、在研状态和屏幕完成标记可以同时保留。教学字幕和升级前置供选择做法。
+岗位计数的 screen_current/screen_target 是任务栏实读。workers_observed_at_least 是另行观察到的在岗人数下界。任务栏计数已够时，无需为该计数再增加人手；关卡结算仍以游戏为准。
 task_actions 说明哪些动作可能推进已知任务。造房、建设交付点和其他合法准备动作仍可用通用工具提交，顺序、人手和选址由你决定。
 upgrade_food_reserve 出现时，生产工具为关卡的未受理升级保留实际所需食物。额外出村须在付费后仍保有这笔食物。"""
 
@@ -31,11 +32,12 @@ def task_instructions(profile):
         objective = (f"唯一目标是在游戏时钟 {minutes:02}:{seconds:02} 前完成右侧任务，"
                      f"争取官方结算授予{medal}或更高奖牌。")
     scoring = "获奖以游戏结算为准。" if profile.target_medal else "奖牌倒计时供安排节奏参考，获奖以游戏结算为准。"
+    research = RESEARCH_TOOL + CASTLE_TOOL if any(task.key == "castle" for task in profile.objectives) else RESEARCH_TOOL
     return (f"你正在玩《帝国时代 II：决定版》的 {profile.name}。{objective}"
-            "按原版任务栏的项目和勾选推进，使用 XS 数据核对进度。"
+            "按原版任务栏的项目和勾选推进，使用游戏遥测核对进度。"
             f"{scoring}\n"
             + TASK_GUIDE + (f"\n可选的教学参考。{profile.guidance}" if profile.guidance else "")
-            + opening_tool_instructions())
+            + opening_tool_instructions(research=research))
 
 
 def tutorial_panel(image):
@@ -73,7 +75,7 @@ def task_green_strikes(image):
 
 
 def read_task_panel(profile, answer, game_s, *, green_strikes=None):
-    """Use the model's transcription of the current panel to activate known XS checks."""
+    """Match the model's reading of the current panel to known objectives."""
     entries = answer.get("screen_tasks") if isinstance(answer, dict) else None
     if not isinstance(entries, list) or not entries:
         return None
@@ -124,15 +126,16 @@ def task_turn_context(profile, snapshot, samples, *, production, foundations, pa
     if rallies is None:
         rallies = production_rallies(snapshot)
     goals = dict(task_progress=progress, task_training_progress=training,
-                 task_actions=action_options(allowed, foundations, rally_kinds={row["kind"] for row in rallies}))
+                 task_actions=action_options(allowed, foundations, rally_kinds={row["kind"] for row in rallies},
+                                             resource_rally=any("target" in row["destination_fields"] for row in rallies)))
     if reserve := upgrade_food_reserve(profile, snapshot, progress, training):
         goals["upgrade_food_reserve"] = reserve
     if green_strikes is not None:
         goals["screen_green_strikes"] = green_strikes
     visible_training = [counts for key, counts in training.items()
                         if key in remaining or counts["remaining_after_accepted_orders"] == 0]
-    heading = ("先从第 3 张图写出本帧的 screen_tasks，再选本轮动作。下方是上次任务栏读数及当前 XS 核对。"
-               if panel is not None else "你自定的阶段任务及当前 XS 核对。")
+    heading = ("先从第 3 张图写出本帧的 screen_tasks，再选本轮动作。下方是上次任务栏读数和本轮游戏遥测。"
+               if panel is not None else "下方是你自定的阶段任务及其当前进度。")
     lines = (heading + "\n" + production_summary(production, task_training=visible_training,
                                                  planned_villager_target=planned_villager_target,
                                                  rally_context=rally_context)

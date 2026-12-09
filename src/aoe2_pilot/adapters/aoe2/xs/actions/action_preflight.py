@@ -8,7 +8,7 @@ from .build_site import EXTRA_OCCUPANCY_BUILDINGS
 from .building_space import footprint_bounds
 from .command_dispatch import command_from, resource_to_recheck
 from .map_action_checks import map_command, recheck_build_binding
-from .production_orders import QUEUE_ACTIONS
+from .production_orders import QUEUE_ACTIONS, training_item, training_queue_amount
 from .rally import validate_rally
 from .unit_orders import UNIT_ACTIONS, validate_unit_order
 from .worker_queue import QUEUE_PREDECESSORS
@@ -100,7 +100,7 @@ def validate_action(decision, view, collector, deadline, *, placements=(), queue
             current = collector.request_view(timeout=min(VIEW_RESPONSE_TIMEOUT, remaining),
                                              target=None if full else resource)
         except TimeoutError as exc:
-            raise ActionCheckError("action_view_timeout", "未取得该动作需要的 XS 观察。") from exc
+            raise ActionCheckError("action_view_timeout", "未取得该动作需要的游戏观察。") from exc
         if current.game_s <= observed.game_s:
             raise ActionCheckError("game_clock_stalled", "游戏时钟未推进，请求未发送。")
     verb = check_action_snapshot(decision, view, current, samples=collector.samples(), placements=placements,
@@ -109,12 +109,17 @@ def validate_action(decision, view, collector, deadline, *, placements=(), queue
     return verb, current
 
 
-def require_training_budget(profile, panel, snapshot, samples, commands):
+def require_training_budget(profile, panel, snapshot, samples, commands, *, max_units=1):
     progress = task_progress(profile, snapshot, samples, panel=panel or {})
     production = town_center_production(snapshot, samples, commands)
     training = task_training_progress(profile, production, progress)
     reserve = upgrade_food_reserve(profile, snapshot, progress, training)
-    if reserve is not None and reserve["food_after_training"] < reserve["food_required"]:
+    if reserve is None:
+        return None
+    if max_units > 1:
+        # The native queue can shrink between the observation and execution if a unit is born.
+        reserve.update(max_new_orders=max_units, food_after_training=snapshot.food - max_units * snapshot.training_food)
+    if reserve["food_after_training"] < reserve["food_required"]:
         age = "封建" if reserve["item"] == "feudal" else "城堡"
         raise ActionCheckError(
             "upgrade_food_reserved",
@@ -123,6 +128,7 @@ def require_training_budget(profile, panel, snapshot, samples, commands):
             f"额外出村后只剩 {reserve['food_after_training']:g}，训练请求未发送。",
             details=reserve,
         )
+    return reserve["food_required"]
 
 
 def check_action_snapshot(decision, view, current, *, samples=(), placements=(), queue_predecessor=None, commands=(),
@@ -145,8 +151,13 @@ def check_action_snapshot(decision, view, current, *, samples=(), placements=(),
         if decision["action"] == "build" and "source_ids" in decision.get("site_grounding", {}):
             recheck_build_binding(decision, current, view.capture_size)
         verb = validate(current)
+        if current.backend == "aoe2control" and decision["action"] in ("train", "train_military"):
+            training_queue_amount(decision, current.queued_units.get(training_item(decision)))
         if decision["action"] == "train" and task_profile is not None:
-            require_training_budget(task_profile, task_panel, current, samples, commands)
+            reserve = require_training_budget(task_profile, task_panel, current, samples, commands,
+                                              max_units=decision.get("queue_total", 1))
+            if reserve is not None and current.backend == "aoe2control":
+                decision["food_reserve"] = reserve
         return verb
     except ActionCheckError as exc:
         exc.snapshot = current

@@ -64,8 +64,13 @@ class ResourceReportTests(unittest.TestCase):
 
                 site["sighting_game_s"] = [20, 20]
                 without_scout = replace(view, snapshot=replace(current, entities={11: worker}))
-                with self.assertRaises(ActionCheckError) as no_scout:
+                with self.assertRaises(ActionCheckError) as worker_recovery:
                     resolve_gather_site(request, without_scout, context, ())
+                fallback = parse_unit_order(worker_recovery.exception.details["scout_action"], without_scout.snapshot)
+                self.assertEqual(fallback["actors"], [11])
+                busy = replace(without_scout, snapshot=replace(current, entities={11: dict(worker, target=1)}))
+                with self.assertRaises(ActionCheckError) as no_scout:
+                    resolve_gather_site(request, busy, context, ())
                 self.assertEqual(no_scout.exception.details, dict(site=tag, scout_state="no_available_move"))
 
     def test_inspection_and_dispatch_share_the_area_and_keep_hidden_quantities_historical(self):

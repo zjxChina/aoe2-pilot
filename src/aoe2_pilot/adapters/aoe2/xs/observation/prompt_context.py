@@ -53,7 +53,7 @@ SELF_TASK_GUIDE = (
 
 
 GAME_ACTIONS_GUIDE = """\n每轮只返回一个JSON对象。action 是本轮请求执行的操作，reason 用一句话解释同一个决定，批次内逐项适用。决定等待时用 observe；以后再做的事可写进待办，由你在后续轮次决定是否下令。工具：
-需要连续操作时，可提交 {"action":"batch","actions":[一到三条完整动作]}，按你给的顺序逐条发令。每轮只处理前三条，超出的动作会逐条反馈为未发送。同一个村民或斥候本批只分配一次即时指令。如果某项以本批前面的指令被接受为前提，在这项写 "depends_on":[1]（引用本批前序动作，从 1 开始，可写多个）。单项格式错误按原序号反馈。前项被拒、未发送或部分执行时，跳过依赖它的动作，独立动作仍可执行。若决定依赖已有人接手、施工完工、出生或研发结果，先用新观察核实，接受回执只表示指令获接受。camera 要放在本轮排定动作的最后；需要去新视野继续的事项写入待办。observe、auto_scout 和取消村民单独提交。
+需要连续操作时，可提交 {"action":"batch","actions":[一到三条完整动作]}，按你给的顺序逐条发令。每轮只处理前三条，超出的动作会逐条反馈为未发送。同一个村民或斥候本批只分配一次即时指令。如果某项以本批前面的指令被接受为前提，在这项写 "depends_on":[1]（引用本批前序动作，从 1 开始，可写多个）。单项格式错误按原序号反馈。前项被拒、未发送或部分执行时，跳过依赖它的动作，独立动作仍可执行。先用新观察核实施工、出生或研发等结果。执行到 camera 时结束本批，后面的动作按原序号反馈为未发送。需要新视野的事项写入待办。observe、auto_scout 和取消村民单独提交。
 不同村民分别补房和造田时，独立提交，无需互相引用。已想好村民盖完住房、兵营等建筑后的采集工作时，可以同批提前排好。例如用一名空闲村民盖房，完工后接手你选好的资源。
 {"action":"batch","actions":[{"action":"build","building":"house","actors":[村民数字ID],"site":"view","reason":"建房依据"},{"action":"gather","actors":[同一名村民数字ID],"target":你已选定的本轮可采资源编号,"queue":true,"depends_on":[1],"reason":"后续派工依据"}]}
 村民的 move、build、gather 可用 queue:true 追加。每条追加只指定一人，depends_on 指向同一村民本批刚提交的上一项动作，省略 reassign。例如让一人先移动、再盖房、最后接采集。资源建筑完工后，建造者通常会自行采集附近对应资源。recent_worker_queue_requests 和 queued_gather_requests 记录已请求追加的动作，实际开始用新观察核对。
@@ -64,13 +64,13 @@ GAME_ACTIONS_GUIDE = """\n每轮只返回一个JSON对象。action 是本轮请�
        "同一服务区已有实际交付，且拟建落点对逐个资源均无改善、也没有可受益的其他资源时，工具会拒绝重复建造。") + """
 委托选址可用 search_radius 指定 6 到 17 格的搜索范围，或用 allow_farther_resource_site:true 取消近资源边缘的优先排序。仍可直接给 point 手选。搜索反馈包含范围、占地筛掉的候选数及近期未见地基的记录。
 住房和兵营可以省略 point，用 site:"view" 在当前视野找空地，或用 site:[地图X,地图Y] 指定大致区域。工具先比较对已观察到的采食活动的影响，再比较施工距离与周边空间。要优先保留潜在田区，可设置 preserve_farm_space:true。也可自行指定 point。
-{"action":"production","operation":"train","item":"villager","target":生产建筑编号,"reason":"依据"}。从 production_queues 选建筑和项目。train 可训练村民或本轮开放的兵种，research 的 item 是科技键（含时代）。经济科技的费用和可用性见 economic_research。每条操作处理一个项目。城镇中心的科技、出村、升时代共用队列。town_center_production 列出人口、费用和已受理待出生下界，null 表示采样不足。
+{"action":"production","operation":"train","item":"villager","target":生产建筑编号,"reason":"依据"}。从 production_queues 选建筑和项目。train 可训练村民或本轮开放的兵种，research 的 item 是科技键（含时代）。经济科技的费用和可用性见 economic_research。默认训练一名。若该建筑有 train_queue_total，可在同一动作加 queue_total，填该类单位希望达到的待出生总数（己方合计）。例如已有 1 个待出生并希望排到 2 个，填 queue_total:2。回执表示受理，实际待出生数以后续观察为准。城镇中心的科技、出村、升时代共用队列。town_center_production 列出人口、费用和已受理待出生下界，null 表示采样不足。
 {"action":"camera","target":本轮实体ID,"reason":"依据"}。己方城镇中心 T 可从远处直接回看。也可用 point 选地图白十字，或从 camera_steps 选 direction。回查可用 {"action":"camera","site":"S1","reason":"回看浆果"}，site 也接受本轮实体 ID。W1 是当前伐木区，F1 是当前采食区。远处工作区会先接近一段，last_camera 记录原目的地。换过去后用新画面判断能做什么。
 {"action":"auto_scout","target":己方开局斥候编号,"reason":"依据"}。target 可用数字 ID 或 E 标签。开局有斥候时优先开启一次游戏自带的自动侦察，之后经营基地。已开启时让它独立探路，无需重复发送。
 {"action":"move","actors":[己方单位数字ID],"point":[地图X,地图Y],"reason":"依据"}。可选一名斥候，或 1 到 4 名同类村民、家畜或军事单位。point 选本轮画面内的地面。立刻改变忙碌村民的工作时填 reassign:true。视野回查仍用 camera。
 {"action":"stop","actors":[村民数字ID],"reason":"依据"}。停止指定村民的当前指令和后续追加，用后续状态核对是否已停。
 {"action":"move","actors":[家畜数字ID],"target":交粮点编号,"reason":"依据"}。赶家畜可从 food_continuity.owned_livestock 选已归己方的活家畜，从 livestock_dropoffs 选己方已完工城镇中心或磨坊。家畜和交粮点可以在画面外，工具会在交粮点边选落脚点。送达以随后观察的家畜位置为准。
-{"action":"set_rally","building":生产建筑编号,"point":[地图X,地图Y],"reason":"依据"}。建筑从 production_rallies 选择。城镇中心也可用 target 指定本轮可采资源，省略 point。设置作用于随后出产的单位。game_readback 是游戏返回的坐标，集结到资源对象时第三项是对象 ID。新单位的目标、携带资源或位置证据另看 new_units_at_rally。
+{"action":"set_rally","building":生产建筑编号,"point":[地图X,地图Y],"reason":"依据"}。建筑从 production_rallies 选择。destination_fields 含 target 时，城镇中心可选本轮可采资源并省略 point。只有 point 时，新人只走到地面坐标，采集可在出生后用 gather 指派。game_readback 是游戏读回的设置，last_accepted_point 是上次受理的地面坐标。随后出产的单位是否到达，查看 new_units_at_rally。
 生产摘要的 new_villager_assignment 表示当前集结点给新人的安排，实际到岗等后续观察。available_villager_jobs 列出当前可采目标示例、能接手的空田和能建田的交粮点。rally_recheck 表示资源缺口有变化，请结合待出生人数和可用岗位，看是否保留或更新集结点。
 需要进一步核对交付点时可请求 {"action":"inspect_site","site":资源区编号}，或给 resource:"food" 查看该资源的区域。也可请求 {"action":"preview_build","building":"lumber_camp","site":林区编号}，按 build 的选址参数比较至多三个候选，查看占地、通路、交付距离和造价。选择后再用 build 提交，需要时补施工者。
 {"action":"inspect_action","action_id":"12.1"} 回查历史提案、投递、游戏回执和已观察到的效果。也可用 sequence 查 XS 序号，或用 entity 查单位、建筑相关的近期六条记录，每次选一种编号。
@@ -102,6 +102,7 @@ DROPOFF_COMPARISON_GUIDE = (
 OBSERVATION_GUIDE = (
     "\n观察字段。existing_work 是已有岗位及证据。available_target_count 只计本轮可用的新派工目标。"
     "切换视野后目标可为零，已有采集仍可继续。source_unconfirmed 和余量 null 表示尚待核对。"
+    "position_only_resources 是只知道位置的资源，须看到本轮可用编号后再派工或绑定。"
     "农田 staffing_choices 按当前岗位列出可改派人选。food_workers_delta_if_assigned 是采食岗位接上后的预计人手变化。"
     "施工期间看 food_workers_delta_while_building。queued_followup 是建造者的追加请求，实际岗位和农田占用由新观察确认。"
     "库存倍数依据近期已确认的支出，缺少支出证据时省略。计划费用只计已明确的部分。携带量与已交付量分别核对。"
@@ -110,7 +111,7 @@ OBSERVATION_GUIDE = (
     "调动时填 reassign:true。选择维持、开岗或改派由你决定。"
     "\n近期行动简报中 receipt_status 是游戏回执，observed 是后续观察。not_sent 表示未发送，"
     "game_rejected 表示游戏收到后拒绝。结合新观察决定是否重试。采集旧编号失效后可用所附 camera_action 回查，"
-    "再从新画面的 current_targets 选择编号。已回查且没有新视野时，scout_action 是可直接提交的斥候 move，"
+    "再从新画面的 current_targets 选择编号。已回查且没有新视野时，scout_action 是可直接提交的补视野 move，"
     "scout_state 为 no_available_move 表示本轮没有可用的补视野动作。"
     "resource_options 和 farm_options 是当时复核得到的备选位置。"
     "\nrecent_build_sites 中 sent_pending 表示已发待核对，no_foundation_seen 表示等过仍未见地基，"

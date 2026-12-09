@@ -3,9 +3,10 @@
 from dataclasses import replace
 
 from .early_economy import EARLY_ECONOMY
+from .fast_castle import FAST_CASTLE
 
 
-TASK_PROFILES = {"early-economy": EARLY_ECONOMY}
+TASK_PROFILES = {"early-economy": EARLY_ECONOMY, "fast-castle": FAST_CASTLE}
 
 
 def selected_task_profile(args):

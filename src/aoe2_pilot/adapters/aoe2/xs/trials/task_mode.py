@@ -1,10 +1,11 @@
-"""Match remaining objectives to shared XS actions and observable game evidence."""
+"""Match remaining objectives to shared actions and observable game evidence."""
 
 from dataclasses import dataclass
 from functools import partial
 from typing import Callable
 
 from ..bridge.xs_bridge import STOCK_BY_SOURCE, TECH_STATES
+from ..observation.workforce import worker_jobs
 from .build_evidence import complete
 
 
@@ -20,11 +21,12 @@ PRODUCTION_OPTIONS = {"train": ("train", "villager"), "train_military": ("train"
 class Objective:
     key: str
     label: str
-    progress: Callable
+    progress: Callable | None
     actions: tuple[Action, ...]
     villager_target: int | None = None
     panel_pattern: str | None = None
     building: str | None = None
+    worker_source: str | None = None
 
 
 @dataclass(frozen=True)
@@ -98,26 +100,38 @@ def age_progress(snapshot, _samples, *, age):
     return dict(complete=reached, research_state=TECH_STATES.get(state, "unknown"))
 
 
-def task_progress(profile, snapshot, samples, *, panel=None):
-    if panel is None:
-        tasks = {task.key: task.progress(snapshot, samples) for task in profile.objectives}
-        if profile.objective_source == "model":
-            for task in profile.objectives:
-                tasks[task.key]["label"] = task.label
-        remaining = [key for key, facts in tasks.items() if not facts["complete"]]
-    else:
-        readings = {row["objective"]: row for row in panel.get("rows", ()) if "objective" in row}
-        tasks, remaining = {}, []
-        for task in profile.objectives:
-            if (reading := readings.get(task.key)) is None:
-                continue
-            target = {"target": reading["target"]} if "target" in reading else {}
+def task_progress(profile, snapshot, samples, *, panel=None, jobs=None):
+    readings = {row["objective"]: row for row in (panel or {}).get("rows", ()) if "objective" in row}
+    tasks, remaining = {}, []
+    for task in profile.objectives:
+        reading = readings.get(task.key)
+        if panel is not None and reading is None:
+            continue
+        target = {"target": reading["target"]} if reading is not None and "target" in reading else {}
+        checked = reading["checked"] if reading is not None else None
+        count_met = False
+        if task.worker_source:
+            if jobs is None:
+                jobs = worker_jobs(snapshot, samples, {})
+            workers = sum(job.get("kind") == task.worker_source and job["phase"] in ("assigned", "returning_to_dropoff")
+                          for job in jobs.values())
+            current = (reading or {}).get("current")
+            count_met = current is not None and "target" in target and current >= target["target"]
+            facts = dict(complete=checked is True or count_met, label=task.label, worker_source=task.worker_source,
+                         screen_current=current, screen_target=target.get("target"), workers_observed_at_least=workers)
+        elif task.progress is None:
+            facts = dict(complete=checked is True, label=task.label)
+        else:
             facts = task.progress(snapshot, samples, **target)
-            checked = reading["checked"]
-            tasks[task.key] = dict(facts, screen_checked=checked)
-            if checked is False or (checked is None and not facts["complete"]):
-                remaining.append(task.key)
-    progress = dict(source="xs_observation" if panel is None else "screen_with_xs", game_s=snapshot.game_s,
+        if reading is not None:
+            facts["screen_checked"] = checked
+        elif profile.objective_source == "model":
+            facts["label"] = task.label
+        tasks[task.key] = facts
+        if not count_met and (checked is False or (checked is None and not facts["complete"])):
+            remaining.append(task.key)
+    source = f"{snapshot.backend}_observation" if panel is None else f"screen_with_{snapshot.backend}"
+    progress = dict(source=source, game_s=snapshot.game_s,
                     objective_source=profile.objective_source,
                     tasks=tasks, remaining_tasks=remaining)
     if panel is not None:
@@ -219,10 +233,14 @@ def evaluate_tasks(profile, samples, commands, *, scenario_result=None, panel=No
                          and type(command.get("game_s")) is int), default=None)
     medal = outcome.get("medal_awarded")
     verified = status == "victory" or (status == "unknown" and panel is None and objectives_observed)
-    return dict(verified=verified, goal_status=goal_status, scenario_result=outcome,
-                player_age=age, xs_objectives_observed=objectives_observed, task_progress=progress,
-                feudal_order_accepted_game_s=feudal_order_s, settlement_game_s=outcome.get("settlement_game_s"),
-                medal_awarded=medal, medal_status="observed" if medal else "unknown")
+    evidence = dict(verified=verified, goal_status=goal_status, scenario_result=outcome, player_age=age,
+                    task_progress=progress, objectives_observed=objectives_observed,
+                    feudal_order_accepted_game_s=feudal_order_s,
+                    settlement_game_s=outcome.get("settlement_game_s"), medal_awarded=medal,
+                    medal_status="observed" if medal else "unknown")
+    if samples and samples[-1].backend == "xs":
+        evidence["xs_objectives_observed"] = objectives_observed
+    return evidence
 
 
 def actions_for_tasks(profile, remaining, *, training_progress=None):
@@ -246,17 +264,19 @@ def matched_tasks(allowed, decision):
         action, subject = "build", decision["building"]
     elif action == "research":
         subject = decision["technology"]
-    elif action == "gather":
-        subject = STOCK_BY_SOURCE[decision["resource"]]
     if action == "set_rally":
         if decision.get("rally_resource"):
-            action, subject = "gather", decision["rally_resource"]
+            action = "gather"
         else:
             action = "train" if decision["production_kind"] == "town_center" else "train_military"
+    if action == "gather":
+        resource = decision.get("resource") or decision["rally_resource"]
+        stock = STOCK_BY_SOURCE[resource]
+        return list(dict.fromkeys((*allowed.get((action, resource), []), *allowed.get((action, stock), []))))
     return allowed.get((action, subject), [])
 
 
-def action_options(allowed, foundations=(), *, rally_kinds=()):
+def action_options(allowed, foundations=(), *, rally_kinds=(), resource_rally=True):
     options = []
     for (action, subject), tasks in allowed.items():
         if action == "build":
@@ -269,7 +289,7 @@ def action_options(allowed, foundations=(), *, rally_kinds=()):
             options.append(dict(action="production", operation=operation, item=item or subject, tasks=tasks))
         else:
             options.append(dict(action=action, subject=subject, tasks=tasks))
-        if action == "gather" and "town_center" in rally_kinds:
+        if action == "gather" and resource_rally and "town_center" in rally_kinds:
             options.append(dict(action="set_rally", subject=subject, tasks=tasks))
         elif (action == "train" and "town_center" in rally_kinds
               or action == "train_military" and any(kind != "town_center" for kind in rally_kinds)):

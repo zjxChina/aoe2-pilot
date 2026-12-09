@@ -38,7 +38,7 @@ class ProductionQueueTests(TestCase):
         with self.assertRaises(ActionCheckError):
             production_request(dict(action="production", operation="cancel", item="feudal", target="T10"))
         with self.assertRaisesRegex(ValueError, "单独提交"):
-            batch_dependencies(dict(action="production", operation="cancel", item="villager", target="T10"), 1, 1)
+            batch_dependencies(dict(action="production", operation="cancel", item="villager", target="T10"), 1)
 
     def test_queue_view_preserves_uncertainty_and_actual_research_state(self):
         center = entity(10, "town_center")

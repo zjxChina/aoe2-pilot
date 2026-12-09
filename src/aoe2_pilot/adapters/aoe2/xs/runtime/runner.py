@@ -1,11 +1,13 @@
-"""Run an autonomous opening against a supported offline XS map."""
+"""Run an autonomous opening against a supported offline game."""
 
 from collections import deque
+from contextlib import ExitStack
 from dataclasses import asdict
 import json
 from functools import partial
 import time
 
+from ...aoe2control.pipe import MatchEnded, ObservationUnavailable
 from ..bridge.installer import OPENING_SCENES
 from ..trials.build_evidence import evaluate_build
 from ..actions.action_feedback import ActionCheckError, TRACKED_ACTIONS, action_outcome, record_action_feedback
@@ -93,11 +95,14 @@ def play(args, collector, model, initial_snapshot, deadline, *,
     )
 
     clock = SystemClock()
+    backend = getattr(args, "backend", "xs")
+    use_control = backend == "aoe2control"
     requests = ModelRequestBudget(model, getattr(args, "max_model_requests", None))
     building_trial = args.build_dropoffs
     army_trial = getattr(args, "first_army", False)
-    castle_trial = army_trial or getattr(args, "castle", False)
     task_profile = selected_task_profile(args)
+    castle_trial = (army_trial or getattr(args, "castle", False)
+                    or bool(task_profile and any(task.key == "castle" for task in task_profile.objectives)))
     feudal_trial = args.feudal or castle_trial or task_profile is not None
     post_feudal = economy_start is not None
     economy_end = economy_start + args.post_feudal_game_seconds if post_feudal else None
@@ -134,6 +139,11 @@ def play(args, collector, model, initial_snapshot, deadline, *,
         instructions = opening_instructions(post_feudal=post_feudal, castle_trial=castle_trial,
                                             army_trial=army_trial, army_after_castle=army_after_castle)
     if feudal_trial:
+        if use_control:
+            instructions += (
+                "\n本局使用 AoE2Control。村民可追加移动或采集，建造只接受立即下令。"
+                "同兵种已有待出生单位时，先等该训练项完成再提交一单。"
+            )
         knowledge_decision = KnowledgeDecision(load_economy_knowledge(), knowledge_plan,
                                                instructions=instructions, pinned_cards=(BASE_ECONOMY_CARD,))
     assessments = None
@@ -154,6 +164,9 @@ def play(args, collector, model, initial_snapshot, deadline, *,
         return result
 
     def enable_scout(target, frame_capture):
+        if use_control:
+            check_window()
+            return dict(target=target, **collector.auto_scout(target, timeout=max(0, min(3, deadline - time.monotonic()))))
         return dict(target=target, **enable_auto_scout(
             collector, target, frame_capture, clock=clock, deadline=deadline,
             recapture=partial(capture, dict(capture_context, scope="auto_scout")), clicker=DpiClicker()))
@@ -185,8 +198,11 @@ def play(args, collector, model, initial_snapshot, deadline, *,
         name = request.get("action") if isinstance(request, dict) else None
         if not isinstance(name, str) or not name.strip():
             request = dict(action="batch")
-        message = validation_error or ("前序依赖未获完整接受，未尝试该动作。" if dependencies
-                                       else "本批已停止，未尝试该动作。")
+        if reason == "camera_requires_new_view":
+            message = "本批到达换镜头步骤。此动作未发送，请根据新画面重报仍需要的动作。"
+        else:
+            message = validation_error or ("前序依赖未获完整接受，未尝试该动作。" if dependencies
+                                           else "本批已停止，未尝试该动作。")
         recorder(request, ident)(current=collector.samples()[-1], stage="batch", reason_code=reason,
                                  message=message, delivery="not_sent" if validation_error else "not_attempted",
                                  details={"dependency_outcomes": dependencies} if dependencies else None)
@@ -220,7 +236,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
         reading = read_task_panel(task_profile, answer, observed.game_s, green_strikes=task_green_marks)
         if reading is not None and reading != task_panel:
             task_panel = reading
-            xs_progress = task_progress(task_profile, observed, samples, panel=task_panel)["tasks"]
+            xs_progress = task_progress(task_profile, observed, samples, panel=task_panel, jobs=view.worker_jobs)["tasks"]
             append(log, dict(event="task_panel_read", turn=turn, frame=frame.frame_id,
                              panel=task_panel, xs_progress=xs_progress))
 
@@ -304,9 +320,13 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                 target = decision["target"]
                 if uncertain_cancel is not None or target != economy_observation.production.get("cancel_villager_target"):
                     raise ActionCheckError("villager_queue_unconfirmed", "本轮没有可确认的村民取消项。")
-                outcome = cancel_villager(collector, target, observed, captured, clock=clock, deadline=deadline,
-                                          recapture=partial(capture, dict(capture_context, scope="cancel_villager")),
-                                          clicker=DpiClicker())
+                if use_control:
+                    check_window()
+                    outcome = collector.cancel_villager(target, observed, timeout=max(0, min(5, deadline - time.monotonic())))
+                else:
+                    outcome = cancel_villager(collector, target, observed, captured, clock=clock, deadline=deadline,
+                                              recapture=partial(capture, dict(capture_context, scope="cancel_villager")),
+                                              clicker=DpiClicker())
                 current = collector.samples()[-1]
                 status = outcome["status"]
                 if status == "confirmed":
@@ -414,7 +434,8 @@ def play(args, collector, model, initial_snapshot, deadline, *,
         result = dispatch_command(output, collector, sequence, verb, decision, view,
                                   turn=turn, log=log, commands=commands, action_failures=action_failures,
                                   feudal_trial=feudal_trial, feedback=feedback, deadline=deadline,
-                                  work_reassignment=work_reassignment)
+                                  work_reassignment=work_reassignment,
+                                  send_action=collector.send_action if use_control else None)
         previous_error = result["previous_error"]
         outcome = action_outcome(result)
         status = outcome["status"]
@@ -425,7 +446,8 @@ def play(args, collector, model, initial_snapshot, deadline, *,
             sent.append(commands[-1])
             if name == "build":
                 site_reviews.pop(previous_key, None)
-        boundary = "camera_requires_new_view" if name == "camera" else None
+        boundary = outcome["reason_code"] if outcome["reason_code"] in (
+            "view_changed", "game_clock_stalled", "backend_observation_unavailable") else None
         return StepResult(status, outcome["reason_code"], boundary)
 
     def execute_action(request, ident, *, ignored_dependencies=()):
@@ -460,6 +482,8 @@ def play(args, collector, model, initial_snapshot, deadline, *,
 
     try:
         for turn in range(first_turn, first_turn + args.turns):
+            if use_control and collector.match_result is not None:
+                raise MatchEnded("AoE2Control match ended")
             remaining = deadline - time.monotonic()
             if remaining < 5:
                 break
@@ -477,7 +501,16 @@ def play(args, collector, model, initial_snapshot, deadline, *,
             if requests.exhausted:
                 stop = "model_request_budget"
                 break
-            observed = collector.request_view(timeout=min(VIEW_RESPONSE_TIMEOUT, remaining - 2))
+            while True:
+                try:
+                    observed = collector.request_view(timeout=min(VIEW_RESPONSE_TIMEOUT, remaining - 2))
+                    break
+                except ObservationUnavailable:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 2.25:
+                        raise
+                    time.sleep(0.25)
+                    remaining = deadline - time.monotonic()
             capture_context = dict(scope="observation", turn=turn, game_s=observed.game_s,
                                    view_request=observed.view_request)
             frame, image, _, _, _, captured = capture(capture_context, handle=game_window.handle if game_window else None)
@@ -664,6 +697,11 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                 break
         else:
             stop = "model_request_budget" if requests.exhausted else "turn_budget"
+    except MatchEnded:
+        stop = "match_ended"
+    except ObservationUnavailable as error:
+        stop = "backend_observation_unavailable"
+        append(log, dict(event=stop, turn=turn, channel=error.channel, code=error.code, error=str(error)))
     except Exception as error:
         stop = f"{type(error).__name__}: {error}"
 
@@ -674,10 +712,14 @@ def play(args, collector, model, initial_snapshot, deadline, *,
     completed = evidence["run_status"] == "completed" if post_feudal else evidence["verified"]
     task_stop = {}
     final_image = None
+    outcome = {"status": "unknown"}
     if task_profile is not None and game_window is not None:
         final_image, outcome = observe_task_result(
             output, partial(capture, dict(scope="task_result", game_s=current.game_s), handle=game_window.handle),
             partial(window_matches, game_window), clock=clock, clicker=DpiClicker())
+    if task_profile is not None:
+        if outcome["status"] == "unknown" and use_control and collector.match_result is not None:
+            outcome = dict(outcome, **collector.match_result)
         evidence = evaluate_tasks(task_profile, samples, commands, scenario_result=outcome, panel=task_panel)
         if outcome["status"] != "unknown" or outcome.get("settlement_game_s") is not None:
             append(log, dict(event="task_result_observed", result=outcome, last_xs_game_s=current.game_s,
@@ -702,15 +744,23 @@ def play(args, collector, model, initial_snapshot, deadline, *,
     trial = ("task" if task_profile is not None else "post_feudal" if post_feudal
              else "first_army" if army_trial else "castle" if castle_trial
              else "feudal" if feudal_trial else "build_dropoffs" if building_trial else "opening")
-    return dict(status=stop, evidence=evidence, commands=commands, trial=trial, scene=OPENING_SCENES[args.map],
+    return dict(status=stop, evidence=evidence, commands=commands, trial=trial,
+                scene=OPENING_SCENES.get(args.map, args.map),
                 assessments=assessments, model_requests=dict(attempted=requests.attempted, limit=requests.limit),
                 initial=asdict(initial_snapshot), final=asdict(current), sample_count=len(samples), **task_stop)
 
 
 def run(args, *, model_factory=None):
     if not getattr(args, "confirm_offline_single_player", False):
-        raise ValueError("XS live execution requires offline single-player confirmation")
-    scene = OPENING_SCENES[getattr(args, "map", "arena")]
+        raise ValueError("Live execution requires offline single-player confirmation")
+    backend = getattr(args, "backend", "xs")
+    use_control = backend == "aoe2control"
+    map_name = getattr(args, "map", "arena")
+    scene = OPENING_SCENES.get(map_name, map_name)
+    if use_control and (args.resume or getattr(args, "xs_smoke_test", False)):
+        raise ValueError("This mode requires the XS backend")
+    if map_name == "fast-castle" and (not use_control or not getattr(args, "task_mode", False)):
+        raise ValueError("Fast Castle requires AoE2Control task mode")
     task_profile = selected_task_profile(args)
     continue_economy = getattr(args, "post_feudal_game_seconds", None) is not None
     if continue_economy and (not args.resume or not args.feudal or args.post_feudal_game_seconds <= 0):
@@ -737,7 +787,7 @@ def run(args, *, model_factory=None):
             raise ValueError("The recorded match has not reached Feudal Age yet")
     else:
         args.output.mkdir(parents=True, exist_ok=False)
-        token = prepared_token(args.profile, scene=scene)
+        token = None if use_control else prepared_token(args.profile, scene=scene)
         confirmed, history, first_turn, commands, last_model_choice = None, [], 1, [], None
         auto_scout_result = None
         resource_views = ()
@@ -751,8 +801,16 @@ def run(args, *, model_factory=None):
 
     try:
         model.prepare()
-        with (runner_diagnostics(args.output, resume=args.resume) as diagnostics,
-              Collector(args.profile, token, args.output / "telemetry.jsonl", history, scene=scene) as collector):
+        journal = args.output / "telemetry.jsonl"
+        with ExitStack() as stack:
+            diagnostics = stack.enter_context(runner_diagnostics(args.output, resume=args.resume))
+            if use_control:
+                from ...aoe2control.collector import ControlCollector
+
+                connection = ControlCollector(journal, diagnostics=diagnostics)
+            else:
+                connection = Collector(args.profile, token, journal, history, scene=scene)
+            collector = stack.enter_context(connection)
             if confirmed:
                 latest = collector.wait(lambda sample: sample.game_s > history[-1].game_s
                                         and sample.receipt == confirmed, timeout=args.listen_wait)
@@ -762,13 +820,14 @@ def run(args, *, model_factory=None):
                 append(args.output / "actions.jsonl", dict(event="resumed", game_s=latest.game_s,
                                                           last_sequence=confirmed["sequence"]))
             else:
-                first = collector.wait(lambda sample: sample.civ > 0, timeout=args.listen_wait)
+                first = collector.wait(lambda sample: sample.civ > 0 and (not use_control or sample.age is not None),
+                                       timeout=args.listen_wait)
             initial = starting_workers(first, feudal=args.feudal and task_profile is None,
                                        expected_civ=args.civ_id)
             army_trial = getattr(args, "first_army", False)
             if (army_trial or getattr(args, "castle", False)) and (first.age not in (0, 1) or first.castle_state is None):
-                raise ValueError("Castle objective needs Dark or Feudal Age and the updated XS map script")
-            if army_trial and not collector.samples()[-1].military_options:
+                raise ValueError("Castle objective needs Dark or Feudal Age and current research observations")
+            if army_trial and not use_control and not collector.samples()[-1].military_options:
                 raise ValueError("First-army objective needs the updated XS map script with military observations")
             economy_start = None
             if continue_economy:
@@ -798,7 +857,9 @@ def run(args, *, model_factory=None):
         result = {"status": f"{type(error).__name__}: {error}", "evidence": evidence}
     finally:
         model.close()
-    result["token"] = token
+    if token is not None:
+        result["token"] = token
+    result["backend"] = backend
     usage = model_usage_summary(args.output / "actions.jsonl")
     if usage is not None:
         result["model_usage"] = usage

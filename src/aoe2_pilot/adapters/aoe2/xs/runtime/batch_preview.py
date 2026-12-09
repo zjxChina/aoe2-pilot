@@ -7,7 +7,7 @@ from ..actions.action_feedback import ActionCheckError
 from ..actions.action_preflight import check_action_snapshot, check_batch_conflicts
 from ..actions.action_protocol import action_id
 from ..actions.map_action_checks import assess_build_site
-from ..actions.production_orders import production_request
+from ..actions.production_orders import production_request, training_item
 from ..bridge.xs_bridge import FEUDAL_BUILDINGS
 from ..observation.resource_ledger import stocks
 from ..trials.placement_feedback import pending_duplicate
@@ -23,11 +23,17 @@ def estimated_cost(request, snapshot):
     except (ActionCheckError, KeyError):
         return None
     action = order["action"]
+    quantity = 1
+    if "queue_total" in order:
+        pending = snapshot.queued_units.get(training_item(order))
+        if pending is None:
+            return None
+        quantity = max(0, order["queue_total"] - pending)
     building = order.get("building")
     if action == "build":
         return dict(wood=snapshot.building_cost(building)) if isinstance(building, str) and building in FEUDAL_BUILDINGS else None
     if action == "train":
-        return dict(food=snapshot.training_food)
+        return dict(food=snapshot.training_food * quantity)
     if action == "research_feudal":
         return dict(food=snapshot.upgrade_food)
     if action == "research_castle":
@@ -40,7 +46,7 @@ def estimated_cost(request, snapshot):
             return None
         options = snapshot.military_options if action == "train_military" else snapshot.economic_techs
         cost = options.get(key, {}).get("cost")
-        return {resource: value for resource, value in cost.items() if value > 0} if cost is not None else None
+        return {resource: value * quantity for resource, value in cost.items() if value > 0} if cost is not None else None
     return {}
 
 
@@ -60,6 +66,7 @@ def batch_preview(request, view, context, samples, commands, *, turn, site_revie
     snapshot = view.snapshot
     stock = {resource: amount for resource, amount in stocks(snapshot).items() if amount is not None}
     balance = dict(stock)
+    projected_queues = dict(snapshot.queued_units)
     simulated = []
     rows = {}
     proposed = Counter()
@@ -70,7 +77,7 @@ def batch_preview(request, view, context, samples, commands, *, turn, site_revie
     def add_row(proposal, ident, *, estimate=True):
         row = dict(action_id=ident, action=proposal.get("action") if isinstance(proposal, dict) else None)
         if estimate:
-            cost = estimated_cost(proposal, snapshot)
+            cost = estimated_cost(proposal, replace(snapshot, queued_units=projected_queues))
             row["estimated_cost"] = cost
             row["shortfall_against_projected_stock"] = budget_shortfall(cost, balance)
             if cost is not None:
@@ -97,7 +104,7 @@ def batch_preview(request, view, context, samples, commands, *, turn, site_revie
             predecessor = check_batch_conflicts(decision, simulated, depends_on=dependencies)
             if name == "build" and pending_duplicate(snapshot, samples, commands, decision) is not None:
                 raise ActionCheckError("placement_pending", "这名村民在同一地点的建造仍待确认。")
-            current = replace(snapshot, food=balance["food"], wood=balance["wood"],
+            current = replace(snapshot, food=balance["food"], wood=balance["wood"], queued_units=projected_queues,
                               minerals={resource: balance[resource] for resource in snapshot.minerals if resource in balance})
             try:
                 check_action_snapshot(decision, view, current, samples=samples, placements=placements,
@@ -109,7 +116,8 @@ def batch_preview(request, view, context, samples, commands, *, turn, site_revie
                 conditional = dict(reason_code=error.reason_code, after=predecessor["action_id"],
                                    message="实际追加前需看到关联的施工地基，再核对后续执行条件。")
             row["resolved"] = {key: decision[key] for key in (
-                "action", "actors", "target", "building", "point", "site", "resource", "resource_id", "unit", "technology"
+                "action", "actors", "target", "building", "point", "site", "resource", "resource_id", "unit", "technology",
+                "queue_total",
             ) if key in decision and decision[key] not in (None, [])}
             if row["shortfall_against_projected_stock"]:
                 raise ActionCheckError("projected_budget_shortfall", "扣除本批前项预计支出后，当前库存无法覆盖此项。")
@@ -135,9 +143,11 @@ def batch_preview(request, view, context, samples, commands, *, turn, site_revie
             row["live_check"] = conditional
         if name == "camera":
             row["requires_new_view_after"] = True
+        if snapshot.backend == "aoe2control" and name in ("train", "train_military"):
+            projected_queues[training_item(decision)] = decision.get("queue_total", 1)
         simulated.append(decision)
         # The batch scheduler needs a projected success when evaluating downstream dependencies.
-        return StepResult("accepted", boundary="camera_requires_new_view" if name == "camera" else None)
+        return StepResult("accepted")
 
     def plan_group(proposal, ident, *, ignored_dependencies=()):
         nonlocal extra_farms
@@ -168,9 +178,12 @@ def batch_preview(request, view, context, samples, commands, *, turn, site_revie
         return outcome
 
     def skipped(proposal, ident, reason, *, dependencies=(), validation_error=None):
-        row = add_row(proposal, ident)
+        row = add_row(proposal, ident, estimate=reason != "camera_requires_new_view")
         if dependencies:
             row.update(status="dependency_unmet", prerequisite_actions=[item["action_id"] for item in dependencies])
+        elif reason == "camera_requires_new_view":
+            row["status"] = "not_attempted"
+            validation_error = "换镜头后的动作需要新画面，请在下一轮根据观察重新提交。"
         else:
             row["status"] = "blocked"
         row.update(reason_code=reason, message=validation_error)

@@ -25,4 +25,5 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "aoe2_pilot.adapters.aoe2" = ["knowledge/*.md"]
+"aoe2_pilot.adapters.aoe2.aoe2control" = ["assets/*.lua"]
 "aoe2_pilot.adapters.aoe2.xs.bridge" = ["assets/*.xs"]

@@ -8,7 +8,9 @@ import struct
 from ..actions.action_feedback import action_feedback_entry, action_outcome
 from .build_evidence import evaluate_build
 from ..bridge.installer import OPENING_SCENES
-from ..bridge.xs_bridge import ACCEPTED_CODES, END, MAGIC, PACKET, Snapshot, command_path, encode_command, receipt_matches
+from ..bridge.xs_bridge import (
+    ACCEPTED_CODES, END, MAGIC, MINERAL_QUANTITY_FIELDS, PACKET, Snapshot, command_path, encode_command, receipt_matches,
+)
 from .smoke_trial import evaluate
 from ..observation.work_area import WORK_AREAS
 from ..observation.economy_knowledge import knowledge_choice
@@ -72,8 +74,15 @@ def trial_records(output):
     for line in (output / "telemetry.jsonl").read_text(encoding="utf-8").splitlines():
         record = json.loads(line)
         record["entities"] = {int(ident): entity for ident, entity in record["entities"].items()}
-        for key in ("scout_berries", "owned_livestock", "military", "rally_points"):
+        for key in ("scout_berries", "owned_livestock", "military", "rally_points", "resource_positions"):
             record[key] = {int(ident): entity for ident, entity in record.get(key, {}).items()}
+        if record.get("backend") == "aoe2control":
+            for row in record["entities"].values():
+                kind = row["kind"]
+                if kind in MINERAL_QUANTITY_FIELDS and kind in row:
+                    row[MINERAL_QUANTITY_FIELDS[kind]] = row[kind]
+                if (kind == "town_center" and "villager_queue_count" in row and "queued_units" not in record):
+                    record["queued_units"] = {"villager": row["villager_queue_count"]}
         samples.append(Snapshot(**record))
     events = [json.loads(line) for line in (output / "actions.jsonl").read_text(encoding="utf-8").splitlines()]
     return samples, events, recorded_commands(events)
@@ -362,19 +371,23 @@ def audit(output, build_dropoffs=False, feudal=False, *, castle=False, first_arm
     recorded = (json.loads(report.read_text(encoding="utf-8"))
                 if (feudal or first_army or task_mode) and report.exists() else {})
     if task_mode or (feudal and recorded.get("trial") == "task"):
+        from ..observation.task_observation import read_task_panel
         from ..observation.task_result import replay_task_result
         from .task_mode import evaluate_tasks
 
         profile = next((profile for map_name, profile in TASK_PROFILES.items()
-                        if OPENING_SCENES[map_name] == recorded.get("scene")), None)
+                        if OPENING_SCENES.get(map_name, map_name) == recorded.get("scene")), None)
         if profile is None:
             raise ValueError("The run report does not identify a supported task scene")
         recorded_outcome = next((row["result"] for row in reversed(events)
                                  if row.get("event") == "task_result_observed"), None)
         outcome = replay_task_result(output, recorded_outcome)
         panel = last_task_panel(events)
+        if panel:
+            panel = read_task_panel(profile, {"screen_tasks": panel["rows"]}, panel["game_s"],
+                                    green_strikes=panel.get("screen_green_strikes")) or panel
         recorded_progress = recorded.get("evidence", {}).get("task_progress") or {}
-        screen_mode = panel or recorded_progress.get("source") == "screen_with_xs"
+        screen_mode = panel or recorded_progress.get("source") in {"screen_with_xs", "screen_with_aoe2control"}
         evidence = evaluate_tasks(profile, samples, commands, scenario_result=outcome, panel=panel if screen_mode else None)
     elif first_army:
         from .army_goal import evaluate_army

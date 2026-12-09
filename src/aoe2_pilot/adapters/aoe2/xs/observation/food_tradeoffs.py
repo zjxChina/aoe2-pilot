@@ -104,6 +104,7 @@ def food_tradeoff_context(snapshot, facts, allocation, production, training_prog
     berry_rechecks = [dict(dropoff_site_option(site), state=site["state"], current_remaining=None)
                      for site in berry_sites if site["current_target_count"] == 0
                      and (site.get("camera_action") or site.get("scout_action") or site.get("scout_state")
+                          or site.get("position_only_resources")
                           or (site.get("last_seen_remaining") or 0) > 0)]
     sheep_delivery = livestock_dropoffs(snapshot, food_area)
     returning = {}

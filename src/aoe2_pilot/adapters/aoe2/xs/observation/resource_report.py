@@ -65,7 +65,7 @@ def mining_survey_feedback(view, report, commands):
                         if other["site"] != name and other.get("camera_action")]
         if alternatives:
             feedback["other_sites"] = alternatives
-        if option := scout_site_view(view, site["tile"], commands):
+        if option := scout_site_view(view, site["tile"], commands, allow_idle_worker=True):
             feedback.update(option)
         return feedback
     return None
@@ -278,13 +278,18 @@ def resource_report(snapshot, samples, current_targets, descriptions, food, farm
     full_views = []
     cutoff = snapshot.game_s, snapshot.view_request
     for sample in (*samples, snapshot):
-        if (sample.game_s, sample.view_request) <= cutoff and sample.view_scope != "compact":
-            if sample.view_scope in ("full", "legacy"):
-                full_views.append(sample)
-            for ident, row in sample.entities.items():
-                kind = row["kind"]
-                if kind in known and row.get(RESOURCE_QUANTITY[kind], -1) >= 0:
-                    known[kind][ident] = (sample.game_s, row)
+        if (sample.game_s, sample.view_request) > cutoff:
+            continue
+        for ident, row in sample.resource_positions.items():
+            known[row["kind"]].setdefault(ident, (sample.game_s, row))
+        if sample.view_scope == "compact":
+            continue
+        if sample.view_scope in ("full", "legacy"):
+            full_views.append(sample)
+        for ident, row in sample.entities.items():
+            kind = row["kind"]
+            if kind in known and row.get(RESOURCE_QUANTITY[kind], -1) >= 0:
+                known[kind][ident] = (sample.game_s, row)
     states = Counter(row["work_state"] for row in descriptions if row["kind"] == "farm")
     occupied = delivery_occupancy(snapshot)
     food_sites = [site for kind in FOOD_KINDS
@@ -316,7 +321,7 @@ def woodline_anchor(trees):
 def observed_sites(snapshot, kind, last_seen, current_targets, camera_steps, full_views=(), *, occupied=None):
     """Use remembered objects to locate a site and fresh targets to make it actionable."""
     quantity = RESOURCE_QUANTITY[kind]
-    objects = {ident: row for ident, (_, row) in last_seen.items() if row[quantity] > 0}
+    objects = {ident: row for ident, (_, row) in last_seen.items() if quantity not in row or row[quantity] > 0}
     current = {ident for ident in objects.keys() & current_targets if ident in snapshot.entities
                and snapshot.entities[ident][quantity] > 0}
     buckets = defaultdict(list)
@@ -358,11 +363,17 @@ def observed_sites(snapshot, kind, last_seen, current_targets, camera_steps, ful
         reachable = all(abs(a - b) <= CAMERA_REACH_TILES for a, b in zip(point, snapshot.camera))
         can_recheck = reachable or bool(camera_steps)
         times = [last_seen[ident][0] for ident in group]
+        measured = [ident for ident in group if quantity in objects[ident]]
+        measured_times = [last_seen[ident][0] for ident in measured]
         site = dict(site=tag, tile=list(point), resource_kind=kind, camera_reachable=reachable,
                     source_ids=sorted(group), known_resources=len(group),
-                    last_seen_remaining=sum(objects[ident][quantity] for ident in group),
-                    sighting_game_s=[min(times), max(times)], current_target_count=len(visible),
+                    last_seen_remaining=(sum(objects[ident][quantity] for ident in measured)
+                                         if len(measured) == len(group) else None),
+                    sighting_game_s=[min(measured_times), max(measured_times)] if measured_times else [],
+                    current_target_count=len(visible),
                     current_remaining=sum(snapshot.entities[ident][quantity] for ident in visible) if visible else None)
+        if len(measured) < len(group):
+            site["position_only_resources"] = len(group) - len(measured)
         if kind in ("gold", "stone"):
             site["historical_mine_ids"] = sorted(group)
         elif kind == "berries" and len(group) > 1:

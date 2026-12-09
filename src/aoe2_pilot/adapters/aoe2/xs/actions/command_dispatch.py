@@ -2,6 +2,7 @@
 
 import time
 
+from ...aoe2control.pipe import PipeError
 from ..observation.farm_work import validate_farm_gather
 from ..trials.feudal_goal import REJECTIONS as RESEARCH_REJECTIONS
 from ..observation.game_observation import RESOURCE_QUANTITY, mark_site
@@ -19,23 +20,23 @@ from ..trials.build_evidence import unfinished_building
 
 ACCEPTED_FEEDBACK = {
     "train": ("training_accepted", "awaiting_birth_observation", "游戏接受训练请求，等待后续出生证据。"),
-    "gather": ("gather_accepted", "awaiting_gather_observation", "XS 接受派工，等待核对村民当前目标。"),
+    "gather": ("gather_accepted", "awaiting_gather_observation", "游戏接受派工，等待核对村民当前目标。"),
     "queued_gather": ("queued_gather_attempted", "awaiting_queued_work",
-                      "XS 已请求追加采集，等待前序结束后观察村民是否接手。"),
-    "worker_move": ("worker_move_attempted", "awaiting_group_arrival", "XS 已下达村民移动，等待位置证据。"),
-    "stop": ("worker_stop_attempted", "awaiting_worker_stop", "XS 已对指定村民下达停止，等待状态证据。"),
-    "queued_worker_move": ("queued_worker_move_attempted", "awaiting_queued_movement", "XS 已追加移动，等待村民到达。"),
-    "queued_build": ("queued_build_attempted", "awaiting_foundation_observation", "XS 已追加建造，等待核对地基和施工。"),
-    "build": ("build_attempted", "awaiting_foundation_observation", "XS 已尝试下达建造，游戏是否落下地基仍待观察。"),
-    "continue_build": ("foundation_work_attempted", "awaiting_construction_observation", "XS 已向已有地基下达工作命令，等待施工证据。"),
+                      "已请求追加采集，等待前序结束后观察村民是否接手。"),
+    "worker_move": ("worker_move_attempted", "awaiting_group_arrival", "已下达村民移动，等待位置证据。"),
+    "stop": ("worker_stop_attempted", "awaiting_worker_stop", "已对指定村民下达停止，等待状态证据。"),
+    "queued_worker_move": ("queued_worker_move_attempted", "awaiting_queued_movement", "已追加移动，等待村民到达。"),
+    "queued_build": ("queued_build_attempted", "awaiting_foundation_observation", "已追加建造，等待核对地基和施工。"),
+    "build": ("build_attempted", "awaiting_foundation_observation", "已尝试下达建造，游戏是否落下地基仍待观察。"),
+    "continue_build": ("foundation_work_attempted", "awaiting_construction_observation", "已向已有地基下达工作命令，等待施工证据。"),
     "research_feudal": ("research_accepted", "awaiting_research_observation", "游戏接受研发请求，等待队列和研发进度。"),
     "research_castle": ("research_accepted", "awaiting_research_observation", "游戏接受城堡研发请求，等待队列和研发进度。"),
     "research": ("research_accepted", "awaiting_research_observation", "游戏接受经济科技研发请求，等待观察队列和进度。"),
     "camera": ("camera_accepted", "awaiting_camera_observation", "游戏接受换镜头请求，等待新视野核对。"),
-    "scout": ("scout_accepted", "awaiting_scout_observation", "XS 已下达斥候移动命令，等待观察。"),
+    "scout": ("scout_accepted", "awaiting_scout_observation", "已下达斥候移动命令，等待观察。"),
     "train_military": ("military_training_accepted", "awaiting_military_birth", "游戏接受军事训练，等待出生证据。"),
-    "bring_livestock": ("herd_move_attempted", "awaiting_group_arrival", "XS 已下达家畜移动命令，等待位置证据。"),
-    "rally_army": ("army_move_attempted", "awaiting_group_arrival", "XS 已下达部队集结命令，等待位置证据。"),
+    "bring_livestock": ("herd_move_attempted", "awaiting_group_arrival", "已下达家畜移动命令，等待位置证据。"),
+    "rally_army": ("army_move_attempted", "awaiting_group_arrival", "已下达部队集结命令，等待位置证据。"),
     "set_rally": ("rally_accepted", "awaiting_rally_readback", "游戏接受集结点设置，等待读回以及新单位后续行为。"),
 }
 
@@ -180,32 +181,64 @@ def acknowledged_command(decision, receipt_frame, turn, commands, *, work_reassi
     receipt_action = f"queued_{action}" if decision.get("queue") else action
     reason_code, awaiting, message = (ACCEPTED_FEEDBACK[receipt_action] if accepted else
                                       ("training_rejected" if action == "train" else "xs_rejected", None, rejected_reason))
+    if accepted and action == "set_rally" and receipt.get("backend") == "aoe2control":
+        awaiting = "awaiting_rally_arrival"
+        message = "游戏接受地面集结点设置。坐标无法直接读回，可观察随后出产的单位是否到达。"
     command["reason_code"] = reason_code
     if awaiting is not None:
         command["awaiting_evidence"] = awaiting
-    details = {"work_reassignment": command["work_reassignment"]} if "work_reassignment" in command else None
+    details = {"work_reassignment": command["work_reassignment"]} if "work_reassignment" in command else {}
+    if receipt.get("backend") == "aoe2control":
+        details["native_receipt"] = {key: receipt.get(key) for key in (
+            "native_action_id", "native_status", "native_stage", "native_reason")}
+        if training := receipt.get("training_queue"):
+            details["training_queue"] = training
+        if not accepted:
+            reason_code = receipt.get("native_reason") or "backend_rejected"
+            message = f"AoE2Control 回执拒绝了请求（{reason_code}）。"
+            if training and reason_code == "already_satisfied":
+                message = "执行时待出生队列已覆盖请求。本次未增加训练项。"
+            command["reason_code"] = reason_code
     feedback = dict(current=receipt_frame, stage="receipt", decision=command, sequence=receipt["sequence"],
                     receipt_code=receipt["code"], receipt_game_s=receipt["game_s"], delivery="sent",
                     receipt_status="accepted" if accepted else "rejected", reason_code=reason_code, message=message,
-                    awaiting_evidence=awaiting, details=details)
+                    awaiting_evidence=awaiting, details=details or None)
     return command, feedback
 
 
 def dispatch_command(output, collector, sequence, verb, decision, view, *,
                      turn, log, commands, action_failures, feudal_trial, feedback=None, deadline=None,
-                     work_reassignment=None):
+                     work_reassignment=None, send_action=None):
     observed, image, annotated = view.snapshot, view.image, view.annotated
     submitted = time.monotonic()
+    receipt_frame = None
     try:
-        packet = encode_command(collector.token, sequence, verb, decision)
+        if send_action is None:
+            packet = encode_command(collector.token, sequence, verb, decision)
+            publish(collector.command_path, packet)
+        else:
+            timeout = 5 if deadline is None else min(5, deadline - time.monotonic())
+            if timeout <= 0:
+                raise ActionCheckError("time_budget", "本局执行预算已用完。")
+            receipt_frame = send_action(sequence, verb, decision, observed, timeout=timeout)
     except ValueError as error:
+        reason = getattr(error, "reason_code", "invalid_packet")
         if feedback is not None:
             feedback(current=observed, stage="dispatch", decision=decision, sequence=sequence,
-                     reason_code="invalid_packet", message=str(error))
+                     reason_code=reason, message=str(error), details=getattr(error, "details", None))
         return dict(sequence=sequence, delivery="not_sent", receipt_status="not_applicable", receipt_code=None,
-                    reason_code="invalid_packet", previous_error=str(error))
-    try:
-        publish(collector.command_path, packet)
+                    reason_code=reason, previous_error=str(error))
+    except PipeError as error:
+        delivery = "unknown" if error.may_have_sent else "not_sent"
+        status = "unknown" if error.may_have_sent else "not_applicable"
+        reason = "backend_receipt_unknown" if error.may_have_sent else "backend_unavailable"
+        append(log, dict(turn=turn, sequence=sequence, verb=verb, delivery=delivery, command=decision,
+                         error=str(error), observation_game_s=observed.game_s))
+        if feedback is not None:
+            feedback(current=observed, stage="dispatch", decision=decision, sequence=sequence,
+                     reason_code=reason, message=str(error), delivery=delivery, receipt_status=status)
+        return dict(sequence=sequence, delivery=delivery, receipt_status=status, receipt_code=None,
+                    reason_code=reason, previous_error=str(error))
     except OSError:
         if feedback is not None:
             feedback(current=observed, stage="dispatch", decision=decision, sequence=sequence,
@@ -228,19 +261,20 @@ def dispatch_command(output, collector, sequence, verb, decision, view, *,
         annotated.save(output / f"command-{sequence:02d}.jpg", quality=85)
     except OSError as error:
         append(log, dict(turn=turn, sequence=sequence, screenshot_error=str(error)))
-    try:
-        remaining = 5 if deadline is None else min(5, deadline - time.monotonic())
-        if remaining <= 0:
-            raise TimeoutError("No time remains to wait for the XS receipt")
-        receipt_frame = collector.wait(lambda sample: receipt_matches(sample.receipt, sequence, verb, decision["target"]),
-                                       timeout=remaining)
-    except TimeoutError:
-        if feedback is not None:
-            feedback(current=collector.samples()[-1], stage="receipt", decision=decision, sequence=sequence,
-                     reason_code="receipt_timeout", message="指令已发送，等待回执超时。请先核对后续观察。",
-                     delivery="sent", receipt_status="unknown")
-        return dict(sequence=sequence, delivery="sent", receipt_status="unknown", receipt_code=None,
-                    reason_code="receipt_timeout", previous_error="receipt_timeout")
+    if receipt_frame is None:
+        try:
+            remaining = 5 if deadline is None else min(5, deadline - time.monotonic())
+            if remaining <= 0:
+                raise TimeoutError("No time remains to wait for the XS receipt")
+            receipt_frame = collector.wait(lambda sample: receipt_matches(sample.receipt, sequence, verb, decision["target"]),
+                                           timeout=remaining)
+        except TimeoutError:
+            if feedback is not None:
+                feedback(current=collector.samples()[-1], stage="receipt", decision=decision, sequence=sequence,
+                         reason_code="receipt_timeout", message="指令已发送，等待回执超时。请先核对后续观察。",
+                         delivery="sent", receipt_status="unknown")
+            return dict(sequence=sequence, delivery="sent", receipt_status="unknown", receipt_code=None,
+                        reason_code="receipt_timeout", previous_error="receipt_timeout")
     receipt = receipt_frame.receipt
     command, response = acknowledged_command(decision, receipt_frame, turn, commands,
                                              work_reassignment=work_reassignment,

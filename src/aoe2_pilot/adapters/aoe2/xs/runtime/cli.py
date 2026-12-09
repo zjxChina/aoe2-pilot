@@ -1,4 +1,4 @@
-"""Command line for the local AoE2 DE XS backend."""
+"""Command line for local AoE2 DE play."""
 
 import argparse
 import json
@@ -18,10 +18,14 @@ def main(argv=None):
     setup.add_argument("--stock-map", type=Path, required=True)
     campaign_setup = modes.add_parser("install-early-economy", help="Install a local listener for the official lesson")
     campaign_setup.add_argument("--game-root", type=Path, required=True)
+    control_setup = modes.add_parser("install-aoe2control", help="Install the AoE2Control camera module")
+    control_setup.add_argument("--modules-dir", type=Path, help="AoE2Control modules folder (default: the user config)")
     prepare_parser = modes.add_parser("prepare")
     play_parser = modes.add_parser("run")
     play_parser.add_argument("--confirm-offline-single-player", action="store_true", required=True)
-    play_parser.add_argument("--map", choices=tuple(OPENING_SCENES), default="arena")
+    play_parser.add_argument("--backend", choices=("xs", "aoe2control"), default="xs",
+                             help="Game observation and command backend (default: xs)")
+    play_parser.add_argument("--map", choices=(*OPENING_SCENES, "fast-castle"), default="arena")
     prepare_parser.add_argument("--map", choices=tuple(OPENING_SCENES), default="arena")
     play_parser.add_argument("--civ-id", type=int, help="Reject the match if player 1 is a different civilization")
     play_parser.add_argument("--output", type=Path, required=True)
@@ -70,8 +74,21 @@ def main(argv=None):
                          first_army=args.first_army, task_mode=args.task_mode)
         except ValueError as error:
             audit_parser.error(str(error))
-    if args.profile is None:
+    if args.mode == "install-aoe2control":
+        from ...aoe2control.view import install_view_module
+
+        try:
+            print(install_view_module(args.modules_dir))
+        except (OSError, ValueError) as error:
+            control_setup.error(str(error))
+        return 0
+    control = args.mode == "run" and args.backend == "aoe2control"
+    if args.profile is None and not control:
         parser.error("--profile is required for installation, prepare and run")
+    if args.mode == "run" and args.map == "fast-castle" and (not control or not args.task_mode):
+        play_parser.error("--map fast-castle requires --backend aoe2control and --task-mode")
+    if control and (args.resume or args.xs_smoke_test):
+        play_parser.error("--resume and --xs-smoke-test currently require --backend xs")
     if args.mode == "run" and args.max_model_requests is not None and args.max_model_requests <= 0:
         play_parser.error("--max-model-requests must be positive")
     if args.mode == "run" and args.resume and args.xs_smoke_test:

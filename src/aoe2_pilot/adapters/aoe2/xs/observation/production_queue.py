@@ -1,6 +1,6 @@
 """Expose legal production items and observed queue evidence by producer."""
 
-from ..actions.production_orders import production_order
+from ..actions.production_orders import MAX_TRAIN_QUEUE, production_order
 from ..bridge.xs_bridge import ECONOMIC_TECHS, LABELS, MILITARY_UNITS, TECH_STATES
 from ..trials.build_evidence import complete
 
@@ -40,6 +40,9 @@ def production_queues(snapshot, production, research_options, commands, *, age_i
         elif train:
             queue["train_costs"] = {unit: {stock: count for stock, count in snapshot.military_options[unit].get("cost", {}).items()
                                                  if count > 0} for unit in train}
+        if train and snapshot.backend == "aoe2control":
+            queue["train_queue_total"] = {"pending_by_item_player_wide": {unit: snapshot.queued_units.get(unit) for unit in train},
+                                          "maximum_target": MAX_TRAIN_QUEUE}
         queues[ident] = queue
 
     recent = {}
@@ -48,6 +51,8 @@ def production_queues(snapshot, production, research_options, commands, *, age_i
         if ident in queues and ident not in recent and order["game_s"] <= snapshot.game_s:
             if entry := production_order(order):
                 recent[ident] = dict(operation=entry["operation"], item=entry["item"], game_s=order["game_s"])
+                if "queue_total" in entry:
+                    recent[ident]["queue_total"] = entry["queue_total"]
     for ident, entry in recent.items():
         queues[ident]["last_accepted_request"] = entry
     return list(queues.values())

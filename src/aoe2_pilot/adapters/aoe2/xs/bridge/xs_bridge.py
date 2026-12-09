@@ -35,6 +35,8 @@ RESOURCES = {"lumber_camp": {"wood"}, "mill": {"berries", "livestock", "hunt"}, 
 MAP_RESOURCES = frozenset().union(*RESOURCES.values())
 SOURCES = {"food": RESOURCES["mill"] | {"farm"}, "wood": {"wood"}, "gold": {"gold"}, "stone": {"stone"}}
 STOCK_BY_SOURCE = {kind: resource for resource, kinds in SOURCES.items() for kind in kinds}
+# The XS entity row stores mineral deposits in its two quantity slots.
+MINERAL_QUANTITY_FIELDS = {"gold": "wood", "stone": "food"}
 LABELS = {"wood": "W", "berries": "B", "livestock": "F", "hunt": "D", "worker": "V", "town_center": "T",
           "gold": "G", "stone": "S", "lumber_camp": "L", "mill": "M", "mining_camp": "C",
           "house": "H", "barracks": "A", "farm": "P", "scout": "E",
@@ -253,6 +255,9 @@ class Snapshot:
     military: dict = field(default_factory=dict)
     military_options: dict = field(default_factory=dict)
     rally_points: dict = field(default_factory=dict)
+    backend: str = "xs"
+    resource_positions: dict = field(default_factory=dict)
+    queued_units: dict = field(default_factory=dict)
 
     def records(self, kind):
         return {unit: value for unit, value in self.entities.items() if value["kind"] == kind}
@@ -405,7 +410,7 @@ def available_worker(unit, reassign):
 
 
 def auto_scouting(unit):
-    return unit["action"] == AUTO_SCOUT_ACTION or unit["order"] == AUTO_SCOUT_ORDER
+    return unit.get("scouting") is True or unit["action"] == AUTO_SCOUT_ACTION or unit["order"] == AUTO_SCOUT_ORDER
 
 
 class Collector:

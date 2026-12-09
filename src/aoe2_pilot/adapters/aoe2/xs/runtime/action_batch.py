@@ -84,14 +84,12 @@ def decision_actions(answer, *, allow_batch=False):
     return tuple(actions[:MAX_BATCH_ACTIONS]), tuple(actions[MAX_BATCH_ACTIONS:])
 
 
-def batch_dependencies(request, index, count):
+def batch_dependencies(request, index):
     name = require_decision_action(request)
     if name not in BATCH_ACTIONS:
         raise ValueError(f"动作 {name} 不能放在批次中，请单独提交可用动作。")
     if name == "production" and request.get("operation") == "cancel":
         raise ValueError("取消生产队列会操作游戏面板，请单独提交。")
-    if name == "camera" and index != count:
-        raise ValueError("camera 必须放在本轮排定动作的最后。请把需要新视野的动作留在待办。")
     dependencies = request.get("depends_on", [])
     if (not isinstance(dependencies, list)
             or any(type(step) is not int or not 1 <= step < index for step in dependencies)
@@ -142,7 +140,7 @@ def run_batch(actions, turn, execute, skipped, *, is_batch=True):
             results[index] = StepResult("not_attempted", boundary)
             continue
         try:
-            dependencies = batch_dependencies(request, index, len(actions)) if is_batch else ()
+            dependencies = batch_dependencies(request, index) if is_batch else ()
             if dependencies and request.get("queue") is True:
                 step = dependencies[0]
                 require_same_shift_worker(request, actions[step - 1], step)
@@ -170,7 +168,7 @@ def run_batch(actions, turn, execute, skipped, *, is_batch=True):
             continue
         outcome = execute(request, ident, ignored_dependencies=ignored) if ignored else execute(request, ident)
         results[index] = outcome
-        boundary = outcome.boundary
+        boundary = outcome.boundary or ("camera_requires_new_view" if request["action"] == "camera" else None)
     return results
 
 

@@ -33,9 +33,9 @@ def villager_queue_point(image):
 
 def cancellation_target(image, production):
     centers = production["centers"]
-    if (len(centers) == 1 and centers[0]["accepted_pending_birth_at_least"] == 1
-            and villager_queue_point(image) is not None):
-        return centers[0]["id"]
+    if len(centers) == 1 and centers[0]["accepted_pending_birth_at_least"] == 1:
+        if centers[0].get("observed_villager_queue") == 1 or villager_queue_point(image) is not None:
+            return centers[0]["id"]
     return None
 
 

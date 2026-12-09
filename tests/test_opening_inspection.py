@@ -216,14 +216,14 @@ class BatchPreviewTests(TestCase):
         self.assertEqual([farm["status"], gather["status"]], ["ready_to_attempt", "ready_to_attempt"])
         self.assertEqual(result["budget"]["estimated_cost_of_feasible_steps"], {"wood": 60})
 
-    def test_camera_must_be_last_and_actor_conflicts_only_block_dependencies(self):
+    def test_camera_defers_later_actions_and_actor_conflicts_remain_independent(self):
         move = dict(action="move", actors=[31], point=[30, 25])
         camera = dict(action="camera", target="T10")
         result = self.preview([camera, dict(move, depends_on=[1]), move])
         first, dependent, independent = result["actions"]
-        self.assertEqual(first["reason_code"], "invalid_batch_action")
-        self.assertEqual(dependent["status"], "dependency_unmet")
-        self.assertEqual(independent["status"], "ready_to_attempt")
+        self.assertTrue(first["requires_new_view_after"])
+        for later in (dependent, independent):
+            self.assertEqual((later["status"], later["reason_code"]), ("not_attempted", "camera_requires_new_view"))
         result = self.preview([move, dict(move, point=[30, 26]), camera])
         self.assertEqual(result["actions"][1]["reason_code"], "batch_actor_conflict")
         self.assertTrue(result["actions"][2]["requires_new_view_after"])

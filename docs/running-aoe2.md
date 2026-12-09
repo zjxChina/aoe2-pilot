@@ -50,6 +50,29 @@ aoe2-pilot audit runs/early-economy-first --task-mode
 
 该模组让关卡内的 AI 加载 XS。命令、观察请求和回传都在账号的 `profile` 目录。回传使用该 AI 的 `PromiDE.xsdat`，`prepare` 会保留其中已有的其他来源数据并报错。测完可在游戏模组管理器中关闭此模组。
 
+## 运行原版快速城堡时代
+
+使用与本机游戏版本匹配的 [AoE2Control](https://github.com/aoe2control/AoE2Control/releases)。先启动游戏和 AoE2Control，确认工具就绪。独立实机探针验证的版本为 AoE2Control 1.1.5 和游戏 `101.103.57257.0`（`#188329`）。
+
+```powershell
+aoe2-pilot install-aoe2control
+```
+
+这会把项目的镜头模块安装到 AoE2Control 的用户模块目录。打开 CONTROL 的 **MODULES**，启用 **Enabled**、**Agent Bridge** 和 **Player 1 → Agent Bridge**，并把 `aoe2_pilot_view` 分配给 Player 1。**Multithreading**、**Modules See Everything** 和 **Auto Move Camera** 应关闭，以取得玩家 1 的镜头与玩家视野。指令框线可通过 **Command Visualization** 关闭。[AoE2Control 设置](https://aoe2control.github.io/interface-options/)
+
+进入「游戏教程 → 高级技术 → 快速城堡时代」，关掉开场任务介绍，保持游戏在前台。配置模型密钥后启动运行器。
+
+```powershell
+aoe2-pilot run --backend aoe2control --map fast-castle --task-mode --output runs/fast-castle-first --confirm-offline-single-player
+aoe2-pilot audit runs/fast-castle-first --task-mode
+```
+
+这个入口通过命名管道连接蓝方，使用当前任务栏和教学提示，逐轮选择动作，结算用时和奖牌按游戏画面核对。它直接使用当前打开的关卡。`--profile` 和 `prepare` 属于 XS 入口。普通离线对局也可选 AoE2Control 并使用 `--feudal`、`--castle` 或 `--first-army`。
+
+当前接入派工、续建、建造、移动、停止、自动探路、生产、研发、镜头和生产建筑的地面集结点。地面集结点用 `set_rally` 的 `point` 设置，分别记录命令受理和新单位到达。采集可以在单位出生后另行指派。Shift 追加可用于采集和移动。追加建造、按资源对象设置集结点、直接读回集结点、跨运行恢复和精确交付点归因现阶段使用 XS。如果窗口标题匹配到多个窗口，可以用 `--window-handle` 指定游戏窗口。[Agent Bridge 接口文档](https://aoe2control.github.io/agent-bridge/)
+
+AoE2Control 的 `production` 训练可设置 `queue_total`，表示该类单位在己方队列中希望达到的待出生总数。例如有 1 名待出生村民，填 `queue_total: 2` 请求补到 2 名。用 `production_queues` 和后续实读核对队列。镜头或 Bridge 的观测暂时中断时，运行器在本局时间预算内重试读取，并在 `runner-diagnostics.log` 记录通道和错误。迷雾中只能读取位置的静态资源可用于回查，余量和当前可派工目标由新视野确认。
+
 ## 启动和查看结果
 
 实机运行默认向 DeepSeek 发送游戏截图。若当前 PowerShell 还没有 `DEEPSEEK_API_KEY`，可以先执行这一行，输入时终端会遮盖密钥。

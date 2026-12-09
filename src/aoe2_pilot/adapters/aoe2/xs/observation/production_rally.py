@@ -2,27 +2,38 @@
 
 from math import dist
 
-from ..actions.rally import production_building
+from ..actions.rally import production_building, rally_destinations
 from ..actions.unit_orders import ARRIVAL_RADIUS
-from ..bridge.xs_bridge import LABELS, MILITARY_UNITS, STOCK_BY_SOURCE
+from ..bridge.xs_bridge import LABELS, MILITARY_UNITS, RALLY_SET, STOCK_BY_SOURCE
 from .unit_birth import nearby_producer
 
 
 def production_rallies(snapshot, samples=(), commands=(), *, production=None):
+    control = snapshot.backend == "aoe2control"
     orders = {order["target"]: order for order in commands
-              if order["action"] == "set_rally" and order["game_s"] <= snapshot.game_s}
+              if order["action"] == "set_rally" and order["game_s"] <= snapshot.game_s
+              and (not control or order.get("code") == RALLY_SET)}
     pending = {row["id"]: row["accepted_pending_birth_at_least"]
                for row in (production or {}).get("centers", ())}
     rallies = []
-    for ident, point in sorted(snapshot.rally_points.items()):
-        building = snapshot.entities.get(ident, {})
-        if not production_building(building):
+    candidates = snapshot.entities if control else snapshot.rally_points
+    for ident in sorted(candidates):
+        destinations = rally_destinations(snapshot, ident)
+        if not destinations:
             continue
-        kind = building["kind"]
-        row = dict(id=ident, tag=f"{LABELS[kind]}{ident}", kind=kind, game_readback=point)
+        kind = snapshot.entities[ident]["kind"]
+        row = dict(id=ident, tag=f"{LABELS[kind]}{ident}", kind=kind, destination_fields=destinations)
+        point = snapshot.rally_points.get(ident)
         order = orders.get(ident)
+        if control:
+            row["readback_status"] = "unavailable"
+            if order is not None:
+                row["last_accepted_point"] = order["point"]
+        else:
+            row["game_readback"] = point
         if kind == "town_center":
-            row["new_villager_assignment"] = villager_rally_assignment(snapshot, point, order)
+            row["new_villager_assignment"] = (dict(action="unknown") if control
+                                              else villager_rally_assignment(snapshot, point, order))
             if production is not None:
                 row["accepted_pending_birth_at_least"] = pending.get(ident)
         if order is not None:
@@ -90,6 +101,9 @@ def recruits_at_rally(order, snapshot, history, commands):
                     matches = order["rally_target"] in (active.get("target"), active.get("secondary_target"))
                     state = "carrying_resource" if active.get(order.get("rally_resource"), 0) > 0 else "target_observed"
                 else:
+                    if (snapshot.backend == "aoe2control"
+                            and dist(unit["position"][:2], order["point"]) <= ARRIVAL_RADIUS):
+                        continue
                     matches = dist(active["position"][:2], order["point"]) <= ARRIVAL_RADIUS
                     state = "arrived"
                 if matches:
@@ -106,6 +120,11 @@ def rally_evidence(order, snapshot, samples, commands):
         return dict(state="rally_replaced")
     history = [sample for sample in samples if sample.game_s < snapshot.game_s]
     history.append(snapshot)
+    if snapshot.backend == "aoe2control":
+        if order.get("code") != RALLY_SET or "point" not in order:
+            return dict(state="rally_setting_unconfirmed")
+        return dict(state="rally_accepted_without_readback",
+                    new_units_at_rally=recruits_at_rally(order, snapshot, history, commands))
     reading = next((sample for sample in reversed(history)
                     if sample.game_s > order["game_s"] and ident in sample.rally_points), None)
     if reading is None or not production_building(snapshot.entities.get(ident, {})):

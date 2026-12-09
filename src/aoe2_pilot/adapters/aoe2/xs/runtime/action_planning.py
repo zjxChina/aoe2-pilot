@@ -44,6 +44,10 @@ def resolve_action(request, view, economy, samples, commands, sent, *, farm_fail
                                   farm_states=view.farm_states, camera_steps=view.look_options)
         if delegated:
             decision["site"] = resolved["site"]
+    if "queue_total" in game_request and feudal:
+        if observed.backend != "aoe2control":
+            raise ActionCheckError("backend_action_unavailable", "当前后端的 production 单次训练一名，请省略 queue_total。")
+        decision["queue_total"] = game_request["queue_total"]
     return decision, name, placements, construction
 
 

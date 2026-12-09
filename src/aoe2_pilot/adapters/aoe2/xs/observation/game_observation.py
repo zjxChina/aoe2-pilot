@@ -9,14 +9,14 @@ from PIL import ImageDraw
 from ..trials.build_evidence import DROP_OFFS, STOCKS, complete
 from ..actions.building_space import delivery_occupancy, finished_dropoffs, footprint_bounds, nearby_dropoffs
 from .farm_work import farm_assignments
-from ..bridge.xs_bridge import FEUDAL_BUILDINGS, LABELS, auto_scouting, idle
+from ..bridge.xs_bridge import FEUDAL_BUILDINGS, LABELS, MINERAL_QUANTITY_FIELDS, auto_scouting, idle
 
 
 COLORS = {"W": "#a9ee6a", "B": "#ff84bd", "F": "#fff1a0", "D": "#ff9966", "V": "#8ad7ff", "T": "#ffffff",
           "G": "#ffcf4a", "S": "#efefef", "L": "#90ffa0", "M": "#ffa4af", "C": "#ffee75",
           "H": "#eeeeff", "A": "#eac6ff", "P": "#d5ff68", "E": "#65ffc9"}
 RESOURCE_QUANTITY = {"wood": "wood", "berries": "food", "livestock": "food", "hunt": "food",
-                     "gold": "wood", "stone": "food"}
+                     **MINERAL_QUANTITY_FIELDS}
 FOOD_SEARCH_KINDS = ("berries", "livestock", "hunt")
 CAMERA_DELTAS = {"left": (-1, -1), "right": (1, 1), "up": (1, -1), "down": (-1, 1)}
 RECENT_CENTER_TILES = 2.5

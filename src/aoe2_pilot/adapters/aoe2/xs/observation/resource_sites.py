@@ -36,8 +36,8 @@ def site_targets(site, targets):
     return rows
 
 
-def site_recheck(view, site, commands, *, allow_idle_worker=False):
-    if site.get("resource_kind") == "wood" and (site.get("scout_action") or site.get("scout_state")):
+def site_recheck(view, site, commands, *, allow_idle_worker=True):
+    if site.get("scout_action") or site.get("scout_state"):
         return {key: site[key] for key in RESOURCE_RECOVERY_FIELDS if key != "camera_action" and key in site}
     state = site.get("state")
     checked_at = site.get("last_checked_game_s")
@@ -57,25 +57,31 @@ def site_recheck(view, site, commands, *, allow_idle_worker=False):
     return dict(scout_state="no_available_move") if checked_without_target else {}
 
 
-def update_wood_rechecks(view, wood, commands):
-    """Offer unit movement after checking a wood site and surface any current binding."""
+def update_resource_rechecks(view, report, commands):
+    """Use a unit to reveal a checked site when moving the camera did not reveal targets."""
     destination = (view.last_camera or {}).get("site_destination") or {}
     reference, tile = destination.get("site"), destination.get("tile")
-    reached_site = (isinstance(reference, str) and reference.rpartition("-")[0] in WOOD_SITE_PREFIXES
-                    and tile is not None and dist(view.snapshot.camera[:2], tile) <= SITE_REVIEW_TILES)
-    checked_site = referenced_site(wood["sites"], reference) if reached_site else None
-    bindable = []
-    for site in wood["sites"]:
-        if anchor := site.get("build_anchor"):
-            bindable.append(dict(site=site["site"], resource_id=anchor))
-            continue
-        centered = site is checked_site or site["state"] == "centered_without_confirmed_site"
-        if centered or site["state"] == "reviewed_no_current_target":
-            checked = dict(site, state="centered_without_confirmed_site") if centered else site
-            site.pop("camera_action", None)
-            site.update(site_recheck(view, checked, commands, allow_idle_worker=True))
-    if reached_site and bindable:
-        wood["bindable_sites"] = bindable
+    reached = isinstance(reference, str) and tile is not None and dist(view.snapshot.camera[:2], tile) <= SITE_REVIEW_TILES
+    for stock, row in report.items():
+        checked_site = referenced_site(row["sites"], reference) if reached else None
+        bindable = []
+        for site in row["sites"]:
+            if anchor := site.get("build_anchor"):
+                bindable.append(dict(site=site["site"], resource_id=anchor))
+                continue
+            if site.get("current_target_count") and stock != "wood":
+                continue
+            if site is checked_site:
+                site.update(state="centered_without_confirmed_site", last_checked_game_s=view.snapshot.game_s)
+            if site["state"] in ("centered_without_confirmed_site", "reviewed_no_current_target",
+                                 "previously_seen_no_current_target"):
+                recovery = site_recheck(view, site, commands)
+                if "camera_action" not in recovery:
+                    site.pop("camera_action", None)
+                site.update(recovery)
+        wood_reached = reached and stock == "wood" and reference.rpartition("-")[0] in WOOD_SITE_PREFIXES
+        if (checked_site or wood_reached) and bindable:
+            row["bindable_sites"] = bindable
 
 
 def inspect_site(request, view, context, commands):
@@ -101,7 +107,7 @@ def inspect_site(request, view, context, commands):
         rows = site_targets(site, view.targets)
         known = {key: site[key] for key in ("site", "tile", "resource_kind", "build_anchor", "known_resources",
                                            "state", "last_seen_remaining", "last_seen_game_s", "sighting_game_s",
-                                           "last_checked_game_s") if key in site}
+                                           "last_checked_game_s", "position_only_resources") if key in site}
         destinations = nearby_dropoffs(site["tile"], dropoffs, occupied)[:3]
         if site.get("worker_ids"):
             work = [site]

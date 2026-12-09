@@ -35,7 +35,7 @@ from .production_rally import production_rallies
 from .resource_ledger import food_budget, planned_building_budget, resource_comparison, resource_ledger
 from .resource_report import dropoff_comparisons, dropoff_focus, mining_survey_feedback, referenced_site
 from .resource_report import resource_report, scout_site_view
-from .resource_sites import update_wood_rechecks
+from .resource_sites import update_resource_rechecks
 from .pending_item import OPEN_STATUSES, keep_food_recovery_work, pending_item_view, pending_sites
 from .staffing_balance import staffing_balance_context, villager_job_options
 from .task_build_feedback import attach_build_feedback
@@ -263,12 +263,13 @@ def describe_feudal_turn(view, samples, commands, action_failures, previous_work
         allocation["work_areas"] = summarize_work_areas(work_areas)
     reports = resource_report(observed, samples, view.targets.keys(), descriptions, food, farm_targets,
                               work_areas, look_options)
-    update_wood_rechecks(view, reports["wood"], commands)
+    update_resource_rechecks(view, reports, commands)
     if berry_review := food.get("scout_berry_review"):
         site = referenced_site(reports["food"]["sites"], berry_review["site"])
         if site:
             berry_review["site"] = site["site"]
-        if berry_review["state"] == "no_current_target" and (scouting := scout_site_view(view, berry_review["tile"], commands)):
+        if berry_review["state"] == "no_current_target" and (
+                scouting := scout_site_view(view, berry_review["tile"], commands, allow_idle_worker=True)):
             berry_review.update(scouting)
             if site and not site["current_target_count"]:
                 site.update(scouting)
@@ -399,7 +400,7 @@ def prepare_opening_prompt(view, context, evidence, commands, previous_error, *,
                            and (target := item.get("planned_villager_target")) is not None), default=None)
 
     profile, panel = decision_tasks(task_profile, pending_items, task_panel)
-    progress = task_progress(profile, observed, samples, panel=panel) if profile is not None else None
+    progress = task_progress(profile, observed, samples, panel=panel, jobs=view.worker_jobs) if profile is not None else None
     attach_build_feedback(profile, progress, build_feedback, view, context, samples)
     stockpile_targets = task_stockpile_targets(progress) if progress is not None else None
     resource_stats = visible_resource_stats(observed, capture_size)

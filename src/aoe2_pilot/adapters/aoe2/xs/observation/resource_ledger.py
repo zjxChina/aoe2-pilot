@@ -95,16 +95,24 @@ def resource_ledger(snapshot, samples, commands, *, window_game_s=LEDGER_GAME_SE
         resources, code = DEBITS[action]
         category = f"build_{command['building']}" if action == "build" else action
         pair = pairs.get(second)
+        units = 1
         if action == "train_military":
             receipt_observation = pair[1] if pair is not None else snapshot
             expected = command.get("training_cost", receipt_observation.military_options.get(command["unit"], {}).get("cost", {}))
+            if "queue_total" in command:
+                queue = (receipt_observation.receipt or {}).get("training_queue", {})
+                left, right = queue.get("pending_before"), queue.get("pending_after")
+                units = right - left if left is not None and right is not None else 0
+                if units > command["queue_total"]:
+                    units = 0
         else:
             expected = command.get("research_cost", {}) if action == "research" else None
         for resource in resources:
             amount = expected.get(resource, 0) if expected is not None else None
             if amount is not None and amount <= 0:
                 continue
-            paid = observed_debit(command, pair, resource, code, amount)
+            total = amount * units if amount is not None else None
+            paid = observed_debit(command, pair, resource, code, total) if units > 0 else None
             if paid is None:
                 unconfirmed[resource][category] += 1
             else:
