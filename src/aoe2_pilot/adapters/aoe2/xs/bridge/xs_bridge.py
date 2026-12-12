@@ -136,7 +136,10 @@ def encode(token, sequence=0, verb=0, target=-1, actors=(), point=None, *, tech_
         payload[0] = unit_id
     elif unit_id is not None:
         raise ValueError("Unit type IDs are reserved for military training")
-    if verb in QUEUE_VERBS.values():
+    if verb == QUEUE_GATHER and len(ids) > 1:
+        if type(foundation_id) is not int or foundation_id != -1 or target < 0:
+            raise ValueError("Group queued gather requires existing resource jobs and a valid destination")
+    elif verb in QUEUE_VERBS.values():
         if (len(ids) != 1 or type(foundation_id) is not int or foundation_id < -1 or foundation_id == 0
                 or verb == QUEUE_GATHER and target < 0 or verb == QUEUE_BUILD and (target < 0 or point is None)):
             raise ValueError("Queued actions require one worker, a valid destination and a checked queue predecessor")

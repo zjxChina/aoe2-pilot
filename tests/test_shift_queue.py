@@ -7,7 +7,7 @@ from unittest.mock import Mock
 from aoe2_pilot.adapters.aoe2.xs.actions.action_feedback import ActionCheckError, action_feedback_entry
 from aoe2_pilot.adapters.aoe2.xs.actions.action_preflight import check_batch_conflicts, validate_action
 from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
-from aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch import acknowledged_command
+from aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch import acknowledged_command, command_from
 from aoe2_pilot.adapters.aoe2.xs.actions.unit_orders import parse_unit_order, worker_stop_result
 from aoe2_pilot.adapters.aoe2.xs.bridge.xs_bridge import (
     END, MAGIC, PACKET, QUEUE_BUILD, QUEUE_GATHER, QUEUE_GATHER_ATTEMPTED, QUEUE_WORKER_MOVE,
@@ -52,6 +52,57 @@ class ShiftQueueTests(TestCase):
             self.assertIn('"target":你已选定的本轮可采资源编号,"queue":true,"depends_on":[1]', instructions)
             self.assertIn("资源建筑完工后，建造者通常会自行采集附近对应资源。", instructions)
             self.assertIn("queued_gather_requests", instructions)
+            self.assertIn("省略 depends_on 和 reassign，可单独提交或放进批次", instructions)
+
+    def test_appends_berries_after_each_selected_workers_current_source(self):
+        sheep, berries = entity(40, "livestock", food=30), entity(41, "berries", food=90)
+        workers = [entity(actor, target=40, action=609) for actor in (11, 12)]
+        observed = sample(50, *workers, sheep, berries)
+        # A focused destination read need not include the original sheep.
+        current = sample(51, *workers, berries)
+        request = dict(action="gather", actors=[11, 12], target="B41", queue=True)
+        self.assertEqual(decision_actions(request, allow_batch=True), ((request,), ()))
+        execute = Mock(return_value=StepResult("accepted"))
+        run_batch([request], 8, execute, Mock())
+        execute.assert_called_once_with(request, "8.1")
+
+        decision = parse_decision(request, observed.entities, feudal=True, map_actions=True)
+        decision["action_id"] = "8.1"
+        self.assertIsNone(check_batch_conflicts(decision, []))
+        verb = command_from(decision, observed, current)
+        self.assertEqual(decision["queue_after_targets"], {"11": 40, "12": 40})
+        self.assertEqual(PACKET.unpack(encode_command(42, 1, verb, decision)),
+                         (MAGIC, 42, 1, QUEUE_GATHER, 41, 2, 11, 12, -1, -1, -1, -1, END))
+        receipt = dict(sequence=1, verb=verb, target=41, code=QUEUE_GATHER_ATTEMPTED, game_s=51)
+        command, result = acknowledged_command(decision, replace(current, receipt=receipt), 8, [])
+        feedback = action_feedback_entry(8, "frame-8", observed, request, action_facts, action_id="8.1", **result)
+        self.assertEqual([row["queue_after_target"] for row in recent_worker_queue_requests(current, [command])], [40, 40])
+        pending = observed_action_feedback(SimpleNamespace(snapshot=current), None, [command], [feedback])[0]
+        self.assertNotIn("observed_effect", pending)
+        resumed = sample(60, *(dict(worker, target=41) for worker in workers), berries)
+        effect = observed_action_feedback(SimpleNamespace(snapshot=resumed), None, [command], [feedback])[0]
+        self.assertEqual(effect["observed_effect"]["workers_matching_target"], [11, 12])
+
+    def test_existing_gather_append_rechecks_the_source_and_deduplicates_requests(self):
+        sheep, berries = entity(40, "livestock", food=25), entity(41, "berries", food=90)
+        shepherd = entity(11, target=40, action=609)
+        observed = sample(50, shepherd, sheep, berries)
+        request = dict(action="gather", actors=[11], target="B41", queue=True)
+        decision = parse_decision(request, observed.entities, feudal=True, map_actions=True)
+        queued = dict(decision, queue_after_targets={"11": 40}, game_s=50, action_id="7.1")
+        cases = (
+            (sample(51, self.worker, sheep, berries), [], "queue_current_work_changed"),
+            (sample(51, shepherd, dict(sheep, food=0), berries), [], "queue_current_work_changed"),
+            (sample(51, shepherd, sheep, berries), [queued], "gather_already_queued"),
+        )
+        for current, orders, reason in cases:
+            with self.subTest(reason=reason):
+                with self.assertRaises(ActionCheckError) as error:
+                    command_from(decision.copy(), observed, current, commands=orders)
+                self.assertEqual(error.exception.reason_code, reason)
+        with self.assertRaises(ActionCheckError) as error:
+            command_from(decision, sample(50, self.worker, sheep, berries), observed)
+        self.assertEqual(error.exception.reason_code, "queue_current_work_unconfirmed")
 
     def test_valid_construction_queues_using_its_foundation_and_keeps_one_actor(self):
         verb, _ = self.preflight(self.current)

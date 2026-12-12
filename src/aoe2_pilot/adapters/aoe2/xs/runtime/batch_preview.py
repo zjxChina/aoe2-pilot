@@ -117,7 +117,7 @@ def batch_preview(request, view, context, samples, commands, *, turn, site_revie
                                    message="实际追加前需看到关联的施工地基，再核对后续执行条件。")
             row["resolved"] = {key: decision[key] for key in (
                 "action", "actors", "target", "building", "point", "site", "resource", "resource_id", "unit", "technology",
-                "queue_total",
+                "queue", "queue_after_targets", "queue_total",
             ) if key in decision and decision[key] not in (None, [])}
             if row["shortfall_against_projected_stock"]:
                 raise ActionCheckError("projected_budget_shortfall", "扣除本批前项预计支出后，当前库存无法覆盖此项。")

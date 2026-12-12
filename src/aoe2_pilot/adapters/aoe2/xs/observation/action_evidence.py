@@ -41,7 +41,8 @@ def action_records(commands, feedback, reasons=(), *, limit=6, linked=(), constr
         key = ("action", action_id) if action_id else ("sequence", sequence) if sequence is not None else ("turn", turn)
         row = {key: order[key] for key in ("turn", "sequence", "action_id", "game_s", "action", "target", "actors",
                                           "resource", "resource_id", "building", "point", "site", "site_advice",
-                                          "technology", "work_reassignment", "unit", "queue", "queue_after", "queue_foundation_id",
+                                          "technology", "work_reassignment", "unit", "queue", "queue_after",
+                                          "queue_after_targets", "queue_foundation_id",
                                           "rally_target", "production_kind", "production_order")
                if key in order and order[key] not in (None, [])}
         row.update(action_outcome(order))
@@ -77,7 +78,8 @@ def action_records(commands, feedback, reasons=(), *, limit=6, linked=(), constr
             row["target"] = target
         params = entry.get("applied_parameters") or entry.get("requested_parameters", {})
         row.update({field: params[field] for field in ("actors", "actor", "resource", "resource_id", "building", "point", "site",
-                                                       "direction", "technology", "unit", "queue", "queue_after", "queue_foundation_id",
+                                                       "direction", "technology", "unit", "queue", "queue_after",
+                                                       "queue_after_targets", "queue_foundation_id",
                                                        "rally_target", "production_kind", "production_order", "operation", "item")
                     if field in params and params[field] not in (None, [])})
         if entry["receipt_status"] != "accepted" and "message" in entry:
@@ -87,7 +89,8 @@ def action_records(commands, feedback, reasons=(), *, limit=6, linked=(), constr
         details = entry.get("details") or {}
         if last_seen := details.get("last_seen_resource"):
             row["last_seen_resource"] = last_seen
-        for key in ("farm_options", "resource_options", "castle_buildings", "farm", "worker", "conflicting_build",
+        for key in ("farm_options", "resource_options", "castle_buildings", "farm", "worker",
+                    "already_targeted", "already_queued", "current_target", "conflicting_build",
                     "existing_markets", "market_trade_supported", "passage_gaps", "reduced_access",
                     "footprint_blockers", "town_center_spacing", "redundant_dropoff", "same_area_candidate", "site_alternative",
                     "max_actions", "unsent_actions",

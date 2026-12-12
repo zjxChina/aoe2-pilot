@@ -493,9 +493,6 @@ void openingRead() {
     if (verb == 1 || verb == 5 || verb == openingQueueGather) {
         bool queued = (verb == openingQueueGather);
         bool farm = (xsDoesUnitExist(target) && xsGetUnitObjectId(target) == openingFarm);
-        if (queued && count != 1) {
-            return;
-        }
         if (farm && (count != 1 || openingFarmTarget(target) == false)) {
             lastCode = 14;
             return;
@@ -503,11 +500,12 @@ void openingRead() {
         if (farm == false && (count < 1 || count > 6 || openingResource(target) == false)) {
             return;
         }
+        int foundation = -1;
+        if (queued && count == 1) { foundation = xsArrayGetInt(requested, 1); }
         xsArrayResizeInt(selected, count);
         for (j = 0; < count) {
             int actor = xsArrayGetInt(requested, j);
             if (queued) {
-                int foundation = xsArrayGetInt(requested, 1);
                 if (openingQueuedWorker(actor, foundation) == false) {
                     lastCode = 19;
                     return;

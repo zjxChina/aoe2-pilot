@@ -7,11 +7,11 @@ from ..observation.farm_work import validate_farm_gather
 from ..trials.feudal_goal import REJECTIONS as RESEARCH_REJECTIONS
 from ..observation.game_observation import RESOURCE_QUANTITY, mark_site
 from ..observation.production import town_center_targets, training_conditions
-from ..observation.work_continuity import accepted_reassignment
+from ..observation.work_continuity import accepted_reassignment, recent_worker_queue_requests
 from .action_feedback import ActionCheckError
 from .economic_research import validate_economic_research
 from .map_action_checks import REJECTIONS, check_villager_travel, require_available_worker
-from .worker_queue import bind_worker_queue
+from .worker_queue import bind_current_gather, bind_worker_queue
 from ..trials.records import append
 from ..bridge.transport import publish
 from ..bridge.xs_bridge import ACCEPTED_CODES, MAP_RESOURCES, command_verb, encode_command, receipt_matches
@@ -68,7 +68,7 @@ def record_action_failure(failures, log, turn, game_s, decision, status, reason,
     append(log, dict(turn=turn, event="action_failure", **failure))
 
 
-def command_from(decision, observed, current, *, queue_predecessor=None):
+def command_from(decision, observed, current, *, queue_predecessor=None, commands=()):
     if decision["action"] == "observe":
         return None
     target = current.entities.get(decision["target"])
@@ -114,8 +114,12 @@ def command_from(decision, observed, current, *, queue_predecessor=None):
     if target["kind"] == "farm":
         validate_farm_gather(target["id"], decision["actors"], current, observed)
     if decision.get("queue"):
-        origin = bind_worker_queue(decision, current, queue_predecessor)
-        check_villager_travel(decision, current, target["position"], start=origin)
+        if queue_predecessor is None:
+            origins = bind_current_gather(decision, observed, current, recent_worker_queue_requests(current, commands))
+            check_villager_travel(decision, current, target["position"], starts=origins)
+        else:
+            origin = bind_worker_queue(decision, current, queue_predecessor)
+            check_villager_travel(decision, current, target["position"], start=origin)
         return command_verb("gather", queue=True)
     reassign = decision.get("reassign", False)
     for actor in decision["actors"]:

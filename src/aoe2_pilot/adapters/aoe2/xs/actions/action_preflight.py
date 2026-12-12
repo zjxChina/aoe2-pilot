@@ -21,7 +21,7 @@ from ..trials.task_mode import task_progress, task_training_progress, upgrade_fo
 def check_batch_conflicts(decision, sent, *, depends_on=()):
     actors = set(decision["actors"])
     predecessor = None
-    if decision.get("queue"):
+    if decision.get("queue") and (depends_on or decision["action"] != "gather"):
         related = [order for order in sent if actors.issubset(order["actors"])]
         predecessor = next((order for order in reversed(related) if order["action"] in QUEUE_PREDECESSORS
                             and (order.get("action_id") in depends_on or order.get("farm_group_id") in depends_on)), None)
@@ -146,7 +146,7 @@ def check_action_snapshot(decision, view, current, *, samples=(), placements=(),
         validate = partial(map_command, decision, observed, size=view.capture_size, samples=samples,
                            placements=placements, queue_predecessor=queue_predecessor)
     else:
-        validate = partial(command_from, decision, observed, queue_predecessor=queue_predecessor)
+        validate = partial(command_from, decision, observed, queue_predecessor=queue_predecessor, commands=commands)
     try:
         if decision["action"] == "build" and "source_ids" in decision.get("site_grounding", {}):
             recheck_build_binding(decision, current, view.capture_size)

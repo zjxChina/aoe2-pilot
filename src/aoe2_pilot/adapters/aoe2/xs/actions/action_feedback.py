@@ -7,7 +7,7 @@ TRACKED_ACTIONS = ("train", "cancel_villager", "gather", "assign_farm", "build",
                    "train_military", "move", "worker_move", "stop", "bring_livestock", "rally_army", "set_rally", "production")
 ACTION_PARAMETERS = ("actors", "actor", "resource", "resource_id", "building", "point", "site", "direction",
                      "reassign", "training_intent", "additional_market_purpose", "unbound_purpose",
-                     "technology", "research_cost", "depends_on", "queue", "queue_after", "queue_foundation_id",
+                     "technology", "research_cost", "depends_on", "queue", "queue_after", "queue_after_targets", "queue_foundation_id",
                      "unit", "training_cost", "rally_target", "production_kind", "operation", "item", "production_order",
                      "queue_total")
 

@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 
 from ..actions.action_feedback import ActionCheckError, action_outcome
-from ..actions.action_protocol import action_id, require_decision_action
+from ..actions.action_protocol import action_id, appends_to_current_gather, require_decision_action
 from ..actions.unit_orders import UNIT_ACTIONS
 
 
@@ -66,8 +66,8 @@ def run_farm_group(request, group_id, limit, execute):
 def decision_actions(answer, *, allow_batch=False):
     """Split a decision into this turn's actions and proposals beyond its budget."""
     action = require_decision_action(answer)
-    if "queue" in answer:
-        raise ValueError("queue:true 应写在批次中追加的村民动作上。")
+    if "queue" in answer and not (allow_batch and appends_to_current_gather(answer)):
+        raise ValueError("queue:true 可单独给正在采集的村民追加 gather，或在批次中接在前序村民动作后。")
     if action != "batch":
         if "depends_on" in answer:
             raise ValueError("depends_on 只能用于批次内的动作。")
@@ -97,7 +97,7 @@ def batch_dependencies(request, index):
         raise ValueError("depends_on 必须是本批前序动作的不重复序号列表，从 1 开始。")
     if "queue" in request and (name not in ("move", "worker_move", "gather", "build") or type(request["queue"]) is not bool):
         raise ValueError("村民移动、采集和建造可用布尔值 queue 来追加游戏内指令。")
-    if request.get("queue") and len(dependencies) != 1:
+    if request.get("queue") and len(dependencies) != 1 and not appends_to_current_gather(request):
         raise ValueError("追加动作须用 depends_on 指定本批同一村民的前一项安排。")
     return dependencies
 

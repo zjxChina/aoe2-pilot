@@ -107,6 +107,8 @@ def recent_worker_queue_requests(snapshot, commands):
                      if key in order and order[key] != -1}
             if resource := order.get("resource"):
                 entry["resource"] = resource
+            if (source := order.get("queue_after_targets", {}).get(str(actor))) is not None:
+                entry["queue_after_target"] = source
             requests.append(dict(entry, actor=actor, requested_game_s=order["game_s"]))
     return list(reversed(requests))
 

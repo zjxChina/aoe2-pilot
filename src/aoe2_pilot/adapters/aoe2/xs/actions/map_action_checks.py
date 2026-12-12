@@ -51,11 +51,13 @@ def require_available_worker(actor, observed, current, reassign):
                                details={"worker": {"id": actor, "state": state, "game_s": snapshot.game_s}})
 
 
-def check_villager_travel(decision, snapshot, point, *, start=None):
+def check_villager_travel(decision, snapshot, point, *, start=None, starts=None):
     if decision.get("allow_long_travel") is True:
         return
-    travel = {worker: round(dist((start if start is not None else snapshot.entities[worker]["position"])[:2], point[:2]), 1)
-              for worker in decision["actors"]}
+    if starts is None:
+        starts = {worker: start if start is not None else snapshot.entities[worker]["position"]
+                  for worker in decision["actors"]}
+    travel = {worker: round(dist(origin[:2], point[:2]), 1) for worker, origin in starts.items()}
     distant = {worker: tiles for worker, tiles in travel.items() if tiles > LOCAL_VILLAGER_TRAVEL_TILES}
     if distant:
         body = "、".join(f"{worker} 距目标 {tiles:g} 格" for worker, tiles in distant.items())

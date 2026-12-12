@@ -52,6 +52,10 @@ def action_id(turn, index):
     return f"{turn}.{index}"
 
 
+def appends_to_current_gather(request):
+    return request.get("action") == "gather" and request.get("queue") is True and "depends_on" not in request
+
+
 def map_point(answer):
     point = answer.get("point")
     if not isinstance(point, list) or len(point) != 2 or any(
@@ -135,10 +139,14 @@ def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_s
     queued = answer.get("queue") is True
     if queued:
         actors = answer.get("actors")
-        if (not feudal or action not in ("gather", "build") or not isinstance(actors, list) or len(actors) != 1
+        existing_gather = appends_to_current_gather(answer)
+        if (not feudal or action not in ("gather", "build") or not isinstance(actors, list) or not actors
+                or (not existing_gather and len(actors) != 1)
                 or answer.get("reassign") is True):
             code = "invalid_queue_gather" if action == "gather" else "invalid_worker_queue"
-            raise ActionCheckError(code, "追加动作须指定一名村民并省略 reassign。")
+            message = ("给当前采集追加工作时请指定村民并省略 reassign。" if existing_gather
+                       else "追加本批动作须指定一名村民并省略 reassign。")
+            raise ActionCheckError(code, message)
     if action == "observe":
         return dict(action=action)
     if map_actions and action == "camera" and "direction" in answer:
@@ -299,7 +307,7 @@ def parse_decision(answer, targets, *, map_actions=False, feudal=False, survey_s
         if len(actors) > MAX_GATHER_ACTORS:
             if not feudal or not decision.get("reassign"):
                 message = f"单条派工最多发送 {MAX_GATHER_ACTORS} 人，请拆成多条。"
-                if feudal:
+                if feudal and not queued:
                     message += "要提交更大的整组改派，请显式指定 reassign:true。"
                 raise ActionCheckError("gather_actor_limit", message)
             if any(actor not in targets or not available_worker(targets[actor], reassign=True) for actor in actors):
