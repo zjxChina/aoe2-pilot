@@ -36,7 +36,20 @@ class ModelImage:
 class ModelError(RuntimeError):
     """A recognised model/transport failure with a stable code for the report."""
 
-    def __init__(self, code: str, detail: str = "") -> None:
+    def __init__(self, code: str, detail: str = "", *, stage: str | None = None) -> None:
         self.code = code
         self.detail = detail
+        self.stage = stage
         super().__init__(f"{code}: {detail}" if detail else code)
+
+
+def require_decision_action(answer):
+    """Read the action field shared by model decisions and tool requests."""
+    if not isinstance(answer, dict):
+        raise ValueError("Expected one JSON object")
+    if "action" not in answer:
+        raise ValueError('missing_action: 决策 JSON 顶层缺少必填字段 "action"，请填写本轮选定的动作名和对应参数。')
+    action = answer["action"]
+    if not isinstance(action, str) or not action.strip():
+        raise ValueError('invalid_action: "action" 必须是本轮可用动作的名称。')
+    return action

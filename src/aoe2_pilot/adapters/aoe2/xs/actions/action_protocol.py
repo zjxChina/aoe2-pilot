@@ -1,5 +1,7 @@
 """Parse model decisions against the current AoE2 observation."""
 
+from aoe2_pilot.core.model import require_decision_action
+
 from ..bridge.xs_bridge import BUILDINGS, ECONOMIC_TECHS, FEUDAL_BUILDINGS, LABELS, MAP_RESOURCES, MAX_GATHER_ACTORS
 from ..bridge.xs_bridge import RESOURCES, STOCK_BY_SOURCE, available_worker, idle
 from ..observation.farm_work import require_open_farm
@@ -35,17 +37,6 @@ def entity_reference(value, targets):
     if row and value == f"{LABELS.get(row['kind'])}{ident}":
         return ident
     return None
-
-
-def require_decision_action(answer):
-    if not isinstance(answer, dict):
-        raise ValueError("Expected one JSON object")
-    if "action" not in answer:
-        raise ValueError('missing_action: 决策 JSON 顶层缺少必填字段 "action"，请填写本轮选定的动作名和对应参数。')
-    action = answer["action"]
-    if not isinstance(action, str) or not action.strip():
-        raise ValueError('invalid_action: "action" 必须是本轮可用动作的名称。')
-    return action
 
 
 def action_id(turn, index):

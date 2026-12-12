@@ -11,7 +11,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
-from aoe2_pilot.core.model import ModelError
+from aoe2_pilot.core.model import ModelError, require_decision_action
 from .pricing import estimate_cost
 
 
@@ -97,23 +97,50 @@ class OpenAICompatibleModel:
         if self._api_key:
             request.add_unredirected_header("Authorization", f"Bearer {self._api_key}")
         error_code = None
-        usage = {}
+        usage, diagnostics = {}, {}
         requested_at = datetime.now(timezone.utc)
+        stage = "response_read"
         try:
             answer = self._read(request, deadline)
+            diagnostics["response_bytes"] = len(answer)
+            stage = "response_json"
             response = json.loads(answer)
             if isinstance(response, dict):
                 usage = token_usage(response)
+            stage = "selection"
             choice = response["choices"][0]
-            if choice.get("finish_reason") == "length":
+            finish = choice.get("finish_reason")
+            if finish in ("stop", "length", "content_filter", "tool_calls", "function_call"):
+                diagnostics["finish_reason"] = finish
+            elif finish is not None:
+                diagnostics["finish_reason"] = "other"
+            if finish == "length":
                 raise ModelError("max_tokens", "The model cut off the decision")
-            decision = json.loads(choice["message"]["content"])
+            stage = "decision_content"
+            content_text = choice["message"]["content"]
+            if not isinstance(content_text, str):
+                raise ValueError("Decision must contain text")
+            diagnostics["content_characters"] = len(content_text)
+            if not content_text.strip():
+                raise ValueError("Decision content is empty")
+            stage = "decision_json"
+            decision = json.loads(content_text)
+            stage = "decision_type"
             if not isinstance(decision, dict):
                 raise ValueError("Decision must be an object")
+            stage = "decision_action"
+            require_decision_action(decision)
             return decision
-        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError) as error:
             error_code = "invalid_json"
-            raise ModelError("invalid_json", "The model returned no usable JSON object") from None
+            diagnostics["error_stage"] = stage
+            if isinstance(error, json.JSONDecodeError):
+                diagnostics["json_error"] = dict(line=error.lineno, column=error.colno, position=error.pos)
+                if stage == "decision_json":
+                    excerpt = content_text[max(0, error.pos - 48):error.pos + 48]
+                    diagnostics["json_structure"] = "".join(char if char in '{}[]:," \t\r\n' else "·" for char in excerpt)
+            detail = str(error) if stage == "decision_action" else f"The model returned no usable JSON object ({stage})"
+            raise ModelError("invalid_json", detail, stage=stage) from None
         except ModelError as error:
             error_code = error.code
             raise
@@ -124,7 +151,7 @@ class OpenAICompatibleModel:
                                   system_characters=len(system), dynamic_characters=len(prompt),
                                   usage=usage, error_code=error_code,
                                   estimated_cost=estimate_cost(urlsplit(self.endpoint).hostname, self.model,
-                                                               usage, requested_at)))
+                                                               usage, requested_at), **diagnostics))
 
     @staticmethod
     def _read(request, deadline):

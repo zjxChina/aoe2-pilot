@@ -597,6 +597,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
             model_budget = min(args.model_seconds, deadline - requested - 2)
             if model_budget <= 0:
                 break
+            requests.start_turn()
             answer = None
             try:
                 images = (ModelImage("arena.png", "image/png", raw_image),

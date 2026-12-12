@@ -14,6 +14,7 @@ from urllib.error import HTTPError, URLError
 from aoe2_pilot.adapters.aoe2.xs.runtime.cli import main
 from aoe2_pilot.adapters.aoe2.xs.bridge.xs_bridge import prepare
 from aoe2_pilot.adapters.aoe2.xs.runtime.runner import run
+from aoe2_pilot.adapters.aoe2.xs.runtime.model_requests import ModelRequestBudget
 from aoe2_pilot.adapters.aoe2.xs.trials.records import append, model_usage_summary
 from aoe2_pilot.core.model import ModelError, ModelImage
 from aoe2_pilot.providers import create_model
@@ -104,7 +105,59 @@ class DeepSeekTests(unittest.TestCase):
         self.assertIsNotNone(datetime.fromisoformat(reported[0]["requested_at"]).utcoffset())
         self.assertEqual(reported[0]["estimated_cost"]["currency"], "CNY")
         self.assertEqual(reported[1]["error_code"], "invalid_json")
+        self.assertEqual(reported[1]["error_stage"], "decision_type")
         self.assertEqual(reported[1]["usage"], {k: v for k, v in usage.items() if type(v) is int})
+
+    def test_format_recovery_logs_the_stage_and_redacts_the_reply(self):
+        report = []
+        invalid = '{"action":"test-key", "private": <invalid>}'
+        budget = ModelRequestBudget(self.model, 3)
+        with patch(_OPEN, side_effect=[completion(invalid), completion('{"action":"observe"}'),
+                                       completion('[]')]) as send:
+            decision = budget.ask(images=(), prompt="choose", timeout_seconds=5, record_usage=report.append)
+            with self.assertRaises(ModelError):
+                budget.ask(images=(), prompt="choose again", timeout_seconds=5, record_usage=report.append)
+        self.assertEqual(decision, {"action": "observe"})
+        self.assertEqual(budget.attempted, 3)
+        self.assertEqual([row["event"] for row in report],
+                         ["model_usage", "model_format_retry", "model_usage", "model_usage"])
+        self.assertEqual(report[0]["error_stage"], "decision_json")
+        self.assertEqual(report[0]["finish_reason"], "stop")
+        self.assertEqual(report[0]["json_error"]["position"], invalid.index("<"))
+        self.assertNotIn("test-key", json.dumps(report))
+        retry = json.loads(send.call_args_list[1].args[0].data)["messages"][1]["content"][0]["text"]
+        self.assertIn("请重新提交一个完整 JSON 对象", retry)
+
+        budget = ModelRequestBudget(self.model, 2)
+        with patch(_OPEN, return_value=io.BytesIO(b'{"choices":[]}')) as send:
+            with self.assertRaises(ModelError) as envelope:
+                budget.ask(images=(), prompt="choose", timeout_seconds=5)
+        self.assertEqual(envelope.exception.stage, "selection")
+        send.assert_called_once()
+
+    def test_format_recovery_includes_invalid_top_level_actions(self):
+        valid = '{"action":"observe"}'
+        invalid = ('{"actions":[{"action":"gather"}]}', '{"action":null,"actions":[{"action":"gather"}]}',
+                   '{"action":"   "}', '{"action":1}', '{"action":["observe"]}')
+        for reply in invalid:
+            with self.subTest(reply=reply):
+                events = []
+                budget = ModelRequestBudget(self.model, 2)
+                with patch(_OPEN, side_effect=[completion(reply), completion(valid)]) as send:
+                    result = budget.ask(images=(), prompt="choose", timeout_seconds=5, record_usage=events.append)
+                self.assertEqual(result, {"action": "observe"})
+                self.assertEqual(send.call_count, 2)
+                self.assertEqual(events[0]["error_stage"], "decision_action")
+                self.assertEqual(events[1]["event"], "model_format_retry")
+                self.assertEqual(events[1]["error_stage"], "decision_action")
+                self.assertTrue(budget.exhausted)
+
+        for limit, seconds in ((1, 5), (2, 1)):
+            budget = ModelRequestBudget(self.model, limit)
+            with patch(_OPEN, return_value=completion('{"action":null}')) as send:
+                with self.assertRaisesRegex(ModelError, "invalid_action"):
+                    budget.ask(images=(), prompt="choose", timeout_seconds=seconds)
+            send.assert_called_once()
 
     def test_cost_estimate_follows_beijing_hours_and_currency(self):
         usage = dict(prompt_cache_hit_tokens=10000, prompt_cache_miss_tokens=20000, completion_tokens=1000)
