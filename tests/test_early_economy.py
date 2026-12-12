@@ -19,6 +19,7 @@ from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import WORK_ACTIONS_GUI
 from aoe2_pilot.adapters.aoe2.xs.bridge.xs_bridge import PACKET, command_verb
 from aoe2_pilot.adapters.aoe2.xs.observation.production import town_center_production
 from aoe2_pilot.adapters.aoe2.xs.observation.prompt_context import DROPOFF_COMPARISON_GUIDE, GAME_ACTIONS_GUIDE
+from aoe2_pilot.adapters.aoe2.xs.observation.task_build_feedback import attach_build_feedback
 from aoe2_pilot.adapters.aoe2.xs.observation.task_observation import (
     read_task_panel, task_green_strikes, task_instructions, task_turn_context,
 )
@@ -27,10 +28,11 @@ from aoe2_pilot.adapters.aoe2.xs.observation.task_result import (
 )
 from aoe2_pilot.adapters.aoe2.xs.runtime.runner import play
 from aoe2_pilot.adapters.aoe2.xs.trials.early_economy import EARLY_ECONOMY, evaluate_early_economy, lesson_progress
+from aoe2_pilot.adapters.aoe2.xs.trials.fast_castle import FAST_CASTLE
 from aoe2_pilot.adapters.aoe2.xs.trials.records import append, audit, last_task_panel, pending_items_history
 from aoe2_pilot.adapters.aoe2.xs.trials.task_mode import (
     Objective, TaskProfile, action_options, actions_for_tasks, building_progress, evaluate_tasks, matched_tasks,
-    task_progress, task_training_progress,
+    task_progress, task_training_progress, upgrade_food_reserve,
 )
 from aoe2_pilot.adapters.aoe2.xs.trials.task_profiles import selected_task_profile
 from aoe2_pilot.core.model import ModelError
@@ -46,6 +48,25 @@ BUILDING_TASK_LINES = (dict(text="0/1 座伐木场。", checked=False), dict(tex
 
 
 class EarlyEconomyTests(TestCase):
+    def test_fast_castle_build_feedback_uses_building_type_without_gating_feudal(self):
+        before = replace(sample(400, food=530), age=0, feudal_state=1, feudal_food_cost=500, villager_food_cost=50)
+        progress = task_progress(FAST_CASTLE, before, ())
+        entry = dict(action="build", turn=4, action_id="4.1", game_s=395, delivery="not_sent",
+                     receipt_status="not_applicable", reason_code="woodline_unconfirmed", message="只确认到散树",
+                     requested_parameters={"building": "lumber_camp", "site": "forest-50"})
+        site = dict(site="forest-50", tile=[12, 14], current_target_count=1, can_bind_lumber_camp=False,
+                    camera_action=dict(action="camera", site="forest-50"))
+        context = SimpleNamespace(allocation={"resource_report": {"wood": {"sites": [site]}}})
+        attach_build_feedback(FAST_CASTLE, progress, {"lumber_camp": {"entry": entry, "scattered": None}},
+                              None, context, ())
+        feedback = progress["tasks"]["lumber_camp"]["build_feedback"]
+        self.assertEqual(feedback["latest_attempt"]["action_id"], "4.1")
+        self.assertFalse(feedback["resource_options"][0]["can_bind_lumber_camp"])
+        self.assertIn("camera_action", feedback["recheck_guidance"])
+        reserve = upgrade_food_reserve(FAST_CASTLE, before, progress,
+                                       {"villagers": {"remaining_after_accepted_orders": 0}})
+        self.assertEqual(reserve["item"], "feudal")
+
     def test_bronze_goal_uses_the_same_cutoff_across_game_time(self):
         profile = selected_task_profile(SimpleNamespace(map="early-economy", task_mode=True, task_medal="bronze"))
         self.assertIn("13:00 前完成右侧任务", task_instructions(profile))
@@ -183,7 +204,8 @@ class EarlyEconomyTests(TestCase):
             resolver.return_value.resolve.return_value = window
             clicker.return_value.left_click.return_value = SimpleNamespace(status="sent")
             output = Path(tmp)
-            args = SimpleNamespace(build_dropoffs=False, feudal=False, task_mode=True, output=output, profile=output,
+            args = SimpleNamespace(build_dropoffs=False, feudal=False, task_mode=True, task_medal="bronze",
+                                   output=output, profile=output,
                                    turns=2, model_seconds=4, map="early-economy")
             append(output / "actions.jsonl", dict(turn=1, receipt=dict(code=9), command=feudal_order))
             result = play(args, collector, model, stocked, time.monotonic() + 30,
@@ -206,6 +228,7 @@ class EarlyEconomyTests(TestCase):
         self.assertIn("No full observation", result["runner_stop_reason"])
         evidence = result["evidence"]
         self.assertTrue(evidence["verified"])
+        self.assertEqual(evidence["medal_target_status"], "achieved")
         self.assertFalse(evidence["xs_objectives_observed"])
         self.assertEqual(evidence["scenario_result"]["status"], "victory")
         self.assertEqual(evidence["feudal_order_accepted_game_s"], 771)

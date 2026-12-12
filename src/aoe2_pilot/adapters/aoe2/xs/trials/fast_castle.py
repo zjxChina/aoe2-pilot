@@ -9,7 +9,8 @@ from .task_mode import Objective, TaskProfile, age_progress, building_progress, 
 def building_objective(kind, label):
     return Objective(kind, f"建造{label}", partial(building_progress, kind=kind),
                      (("gather", "wood"), ("build", kind), ("continue_build", kind)),
-                     panel_pattern=rf"(?:已?建造|已?建成)(?:(?P<current>\d+)/)?(?P<target>\d+)?座?{label}")
+                     panel_pattern=rf"(?:已?建造|已?建成)(?:(?P<current>\d+)/)?(?P<target>\d+)?座?{label}",
+                     building=kind)
 
 
 def worker_objective(key, label, source):

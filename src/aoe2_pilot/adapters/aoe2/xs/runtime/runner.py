@@ -102,7 +102,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
     army_trial = getattr(args, "first_army", False)
     task_profile = selected_task_profile(args)
     castle_trial = (army_trial or getattr(args, "castle", False)
-                    or bool(task_profile and any(task.key == "castle" for task in task_profile.objectives)))
+                    or (task_profile is not None and task_profile.requires_castle))
     feudal_trial = args.feudal or castle_trial or task_profile is not None
     post_feudal = economy_start is not None
     economy_end = economy_start + args.post_feudal_game_seconds if post_feudal else None
@@ -870,6 +870,8 @@ def run(args, *, model_factory=None):
     if token is not None:
         result["token"] = token
     result["backend"] = backend
+    if task_profile is not None and task_profile.target_medal is not None:
+        result["task_medal"] = task_profile.target_medal
     usage = model_usage_summary(args.output / "actions.jsonl")
     if usage is not None:
         result["model_usage"] = usage

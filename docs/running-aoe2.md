@@ -69,7 +69,7 @@ aoe2-pilot audit runs/fast-castle-first --task-mode
 
 这个入口通过命名管道连接蓝方，使用当前任务栏和教学提示，逐轮选择动作，结算用时和奖牌按游戏画面核对。它直接使用当前打开的关卡。`--profile` 和 `prepare` 属于 XS 入口。普通离线对局也可选 AoE2Control 并使用 `--feudal`、`--castle` 或 `--first-army`。
 
-快速城堡的报告用 `castle_order_accepted_game_s` 记录研发受理时间，用 `player_age.first_castle_game_s` 记录首次实际观测到城堡时代的时间，用 `settlement_game_s` 记录官方统计页的用时。确认「继续」后会保存统计页页眉供离线复核。`medal_awarded` 取自本局结算画面，读不到时 `medal_status` 为 `unknown`。
+快速城堡的报告用 `castle_order_accepted_game_s` 记录研发受理时间，用 `player_age.first_castle_game_s` 记录首次实际观测到城堡时代的时间，用 `settlement_game_s` 记录官方统计页的用时。确认「继续」后会保存统计页页眉供离线复核。`medal_awarded` 取自本局结算画面，读不到时 `medal_status` 为 `unknown`。指定了 `--task-medal` 时，`medal_target_status` 单独报告奖牌目标，离线审计沿用原局设置。
 
 当前接入派工、续建、建造、移动、停止、自动探路、生产、研发、镜头和生产建筑的地面集结点。地面集结点用 `set_rally` 的 `point` 设置，分别记录命令受理和新单位到达。采集可以在单位出生后另行指派。Shift 追加可用于采集和移动。追加建造、按资源对象设置集结点、直接读回集结点、跨运行恢复和精确交付点归因现阶段使用 XS。如果窗口标题匹配到多个窗口，可以用 `--window-handle` 指定游戏窗口。[Agent Bridge 接口文档](https://aoe2control.github.io/agent-bridge/)
 
@@ -108,8 +108,8 @@ aoe2-pilot audit runs/china-first-army --first-army
 
 | 模式 | `--seconds` | `--turns` | `--model-seconds` | `--listen-wait` |
 | --- | ---: | ---: | ---: | ---: |
-| `--feudal` | 780 | 150 | 24 | 120 |
-| `--castle` | 1320 | 220 | 24 | 120 |
+| `--feudal` 或「早期经济」任务 | 780 | 150 | 24 | 120 |
+| `--castle` 或「快速城堡时代」任务 | 1320 | 220 | 24 | 120 |
 | `--first-army` | 1620 | 270 | 24 | 120 |
 | `--feudal --resume --post-feudal-game-seconds N` | 600 | 120 | 24 | 120 |
 | `--build-dropoffs` | 600 | 100 | 24 | 120 |

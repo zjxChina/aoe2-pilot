@@ -27,6 +27,7 @@ class Objective:
     panel_pattern: str | None = None
     building: str | None = None
     worker_source: str | None = None
+    upgrade_prerequisite: str | None = None
 
 
 @dataclass(frozen=True)
@@ -37,6 +38,10 @@ class TaskProfile:
     medal_deadlines: tuple[tuple[str, int], ...] = ()
     target_medal: str | None = None
     objective_source: str = "scenario"
+
+    @property
+    def requires_castle(self):
+        return any(task.key == "castle" for task in self.objectives)
 
 
 def decision_tasks(scenario, pending_items, panel):
@@ -185,7 +190,7 @@ def upgrade_food_reserve(profile, snapshot, progress, training):
     if not villager_tasks or any(training.get(key, {}).get("remaining_after_accepted_orders") != 0
                                 for key in villager_tasks):
         return None
-    buildings = [task.key for task in profile.objectives if task.building is not None]
+    buildings = [task.key for task in profile.objectives if task.upgrade_prerequisite == age]
     # A scenario can keep the technology disabled until its other objectives are met.
     if (not buildings and state != "ready"
             or any(not progress["tasks"].get(key, {}).get("complete") for key in buildings)):
@@ -241,7 +246,15 @@ def evaluate_tasks(profile, samples, commands, *, scenario_result=None, panel=No
                     feudal_order_accepted_game_s=accepted_age_order_time(commands, "feudal"),
                     settlement_game_s=outcome.get("settlement_game_s"), medal_awarded=medal,
                     medal_status="observed" if medal else "unknown")
-    if any(task.key == "castle" for task in profile.objectives):
+    if profile.target_medal is not None:
+        tiers = [tier for tier, _ in profile.medal_deadlines]
+        status = "unknown"
+        if medal in tiers:
+            status = "achieved" if tiers.index(medal) <= tiers.index(profile.target_medal) else "not_reached"
+        elif outcome["status"] == "defeat":
+            status = "not_reached"
+        evidence["medal_target_status"] = status
+    if profile.requires_castle:
         first_castle = next((sample.game_s for sample in samples if sample.age is not None and sample.age >= 2), None)
         age.update(castle_observed=first_castle is not None if last_age is not None else None,
                    first_castle_game_s=first_castle,

@@ -289,7 +289,10 @@ class OpenAICompatibleTests(unittest.TestCase):
             main(base + ["--feudal", "--max-model-requests", "0"])
         self.assertEqual(result.exception.code, 2)
 
+        fast_castle = ["--backend", "aoe2control", "--map", "fast-castle", "--task-mode"]
         for flags, expected in ((["--feudal"], (780, 150, 24, 120)),
+                                (fast_castle, (1320, 220, 24, 120)),
+                                (fast_castle + ["--seconds", "40", "--turns", "8"], (40, 8, 24, 120)),
                                 (["--build-dropoffs"], (600, 100, 24, 120)),
                                 (["--xs-smoke-test"], (360, 38, 18, 30)),
                                 (["--feudal", "--resume", "--post-feudal-game-seconds", "90"], (600, 120, 24, 120)),

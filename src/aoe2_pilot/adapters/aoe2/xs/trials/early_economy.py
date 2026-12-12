@@ -11,7 +11,13 @@ FOOD_TARGET = 500
 VILLAGER_TARGET = 21
 MEDAL_DEADLINES = (("gold", 480), ("silver", 600), ("bronze", 780))
 
-GUIDANCE = """原版教学建议持续出村，人口接近上限时提前补房，用斥候探索城镇中心周边。左侧树林旁可建伐木场，基地北侧浆果旁可建磨坊。教学还介绍由村民引野猪回基地，斥候负责探路。根据当前视野、可用行动和资源选择采食方式。"""
+GUIDANCE = (
+    "原版教学建议持续出村，人口接近上限时提前补房，用斥候探索城镇中心周边。"
+    "首轮有房屋地基和可采的羊时，可先分好续房和采羊的人。让同一批采羊者集中采同一只，准备盖房的人可以直接接地基。"
+    "出村（production）、续建（continue_build）和采羊（gather）可以同批进行，独立动作省略 depends_on。"
+    "左侧树林旁可建伐木场，基地北侧浆果旁可建磨坊。教学还介绍由村民引野猪回基地，斥候负责探路。"
+    "根据当前视野、可用行动和资源选择采食方式。"
+)
 
 WOOD_ACTIONS = (("gather", "wood"), ("build", "lumber_camp"))
 FOOD_ACTIONS = (("gather", "food"), *WOOD_ACTIONS, ("build", "farm"), ("build", "mill"), ("bring_livestock", None))
@@ -27,11 +33,11 @@ EARLY_ECONOMY = TaskProfile(
                   panel_pattern=r"(?:已训练|训练|达到)(?:(?P<current>[0-9]+)/)?(?P<target>[0-9]+)(?:个|名)?村民"),
         Objective("lumber_camp", "建成一座伐木场", partial(building_progress, kind="lumber_camp"),
                   WOOD_ACTIONS, panel_pattern=r"(?:已?建造|已?建成)?(?:(?P<current>[0-9]+)/)?(?P<target>[0-9]+)?座?伐木场",
-                  building="lumber_camp"),
+                  building="lumber_camp", upgrade_prerequisite="feudal"),
         Objective("mill", "建成一座磨坊", partial(building_progress, kind="mill"),
                   (*WOOD_ACTIONS, ("build", "mill")),
                   panel_pattern=r"(?:已?建造|已?建成)?(?:(?P<current>[0-9]+)/)?(?P<target>[0-9]+)?座?磨坊",
-                  building="mill"),
+                  building="mill", upgrade_prerequisite="feudal"),
         Objective("feudal", "升到封建时代", partial(age_progress, age=1),
                   (*FOOD_ACTIONS, ("research_feudal", None), ("cancel_villager", None)),
                   panel_pattern=r"(?:升级到|升到|到达|进入)封建时代"),

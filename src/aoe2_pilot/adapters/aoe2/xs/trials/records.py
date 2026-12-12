@@ -1,6 +1,7 @@
 """Read, validate and replay journals from an AoE2 XS session."""
 
 from collections import Counter, defaultdict, deque
+from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 import json
 import struct
@@ -380,6 +381,10 @@ def audit(output, build_dropoffs=False, feudal=False, *, castle=False, first_arm
                         if OPENING_SCENES.get(map_name, map_name) == recorded.get("scene")), None)
         if profile is None:
             raise ValueError("The run report does not identify a supported task scene")
+        recorded_progress = recorded.get("evidence", {}).get("task_progress") or {}
+        medal = recorded.get("task_medal") or (recorded_progress.get("medal_target") or {}).get("tier")
+        if medal in dict(profile.medal_deadlines):
+            profile = replace(profile, target_medal=medal)
         recorded_outcome = next((row["result"] for row in reversed(events)
                                  if row.get("event") == "task_result_observed"), None)
         outcome = replay_task_result(output, recorded_outcome)
@@ -387,7 +392,6 @@ def audit(output, build_dropoffs=False, feudal=False, *, castle=False, first_arm
         if panel:
             panel = read_task_panel(profile, {"screen_tasks": panel["rows"]}, panel["game_s"],
                                     green_strikes=panel.get("screen_green_strikes")) or panel
-        recorded_progress = recorded.get("evidence", {}).get("task_progress") or {}
         screen_mode = panel or recorded_progress.get("source") in {"screen_with_xs", "screen_with_aoe2control"}
         evidence = evaluate_tasks(profile, samples, commands, scenario_result=outcome, panel=panel if screen_mode else None)
     elif first_army:

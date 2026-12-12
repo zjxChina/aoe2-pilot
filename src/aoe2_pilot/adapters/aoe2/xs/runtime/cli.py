@@ -116,7 +116,7 @@ def main(argv=None):
             limits = dict(seconds=600, turns=120, model_seconds=24, listen_wait=120)
         elif args.first_army:
             limits = dict(seconds=1620, turns=270, model_seconds=24, listen_wait=120)
-        elif args.castle:
+        elif args.castle or (task_profile is not None and task_profile.requires_castle):
             limits = dict(seconds=1320, turns=220, model_seconds=24, listen_wait=120)
         elif args.feudal or task_profile is not None:
             limits = dict(seconds=780, turns=150, model_seconds=24, listen_wait=120)
