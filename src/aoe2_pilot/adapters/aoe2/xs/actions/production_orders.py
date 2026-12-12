@@ -6,20 +6,26 @@ from .action_feedback import ActionCheckError
 
 QUEUE_ACTIONS = {"train", "train_military", "research_feudal", "research_castle", "research"}
 MAX_TRAIN_QUEUE = 100
+MAX_XS_TRAIN_COUNT = 3
 
 
 def production_request(request):
     if request["action"] != "production":
         if "queue_total" in request:
             raise ActionCheckError("invalid_production_queue_total", "请在 production 的 train 操作中指定 queue_total。")
+        if request["action"] in ("train", "train_military") and "count" in request:
+            raise ActionCheckError("invalid_production_count", "直接 train 或 train_military 每次只训练一名单位。请省略 count，或使用 production。")
         return request
     operation, item = request.get("operation"), request.get("item")
     if not isinstance(item, str) or not item:
         raise ActionCheckError("missing_production_item", "请从 production_queues 选择要操作的 item。")
     if request.get("target") is None:
         raise ActionCheckError("missing_production_building", "请用 target 指定生产建筑编号。")
-    if "count" in request and (type(request["count"]) is not int or request["count"] != 1):
-        raise ActionCheckError("invalid_production_count", "每条 production 操作对应一个队列项目。")
+    if "count" in request:
+        count = request["count"]
+        maximum = MAX_XS_TRAIN_COUNT if operation == "train" and item == "villager" else 1
+        if type(count) is not int or not 1 <= count <= maximum:
+            raise ActionCheckError("invalid_production_count", f"此 production 操作的 count 需为 1 到 {maximum} 的整数。")
     if "queue_total" in request:
         total = request["queue_total"]
         if operation != "train" or "count" in request or type(total) is not int or not 1 <= total <= MAX_TRAIN_QUEUE:
@@ -34,6 +40,12 @@ def production_request(request):
             return dict(request, action="cancel_villager")
         raise ActionCheckError("unsupported_production_cancellation", "当前能逐项取消的是画面已确认的村民训练项。")
     raise ActionCheckError("unsupported_production_item", "当前队列操作或训练、研发项目不可用。")
+
+
+def is_training_group(request):
+    count = request.get("count")
+    return (request["action"] == "production" and request.get("operation") == "train"
+            and request.get("item") == "villager" and type(count) is int and count > 1)
 
 
 def training_item(decision):

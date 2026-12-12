@@ -39,7 +39,9 @@ def check_batch_conflicts(decision, sent, *, depends_on=()):
             raise ActionCheckError("batch_farm_conflict", "这块农田已在本批分配给一名村民。")
         if (decision["action"] in QUEUE_ACTIONS and prior["action"] in QUEUE_ACTIONS
                 and decision["target"] == prior["target"]):
-            raise ActionCheckError("batch_queue_conflict", "这座建筑本批已收到队列命令，请根据新队列决定下一步。")
+            group = decision.get("training_group_id")
+            if not (decision["action"] == prior["action"] == "train" and group and group == prior.get("training_group_id")):
+                raise ActionCheckError("batch_queue_conflict", "这座建筑本批已收到队列命令，请根据新队列决定下一步。")
         if decision["action"] == prior["action"] == "set_rally" and decision["target"] == prior["target"]:
             raise ActionCheckError("batch_rally_conflict", "这座建筑本批已收到集结点设置，请按新观察决定是否更改。")
         if decision["action"] == prior["action"] == "build":

@@ -177,8 +177,20 @@ class BatchPreviewTests(TestCase):
                           for row in (first, second)]
             self.assertFalse(footprints[0] & footprints[1])
             self.assertEqual(training["status"], "ready_to_attempt")
+            self.assertEqual(training["workforce_change"], {"pending_villagers_added": 1})
+            self.assertNotIn("workforce_change", outside)
         self.assertEqual(self.context.construction, [])
         self.assertEqual((self.view.snapshot.wood, self.view.snapshot.food), (120, 75))
+
+    def test_preview_rejects_legacy_training_count_without_consuming_budget(self):
+        for count in (2, -4, "2", True, 99):
+            with self.subTest(count=count):
+                result = self.preview([dict(action="train", target="T10", count=count),
+                                       dict(action="train", target="T10")])
+                invalid, valid = result["actions"]
+                self.assertEqual(invalid["reason_code"], "invalid_production_count")
+                self.assertEqual(valid["status"], "ready_to_attempt")
+                self.assertEqual(result["budget"]["projected_remaining"]["food"], 25)
 
     def test_batch_reports_queue_conflict_and_projected_food_shortage(self):
         train = dict(action="production", operation="train", item="villager", target="T10")
@@ -215,6 +227,33 @@ class BatchPreviewTests(TestCase):
         self.assertEqual(training["details"]["food_after_training"], 429)
         self.assertEqual([farm["status"], gather["status"]], ["ready_to_attempt", "ready_to_attempt"])
         self.assertEqual(result["budget"]["estimated_cost_of_feasible_steps"], {"wood": 60})
+
+    def test_short_queue_checks_remaining_stock_and_reserves_early_economy_upgrade_mid_group(self):
+        train = dict(action="production", operation="train", item="villager", target="T10", count=3)
+        move = dict(action="move", actors=[31], point=[30, 25])
+        preview = self.preview([train, move])
+        group, independent = preview["actions"]
+        self.assertEqual(group["status"], "partial_preview")
+        self.assertEqual([child["status"] for child in group["children"]], ["ready_to_attempt", "blocked", "not_attempted"])
+        self.assertEqual(group["children"][1]["reason_code"], "insufficient_food")
+        self.assertEqual(independent["status"], "ready_to_attempt")
+        self.assertEqual(preview["budget"]["estimated_requested_cost"], {"food": 150})
+        self.assertEqual(preview["budget"]["estimated_cost_of_feasible_steps"], {"food": 50})
+
+        camp = dict(entity(43, "lumber_camp", position=(29, 27, 0)), build_points=35, required_points=35,
+                    hit_points=600, max_hit_points=600)
+        mill = dict(entity(44, "mill", position=(22, 31, 0)), build_points=35, required_points=35,
+                    hit_points=600, max_hit_points=600)
+        frame = replace(self.snapshot, food=560, feudal_state=-1, feudal_food_cost=500, villager_food_cost=50,
+                        entities={**self.snapshot.entities, 43: camp, 44: mill})
+        self.view = turn_view(frame)
+        self.context = describe_feudal_turn(self.view, (), (), (), {}, None, post_feudal=False)
+        tasks = dict(rows=[dict(objective="villagers", target=4, checked=False),
+                           dict(objective="lumber_camp", checked=True), dict(objective="mill", checked=True),
+                           dict(objective="feudal", checked=False)])
+        group, = self.preview([train], task_mode=True, task_profile=EARLY_ECONOMY, task_panel=tasks)["actions"]
+        self.assertEqual(group["workforce_change"], dict(pending_villagers_added=1))
+        self.assertEqual(group["children"][1]["reason_code"], "upgrade_food_reserved")
 
     def test_camera_defers_later_actions_and_actor_conflicts_remain_independent(self):
         move = dict(action="move", actors=[31], point=[30, 25])

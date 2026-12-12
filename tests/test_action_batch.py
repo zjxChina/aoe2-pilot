@@ -14,11 +14,12 @@ from aoe2_pilot.adapters.aoe2.xs.actions.action_feedback import ActionCheckError
 from aoe2_pilot.adapters.aoe2.xs.actions.action_preflight import check_batch_conflicts, require_market_review
 from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
 from aoe2_pilot.adapters.aoe2.xs.actions.building_space import footprint_bounds, footprint_tiles
-from aoe2_pilot.adapters.aoe2.xs.bridge.xs_bridge import PACKET
+from aoe2_pilot.adapters.aoe2.xs.bridge.xs_bridge import FOUNDATION_ORDER_ATTEMPTED, PACKET, command_verb
 from aoe2_pilot.adapters.aoe2.xs.observation.action_evidence import recent_action_summary
 from aoe2_pilot.adapters.aoe2.xs.observation.pending_item import (
     pending_item_view, review_pending_items, settle_pending_actions, update_pending_items,
 )
+from aoe2_pilot.adapters.aoe2.xs.observation.production import town_center_production
 from aoe2_pilot.adapters.aoe2.xs.observation.work_continuity import recent_resource_reassignments
 from aoe2_pilot.adapters.aoe2.xs.runtime.action_batch import StepResult, decision_actions, linked_step_outcomes, run_batch, run_farm_group
 from aoe2_pilot.adapters.aoe2.xs.runtime.runner import play
@@ -26,6 +27,92 @@ from xs_fixtures import entity, sample
 
 
 class ActionBatchTests(TestCase):
+    def test_runner_checks_each_short_queue_receipt_before_sending_independent_opening_actions(self):
+        first = replace(sample(10, entity(10, "town_center", position=(25, 25, 0)),
+                               dict(entity(51, "house", position=(25, 19, 0)), build_points=0, required_points=25,
+                                    hit_points=1, max_hit_points=550),
+                               entity(61, "livestock", position=(22, 25, 0), food=100),
+                               *(entity(actor, position=(24, 25, 0)) for actor in (30, 31, 32)), food=150),
+                        camera=(25, 25, 0), age=0, feudal_state=0, population=4, cap=5, created=3)
+        actions = [dict(action="production", operation="train", item="villager", target="T10", count=3),
+                   dict(action="continue_build", target="H51", actors=[30]),
+                   dict(action="gather", resource="livestock", target="F61", actors=[31, 32])]
+        size = (1616, 909)
+        window = SimpleNamespace(handle=1, process_id=2, process="aoe2", title="fixture",
+                                 client_origin=(0, 0), client_size=size, foreground=True)
+        capture = (SimpleNamespace(frame_id="fixture"), Image.new("RGB", size), None, None, None,
+                   SimpleNamespace(window=window))
+        training = command_verb("train")
+        building = command_verb("continue_build")
+        gathering = command_verb("gather")
+        cases = ((2, "accepted", [training, training, training, building, gathering]),
+                 (3, "partial", [training, training, building, gathering]),
+                 (None, "unknown", [training, training]))
+        for second_receipt, expected, expected_verbs in cases:
+            with self.subTest(second_receipt=second_receipt):
+                reports = [first]
+                requests = []
+                checked_sequences = []
+                collector = Mock(token=42)
+
+                def report_view(**_):
+                    view = replace(reports[-1], game_s=reports[-1].game_s + 1, view_scope="full")
+                    reports.append(view)
+                    return view
+
+                def publish(_path, packet):
+                    _, _, sequence, verb, target, *_ = PACKET.unpack(packet)
+                    self.assertEqual(len(checked_sequences), len(requests))
+                    requests.append(verb)
+                    code = {training: 2, building: FOUNDATION_ORDER_ATTEMPTED, gathering: 1}[verb]
+                    if verb == training and len(requests) == 2:
+                        code = second_receipt
+                    if code is None:
+                        return
+                    state = reports[-1]
+                    reports.append(replace(state, food=state.food - (50 if code == 2 else 0),
+                                           receipt=dict(sequence=sequence, verb=verb, code=code, target=target,
+                                                        game_s=state.game_s, food_before=state.food)))
+
+                def wait(predicate, **_):
+                    current = reports[-1]
+                    if len(checked_sequences) != len(requests):
+                        if not predicate(current):
+                            raise TimeoutError("receipt unavailable")
+                        checked_sequences.append(current.receipt["sequence"])
+                        return current
+                    current = replace(current, game_s=current.game_s + 1, receipt=None, view_scope="compact")
+                    self.assertTrue(predicate(current))
+                    reports.append(current)
+                    return current
+
+                collector.request_view.side_effect = report_view
+                collector.samples.side_effect = lambda: reports
+                collector.wait.side_effect = wait
+                model = Mock()
+                model.ask.return_value = dict(action="batch", actions=actions)
+                with (TemporaryDirectory() as tmp,
+                      patch("aoe2_pilot.adapters.aoe2.live_capture.capture_window", return_value=capture),
+                      patch("aoe2_pilot.adapters.windows.capture.WindowCapture") as resolver,
+                      patch("aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch.publish", side_effect=publish)):
+                    resolver.return_value.resolve.return_value = window
+                    output = Path(tmp)
+                    args = SimpleNamespace(build_dropoffs=False, castle=False, feudal=True, output=output, profile=output,
+                                           turns=1, max_model_requests=1, model_seconds=4, map="arena")
+                    result = play(args, collector, model, first, time.monotonic() + 30, initial={30, 31, 32})
+                    self.assertTrue((output / "actions.jsonl").exists(), result["status"])
+                    journal = [json.loads(line) for line in (output / "actions.jsonl").read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(requests, expected_verbs)
+                report = next(row for row in journal if "training_orders" in row.get("details", {}))
+                self.assertEqual(report["status"], expected)
+                orders = report["details"]["training_orders"]
+                self.assertEqual(orders[0]["sequence"], checked_sequences[0])
+                if second_receipt is not None:
+                    self.assertEqual(orders[1]["receipt_code"], second_receipt)
+                self.assertEqual(orders[2]["status"], "accepted" if expected == "accepted" else "not_attempted")
+                production = town_center_production(reports[-1], reports, result["commands"])
+                self.assertEqual(production["accepted_pending_birth_at_least"], 3 if expected == "accepted" else 1)
+
     def test_pending_scout_plan_uses_only_its_linked_dispatch(self):
         plan_text = "派斥候向浆果点补视野"
         ident = "todo-30-1"

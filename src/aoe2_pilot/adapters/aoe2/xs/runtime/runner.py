@@ -17,7 +17,7 @@ from ..trials.records import append, cancellation_pending, model_usage_summary, 
 from ..bridge.xs_bridge import Collector, VIEW_RESPONSE_TIMEOUT, prepared_token
 from ..actions.action_protocol import action_id
 from ..actions.build_preview import preview_build
-from ..actions.production_orders import production_order
+from ..actions.production_orders import is_training_group, production_order
 from ..observation.economy_knowledge import knowledge_choice
 from ..observation.action_evidence import action_facts
 from ..observation.action_lookup import inspect_action
@@ -30,7 +30,7 @@ from ..trials.task_mode import evaluate_tasks
 from ..trials.task_profiles import selected_task_profile
 from .knowledge_decision import KnowledgeDecision
 from .action_batch import (MAX_BATCH_ACTIONS, StepResult, decision_actions, is_farm_group, linked_step_outcomes,
-                           run_batch, run_farm_group)
+                           run_batch, run_farm_group, run_training_group)
 from .action_planning import require_army_mode, resolve_action
 from .batch_preview import batch_preview
 from .diagnostics import runner_diagnostics
@@ -241,7 +241,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
             append(log, dict(event="task_panel_read", turn=turn, frame=frame.frame_id,
                              panel=task_panel, xs_progress=xs_progress))
 
-    def execute_step(request, ident, *, farm_group_id=None, ignored_dependencies=()):
+    def execute_step(request, ident, *, farm_group_id=None, training_group_id=None, ignored_dependencies=()):
         nonlocal sequence, previous_error, auto_scout_result, uncertain_cancel, assessments, stop, end_run
         name = request["action"]
         explicit_wait = name == "observe" and request.get("wait_for") is not None
@@ -252,7 +252,8 @@ def play(args, collector, model, initial_snapshot, deadline, *,
         current = action_samples[-1]
         metadata = dict(turn=turn, action_id=ident, frame=frame.frame_id, game_s=observed.game_s,
                         elapsed_s=round(time.monotonic() - requested, 3), answer=request)
-        if feudal_trial and farm_group_id is None:
+        standalone = farm_group_id is None and training_group_id is None
+        if feudal_trial and standalone:
             remember_decision_reason(decision_reasons, request, turn, observed.game_s, action_id=ident)
             choices.append(knowledge_choice(request))
         try:
@@ -272,10 +273,12 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                 decision["production_order"] = order
             if farm_group_id is not None:
                 decision["farm_group_id"] = farm_group_id
+            if training_group_id is not None:
+                decision["training_group_id"] = training_group_id
             if decision.get("remaining_actors"):
                 decision["dispatch"] = partial_gather_dispatch(decision)
             if feudal_trial:
-                if farm_group_id is None:
+                if standalone:
                     choices[-1] = knowledge_choice(request, decision)
                 decision = retain_view_reason(decision, request)
             if name == "observe":
@@ -451,8 +454,35 @@ def play(args, collector, model, initial_snapshot, deadline, *,
             "view_changed", "game_clock_stalled", "backend_observation_unavailable") else None
         return StepResult(status, outcome["reason_code"], boundary)
 
+    def execute_training_group(request, ident, *, ignored_dependencies):
+        remember_decision_reason(decision_reasons, request, turn, observed.game_s, action_id=ident)
+        choices.append(knowledge_choice(request))
+        feedback = recorder(request, ident, ignored_dependencies=ignored_dependencies)
+        try:
+            result, rows = run_training_group(request, ident, partial(execute_step, training_group_id=ident))
+        except ActionCheckError as error:
+            feedback(current=collector.samples()[-1], stage="parse", reason_code=error.reason_code, message=str(error))
+            return StepResult("not_sent", error.reason_code)
+        entries = {entry.get("action_id"): entry for entry in action_feedback}
+        for row in rows:
+            if entry := entries.get(row["action_id"]):
+                row.update((key, entry[key]) for key in ("delivery", "receipt_status", "sequence", "receipt_code",
+                                                        "receipt_game_s", "message") if key in entry)
+        accepted = sum(row["status"] == "accepted" for row in rows)
+        unsent = sum(row["status"] in ("not_sent", "not_attempted") for row in rows)
+        delivery = "unknown" if any(row.get("delivery") == "unknown" for row in rows) else (
+            "sent" if any(row.get("delivery") == "sent" for row in rows) else "not_sent")
+        receipt = {"partial": "accepted", "not_sent": "not_applicable"}.get(result.status, result.status)
+        feedback(current=collector.samples()[-1], stage="batch", status=result.status, delivery=delivery,
+                 receipt_status=receipt, reason_code=result.reason_code,
+                 message=f"请求新增 {len(rows)} 单，已受理 {accepted} 单，未发 {unsent} 单。出生以后续观察为准。",
+                 details=dict(training_orders=rows, requested_count=len(rows), accepted_count=accepted, unsent_count=unsent))
+        return result
+
     def execute_action(request, ident, *, ignored_dependencies=()):
         nonlocal extra_farm_actions
+        if feudal_trial and not use_control and is_training_group(request):
+            return execute_training_group(request, ident, ignored_dependencies=ignored_dependencies)
         if not feudal_trial or not is_farm_group(request):
             return execute_step(request, ident, ignored_dependencies=ignored_dependencies)
         remember_decision_reason(decision_reasons, request, turn, observed.game_s, action_id=ident)

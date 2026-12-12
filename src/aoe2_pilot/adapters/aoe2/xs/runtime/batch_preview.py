@@ -7,12 +7,20 @@ from ..actions.action_feedback import ActionCheckError
 from ..actions.action_preflight import check_action_snapshot, check_batch_conflicts
 from ..actions.action_protocol import action_id
 from ..actions.map_action_checks import assess_build_site
-from ..actions.production_orders import production_request, training_item
+from ..actions.production_orders import is_training_group, production_request, training_item
 from ..bridge.xs_bridge import FEUDAL_BUILDINGS
 from ..observation.resource_ledger import stocks
 from ..trials.placement_feedback import pending_duplicate
-from .action_batch import MAX_BATCH_ACTIONS, StepResult, decision_actions, is_farm_group, run_batch, run_farm_group
+from .action_batch import (MAX_BATCH_ACTIONS, StepResult, decision_actions, is_farm_group, run_batch, run_farm_group,
+                           run_training_group)
 from .action_planning import require_army_mode, resolve_action
+
+
+def additional_training(order, pending_units):
+    if "queue_total" not in order:
+        return order.get("count", 1) if order["action"] == "train" else 1
+    pending = pending_units.get(training_item(order))
+    return None if pending is None else max(0, order["queue_total"] - pending)
 
 
 def estimated_cost(request, snapshot):
@@ -23,12 +31,9 @@ def estimated_cost(request, snapshot):
     except (ActionCheckError, KeyError):
         return None
     action = order["action"]
-    quantity = 1
-    if "queue_total" in order:
-        pending = snapshot.queued_units.get(training_item(order))
-        if pending is None:
-            return None
-        quantity = max(0, order["queue_total"] - pending)
+    quantity = additional_training(order, snapshot.queued_units)
+    if quantity is None:
+        return None
     building = order.get("building")
     if action == "build":
         return dict(wood=snapshot.building_cost(building)) if isinstance(building, str) and building in FEUDAL_BUILDINGS else None
@@ -67,6 +72,7 @@ def batch_preview(request, view, context, samples, commands, *, turn, site_revie
     stock = {resource: amount for resource, amount in stocks(snapshot).items() if amount is not None}
     balance = dict(stock)
     projected_queues = dict(snapshot.queued_units)
+    projected_training = []
     simulated = []
     rows = {}
     proposed = Counter()
@@ -74,21 +80,22 @@ def batch_preview(request, view, context, samples, commands, *, turn, site_revie
     unpriced = []
     extra_farms = MAX_BATCH_ACTIONS - len(actions)
 
-    def add_row(proposal, ident, *, estimate=True):
+    def add_row(proposal, ident, *, estimate=True, include_requested_cost=True):
         row = dict(action_id=ident, action=proposal.get("action") if isinstance(proposal, dict) else None)
         if estimate:
             cost = estimated_cost(proposal, replace(snapshot, queued_units=projected_queues))
             row["estimated_cost"] = cost
             row["shortfall_against_projected_stock"] = budget_shortfall(cost, balance)
-            if cost is not None:
-                proposed.update(cost)
-            else:
-                unpriced.append(ident)
+            if include_requested_cost:
+                if cost is not None:
+                    proposed.update(cost)
+                else:
+                    unpriced.append(ident)
         rows[ident] = row
         return row
 
-    def plan_one(proposal, ident, *, farm_group_id=None):
-        row = add_row(proposal, ident)
+    def plan_one(proposal, ident, *, farm_group_id=None, training_group_id=None):
+        row = add_row(proposal, ident, include_requested_cost=training_group_id is None)
         conditional = None
         try:
             decision, name, placements, construction = resolve_action(
@@ -100,6 +107,8 @@ def batch_preview(request, view, context, samples, commands, *, turn, site_revie
             decision.update(action_id=ident, game_s=snapshot.game_s)
             if farm_group_id is not None:
                 decision["farm_group_id"] = farm_group_id
+            if training_group_id is not None:
+                decision["training_group_id"] = training_group_id
             dependencies = tuple(action_id(turn, step) for step in proposal.get("depends_on", ()))
             predecessor = check_batch_conflicts(decision, simulated, depends_on=dependencies)
             if name == "build" and pending_duplicate(snapshot, samples, commands, decision) is not None:
@@ -108,7 +117,8 @@ def batch_preview(request, view, context, samples, commands, *, turn, site_revie
                               minerals={resource: balance[resource] for resource in snapshot.minerals if resource in balance})
             try:
                 check_action_snapshot(decision, view, current, samples=samples, placements=placements,
-                                      queue_predecessor=predecessor, commands=commands,
+                                      queue_predecessor=predecessor,
+                                      commands=[*commands, *projected_training] if projected_training else commands,
                                       task_profile=task_profile, task_panel=task_panel)
             except ActionCheckError as error:
                 if error.reason_code != "queue_construction_unconfirmed":
@@ -143,6 +153,10 @@ def batch_preview(request, view, context, samples, commands, *, turn, site_revie
             row["live_check"] = conditional
         if name == "camera":
             row["requires_new_view_after"] = True
+        if name == "train":
+            row["workforce_change"] = dict(pending_villagers_added=additional_training(decision, projected_queues))
+            if snapshot.backend == "xs":
+                projected_training.append(dict(decision, code=2, player_villagers_created_at_receipt=snapshot.created))
         if snapshot.backend == "aoe2control" and name in ("train", "train_military"):
             projected_queues[training_item(decision)] = decision.get("queue_total", 1)
         simulated.append(decision)
@@ -151,6 +165,21 @@ def batch_preview(request, view, context, samples, commands, *, turn, site_revie
 
     def plan_group(proposal, ident, *, ignored_dependencies=()):
         nonlocal extra_farms
+        if snapshot.backend == "xs" and is_training_group(proposal):
+            row = add_row(proposal, ident)
+            if ignored_dependencies:
+                row["ignored_dependencies"] = ignored_dependencies
+            try:
+                outcome, children = run_training_group(
+                    proposal, ident, lambda child, key: plan_one(child, key, training_group_id=ident))
+            except ActionCheckError as error:
+                row.update(status="blocked", reason_code=error.reason_code, message=str(error))
+                return StepResult("not_sent", error.reason_code)
+            row["children"] = [rows.pop(child["action_id"], child) for child in children]
+            ready = sum(child["status"] == "accepted" for child in children)
+            row.update(status={"accepted": "ready_to_attempt", "partial": "partial_preview"}.get(outcome.status, "blocked"),
+                       reason_code=outcome.reason_code, workforce_change=dict(pending_villagers_added=ready))
+            return outcome
         if not is_farm_group(proposal):
             outcome = plan_one(proposal, ident)
             if ignored_dependencies:

@@ -3,7 +3,7 @@
 from ..actions.action_feedback import ActionCheckError
 from ..actions.action_protocol import parse_decision
 from ..actions.build_site import resolve_build_site
-from ..actions.production_orders import production_request
+from ..actions.production_orders import is_training_group, production_request
 from ..actions.rally import parse_rally
 from ..actions.resource_orders import resolve_gather_site
 from ..actions.unit_orders import UNIT_ACTIONS, parse_unit_order
@@ -17,6 +17,8 @@ def resolve_action(request, view, economy, samples, commands, sent, *, farm_fail
     game_request = production_request(request) if feudal else request
     name = game_request["action"]
     observed = view.snapshot
+    if feudal and is_training_group(request):
+        raise ActionCheckError("backend_action_unavailable", "此训练数量须通过 XS 短队列提交。AoE2Control 请使用 queue_total。")
     placements = economy.placements if feudal else ()
     construction = ()
     if feudal and name == "build":
@@ -56,7 +58,7 @@ def resolve_action(request, view, economy, samples, commands, sent, *, farm_fail
             decision["site"] = resolved["site"]
     if "queue_total" in game_request and feudal:
         if observed.backend != "aoe2control":
-            raise ActionCheckError("backend_action_unavailable", "当前后端的 production 单次训练一名，请省略 queue_total。")
+            raise ActionCheckError("backend_action_unavailable", "XS 的 production 训练可用 count 指定新增村民单数，请省略 queue_total。")
         decision["queue_total"] = game_request["queue_total"]
     return decision, name, placements, construction
 

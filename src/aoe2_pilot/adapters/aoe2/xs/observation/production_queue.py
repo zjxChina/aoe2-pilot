@@ -1,6 +1,6 @@
 """Expose legal production items and observed queue evidence by producer."""
 
-from ..actions.production_orders import MAX_TRAIN_QUEUE, production_order
+from ..actions.production_orders import MAX_TRAIN_QUEUE, MAX_XS_TRAIN_COUNT, production_order
 from ..bridge.xs_bridge import ECONOMIC_TECHS, LABELS, MILITARY_UNITS, TECH_STATES
 from ..trials.build_evidence import complete
 
@@ -35,6 +35,8 @@ def production_queues(snapshot, production, research_options, commands, *, age_i
         queue = dict(target=tag, train=train, research=research)
         if ident in centers:
             queue["villagers_pending_at_least"] = centers[ident]["accepted_pending_birth_at_least"]
+            if snapshot.backend == "xs":
+                queue["villager_train_count"] = {"maximum_per_request": MAX_XS_TRAIN_COUNT}
             if production.get("cancel_villager_target") == ident:
                 queue["cancel"] = ["villager"]
         elif train:

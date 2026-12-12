@@ -66,6 +66,7 @@ GAME_ACTIONS_GUIDE = """\n每轮只返回一个JSON对象。action 是本轮请�
 委托选址可用 search_radius 指定 6 到 17 格的搜索范围，或用 allow_farther_resource_site:true 取消近资源边缘的优先排序。仍可直接给 point 手选。搜索反馈包含范围、占地筛掉的候选数及近期未见地基的记录。
 住房和兵营可以省略 point，用 site:"view" 在当前视野找空地，或用 site:[地图X,地图Y] 指定大致区域。工具先比较对已观察到的采食活动的影响，再比较施工距离与周边空间。要优先保留潜在田区，可设置 preserve_farm_space:true。也可自行指定 point。
 {"action":"production","operation":"train","item":"villager","target":生产建筑编号,"reason":"依据"}。从 production_queues 选建筑和项目。train 可训练村民或本轮开放的兵种，research 的 item 是科技键（含时代）。经济科技的费用和可用性见 economic_research。默认训练一名。若该建筑有 train_queue_total，可在同一动作加 queue_total，填该类单位希望达到的待出生总数（己方合计）。例如已有 1 个待出生并希望排到 2 个，填 queue_total:2。回执表示受理，实际待出生数以后续观察为准。城镇中心的科技、出村、升时代共用队列。town_center_production 列出人口、费用和已受理待出生下界，null 表示采样不足。
+有 villager_train_count 的城镇中心可以填 "count":2 等，表示新增几单村民。看 maximum_per_request，省略就新增一单。同一请求占批次一项，每单核对实际食物、人口和回执。停在哪一单以及后面哪些没发会一起反馈。
 {"action":"camera","target":本轮实体ID,"reason":"依据"}。己方城镇中心 T 可从远处直接回看。也可用 point 选地图白十字，或从 camera_steps 选 direction。回查可用 {"action":"camera","site":"S1","reason":"回看浆果"}，site 也接受本轮实体 ID。W1 是当前伐木区，F1 是当前采食区。远处工作区会先接近一段，last_camera 记录原目的地。换过去后用新画面判断能做什么。
 {"action":"auto_scout","target":己方开局斥候编号,"reason":"依据"}。target 可用数字 ID 或 E 标签。开局有斥候时优先开启一次游戏自带的自动侦察，之后经营基地。已开启时让它独立探路，无需重复发送。
 {"action":"move","actors":[己方单位数字ID],"point":[地图X,地图Y],"reason":"依据"}。可选一名斥候，或 1 到 4 名同类村民、家畜或军事单位。point 选本轮画面内的地面。立刻改变忙碌村民的工作时填 reassign:true。视野回查仍用 camera。

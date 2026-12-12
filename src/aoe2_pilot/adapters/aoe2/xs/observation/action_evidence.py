@@ -81,7 +81,7 @@ def action_records(commands, feedback, reasons=(), *, limit=6, linked=(), constr
         row.update({field: params[field] for field in ("actors", "actor", "resource", "resource_id", "building", "point", "site",
                                                        "direction", "technology", "unit", "queue", "queue_after",
                                                        "queue_after_targets", "queue_foundation_id",
-                                                       "rally_target", "production_kind", "production_order", "operation", "item")
+                                                       "rally_target", "production_kind", "production_order", "operation", "item", "count")
                     if field in params and params[field] not in (None, [])})
         if entry["receipt_status"] != "accepted" and "message" in entry:
             row["feedback"] = entry["message"]
@@ -96,7 +96,8 @@ def action_records(commands, feedback, reasons=(), *, limit=6, linked=(), constr
                     "footprint_blockers", "town_center_spacing", "redundant_dropoff", "same_area_candidate", "site_alternative",
                     "max_actions", "unsent_actions",
                     "unaffordable", "work_reassignment", "dependency_outcomes", "ignored_dependencies", "wait_result",
-                    "farm_build_results", "resource_kinds", "current_site_targets", "livestock_route",
+                    "farm_build_results", "training_orders", "requested_count", "accepted_count", "unsent_count",
+                    "resource_kinds", "current_site_targets", "livestock_route",
                     *RESOURCE_RECOVERY_FIELDS):
             if key in details:
                 row[key] = details[key]

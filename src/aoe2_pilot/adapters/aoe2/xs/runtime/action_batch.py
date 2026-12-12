@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 from ..actions.action_feedback import ActionCheckError, action_outcome
 from ..actions.action_protocol import action_id, appends_to_current_gather, require_decision_action
+from ..actions.production_orders import production_request
 from ..actions.unit_orders import UNIT_ACTIONS
 
 
@@ -18,6 +19,30 @@ class StepResult:
     status: str
     reason_code: str | None = None
     boundary: str | None = None
+
+
+def run_training_group(request, group_id, execute):
+    """Send the next training order only after the preceding receipt is accepted."""
+    production_request(request)
+    child = dict(request, count=1)
+    rows = []
+    first_failure = None
+    for index in range(1, request["count"] + 1):
+        ident = f"{group_id}.{index}"
+        if first_failure is None:
+            outcome = execute(child, ident)
+            if outcome.status != "accepted":
+                first_failure = outcome
+        else:
+            outcome = StepResult("not_attempted", first_failure.boundary or first_failure.reason_code)
+        rows.append(dict(action_id=ident, status=outcome.status, reason_code=outcome.reason_code))
+
+    if first_failure is None:
+        return StepResult("accepted", "training_group_accepted"), rows
+    status = first_failure.status
+    if status != "unknown" and rows[0]["status"] == "accepted":
+        status = "partial"
+    return StepResult(status, first_failure.reason_code, first_failure.boundary), rows
 
 
 def is_farm_group(request):

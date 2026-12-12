@@ -143,10 +143,12 @@ def pending_villager_births(snapshot, samples, training):
     previous_births = None
     pending = 0
     for order in training:
-        index = bisect_left(seconds, order["game_s"]) - 1
-        if index < 0:
-            return None
-        births = history[index].created
+        births = order.get("player_villagers_created_at_receipt")
+        if births is None:
+            index = bisect_left(seconds, order["game_s"]) - 1
+            if index < 0:
+                return None
+            births = history[index].created
         if not 0 <= births <= snapshot.created or previous_births is not None and births < previous_births:
             return None
         if previous_births is not None:

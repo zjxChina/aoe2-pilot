@@ -9,7 +9,7 @@ ACTION_PARAMETERS = ("actors", "actor", "resource", "resource_id", "building", "
                      "reassign", "training_intent", "additional_market_purpose", "unbound_purpose",
                      "technology", "research_cost", "depends_on", "queue", "queue_after", "queue_after_targets", "queue_foundation_id",
                      "unit", "training_cost", "rally_target", "production_kind", "operation", "item", "production_order",
-                     "queue_total")
+                     "queue_total", "count")
 
 
 class ActionCheckError(ValueError):
