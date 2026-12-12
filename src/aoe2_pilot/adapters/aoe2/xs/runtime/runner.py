@@ -167,7 +167,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
         if use_control:
             check_window()
             return dict(target=target, **collector.auto_scout(target, timeout=max(0, min(3, deadline - time.monotonic()))))
-        return dict(target=target, **enable_auto_scout(
+        return dict(target=target, client_size=list(frame_capture.window.client_size), **enable_auto_scout(
             collector, target, frame_capture, clock=clock, deadline=deadline,
             recapture=partial(capture, dict(capture_context, scope="auto_scout")), clicker=DpiClicker()))
 
@@ -538,8 +538,10 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                     append(log, dict(event="site_review_invalidated", turn=turn, game_s=observed.game_s, **update))
             pending_site_review = next(reversed(site_reviews.values()), None)
             economy_observation = None
+            annotation_started = time.perf_counter()
             view = observe_turn(observed, image, samples, initial, commands,
                                 feudal_trial=feudal_trial, map_actions=map_actions)
+            annotation_done = time.perf_counter()
             if feudal_trial:
                 economy_observation = describe_feudal_turn(view, samples, commands, action_failures,
                                                            previous_work_areas, pending_site_review, post_feudal=post_feudal, castle_trial=castle_trial,
@@ -548,13 +550,19 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                     economy_observation.production.pop("cancel_villager_target", None)
                 else:
                     uncertain_cancel = None
+            economy_done = time.perf_counter()
             tutorial = encoded_image(tutorial_panel(image), "PNG") if task_profile is not None else None
             task_green_marks = task_green_strikes(image) if task_profile is not None else None
+            image_started = time.perf_counter()
+            timings = dict(annotation_ms=round((annotation_done - annotation_started) * 1000, 1),
+                           economy_ms=round((economy_done - annotation_done) * 1000, 1),
+                           task_panel_ms=round((image_started - economy_done) * 1000, 1))
             raw_image, id_image = prepare_model_images(view, evidence, output, feudal_trial=feudal_trial,
                                                        building_trial=building_trial, map_actions=map_actions,
-                                                       post_feudal=post_feudal, turn=turn, first_turn=first_turn)
+                                                       post_feudal=post_feudal, turn=turn, first_turn=first_turn,
+                                                       timings=timings)
             if diagnostics is not None:
-                diagnostics("encoding_completed", frame=frame.frame_id, **capture_context)
+                diagnostics("encoding_completed", frame=frame.frame_id, processing_ms=timings, **capture_context)
             if feudal_trial:
                 scout = next(iter(observed.records("scout")), None)
                 if not post_feudal and auto_scout_result is None and scout is not None:

@@ -92,3 +92,8 @@ class RunnerDiagnosticsTests(TestCase):
                 if failure:
                     result = json.loads((output / "result.json").read_text(encoding="utf-8"))
                     self.assertIn(f"fixture {failure} failure", result["status"])
+                else:
+                    timings = rows[-1]["processing_ms"]
+                    self.assertEqual(set(timings), {"annotation_ms", "economy_ms", "task_panel_ms",
+                                                    "resize_ms", "palette_ms", "png_ms"})
+                    self.assertTrue(all(elapsed >= 0 for elapsed in timings.values()))

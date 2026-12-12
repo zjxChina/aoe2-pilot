@@ -2,8 +2,9 @@
 
 from dataclasses import dataclass
 from math import dist
+from time import perf_counter
 
-from PIL.Image import Image
+from PIL.Image import Image, Quantize
 
 from .action_evidence import action_records, observed_action_feedback
 from .construction import foundation_observation
@@ -293,7 +294,7 @@ def describe_feudal_turn(view, samples, commands, action_failures, previous_work
 
 
 def prepare_model_images(view, evidence, output, *, feudal_trial, building_trial, map_actions,
-                         post_feudal, turn, first_turn):
+                         post_feudal, turn, first_turn, timings=None):
     observed, image, annotated = view.snapshot, view.image, view.annotated
     if feudal_trial and observed.feudal_state == 2 and evidence.get("research_started_s") is not None:
         elapsed = observed.game_s - evidence["research_started_s"]
@@ -312,10 +313,20 @@ def prepare_model_images(view, evidence, output, *, feudal_trial, building_trial
             milestone_path = output / f"{kind}-{milestone}.jpg"
             if not milestone_path.exists():
                 image.save(milestone_path, quality=84)
+    started = perf_counter()
     for model_image in (image, annotated):
         model_image.thumbnail((1200, 700))
-    raw_image = encoded_image(image.quantize(256) if map_actions else image, "PNG")
-    id_image = encoded_image(annotated.quantize(256) if map_actions else annotated, "PNG")
+    resized = perf_counter()
+    raw, marked = image, annotated
+    if map_actions:
+        raw = image.quantize(256, method=Quantize.FASTOCTREE)
+        marked = annotated.quantize(256, method=Quantize.FASTOCTREE)
+    paletted = perf_counter()
+    raw_image, id_image = encoded_image(raw, "PNG"), encoded_image(marked, "PNG")
+    if timings is not None:
+        timings.update(resize_ms=round((resized - started) * 1000, 1),
+                       palette_ms=round((paletted - resized) * 1000, 1),
+                       png_ms=round((perf_counter() - paletted) * 1000, 1))
     if turn == 1:
         image.save(output / "start.jpg", quality=85)
         annotated.save(output / "grounding.jpg", quality=85)

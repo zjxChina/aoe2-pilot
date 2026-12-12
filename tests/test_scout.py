@@ -318,23 +318,30 @@ class ScoutTests(unittest.TestCase):
                 self.assertEqual(sent[1:], [(194, 830)])
             self.assertEqual((result["status"], result["order_code"]), ("confirmed", 801))
 
-    def test_1080p_auto_scout_checks_scaled_panel_and_requires_the_correct_button(self):
-        image = Image.new("RGB", (1920, 1080))
-        # Hashes collected from the live command panel at this resolution.
-        native_hashes = {(43, 939): 0x1E4D461627570E8E, (137, 939): 0x2D6331312931B594,
-                         (183, 939): 0xBBD16933931AA341, (230, 986): 0x4CCC8D4D4D8CCC4C}
+    def test_auto_scout_checks_scaled_panels_and_requires_the_correct_button(self):
+        layouts = (
+            # Hashes collected from the live 1080p command panel.
+            ((1920, 1080), 17, (230, 986), {(43, 939): 0x1E4D461627570E8E, (137, 939): 0x2D6331312931B594,
+                                           (183, 939): 0xBBD16933931AA341, (230, 986): 0x4CCC8D4D4D8CCC4C}),
+            # Reference icon hashes at the expected slots for the measured windowed geometry.
+            ((1609, 906), 14, (193, 827), {(36, 787): 0x1F4D4E1727570A8E, (115, 787): 0x2D6331312931B5B4,
+                                          (153, 787): 0xBBD16933931AA301, (193, 827): 0xCC8C8D4D4D0CCCCC}),
+        )
+        for size, expected_radius, button, hashes in layouts:
+            with self.subTest(size=size):
+                image = Image.new("RGB", size)
 
-        def hash_at_scaled_point(_, point, radius=14):
-            return native_hashes.get(point, 0) if radius == 17 else 0
+                def hash_at_scaled_point(_, point, radius=14):
+                    return hashes.get(point, 0) if radius == expected_radius else 0
 
-        with patch("aoe2_pilot.adapters.aoe2.xs.actions.scout_panel._command_icon_hash",
-                   side_effect=hash_at_scaled_point):
-            self.assertEqual(auto_scout_button_point(image), (230, 986))
-            native_hashes[(230, 986)] = 0
-            self.assertIsNone(auto_scout_button_point(image))
-            self.assertTrue(scout_panel_visible(image))
-        self.assertIsNone(auto_scout_button_point(image))
-        self.assertFalse(scout_panel_visible(image))
+                with patch("aoe2_pilot.adapters.aoe2.xs.actions.scout_panel._command_icon_hash",
+                           side_effect=hash_at_scaled_point):
+                    self.assertEqual(auto_scout_button_point(image), button)
+                    hashes[button] = 0
+                    self.assertIsNone(auto_scout_button_point(image))
+                    self.assertTrue(scout_panel_visible(image))
+                self.assertIsNone(auto_scout_button_point(image))
+                self.assertFalse(scout_panel_visible(image))
 
     def test_1080p_auto_scout_uses_the_calibrated_map_scale_for_selection(self):
         scout = entity(51, "scout", position=(48, 39, 0))
