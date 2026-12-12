@@ -1,24 +1,22 @@
-"""Track observed interruptions and deliver actionable staffing changes once."""
+"""Track staffing changes and unresolved attempts to give villagers work."""
 
-from math import dist
+from math import dist, floor
 
-from ..bridge.xs_bridge import LABELS, SOURCES, STOCK_BY_SOURCE, available_worker, idle
-from ..trials.build_evidence import complete
+from ..actions.building_space import footprint_bounds, footprint_relation
+from ..bridge.xs_bridge import LABELS, SOURCES, STOCK_BY_SOURCE, available_worker, constructing, idle
+from ..trials.build_evidence import complete, unfinished_building
 from .food_transition import FOOD_KINDS
 from .game_observation import RESOURCE_QUANTITY
-from .observed_event import event_history, harvest_evidence
+from .observed_event import event_history, food_source_deliveries, harvest_evidence
 from .resource_report import dropoff_site_option
 from .staffing_balance import (
     current_options, farm_build_options, farm_construction, shortage_options, staffing_resource_comparison,
+    villager_job_options,
 )
 from .workforce import observed_actor_jobs, worker_jobs
 
 
-STAFFING_BLOCKERS = {
-    "batch_farm_conflict", "farm_occupied", "farm_occupancy_unknown", "farm_under_construction",
-    "farm_worker_count", "farm_not_offered", "no_open_farm", "resource_depleted",
-    "target_unavailable", "worker_unavailable",
-}
+WORK_ACTIONS = {"gather", "assign_farm", "build", "continue_build"}
 INTERRUPTION_GAME_SECONDS = 4
 MAX_SAMPLE_GAP_GAME_SECONDS = 5
 STILL_TILES = 0.5
@@ -31,8 +29,10 @@ class StaffingReview:
         self.previous = state.get("previous")
         self.jobs = {int(ident): job for ident, job in state.get("jobs", {}).items()}
         self.interruptions = {entry["actor"]: dict(entry) for entry in state.get("interruptions", ())}
-        self.blocked_attempts = {(entry["resource"], entry["actor"]): dict(entry)
-                                 for entry in state.get("blocked_attempts", ())}
+        self.blocked_attempts = {
+            entry["actor"]: {key: value for key, value in entry.items() if key not in ("actor", "notice_id", "delivered")}
+            for entry in sorted(state.get("blocked_attempts", ()), key=lambda entry: entry["turn"])
+        }
         self.waiting_newcomers = {entry["actor"]: dict(entry) for entry in state.get("waiting_newcomers", ())}
         self.stocked_dispatches = {entry["resource"]: dict(entry) for entry in state.get("stocked_dispatches", ())}
         self.recent_dispatches = {int(actor): row for actor, row in state.get("recent_dispatches", {}).items()}
@@ -41,7 +41,7 @@ class StaffingReview:
         if self.food_recovery is not None:
             self.food_recovery = dict(self.food_recovery, redirected={
                 int(ident): order for ident, order in self.food_recovery["redirected"].items()
-            })
+            }, previous_sources={int(ident): source for ident, source in self.food_recovery.get("previous_sources", {}).items()})
         self.depleted_food_workers = {int(ident): dict(row)
                                       for ident, row in state.get("depleted_food_workers", {}).items()}
         self.wood_recheck = state.get("wood_recheck")
@@ -55,7 +55,7 @@ class StaffingReview:
         """Take a journal checkpoint without keeping whole snapshots or prompts."""
         return dict(previous=self.previous, jobs=self.jobs,
                     interruptions=list(self.interruptions.values()),
-                    blocked_attempts=list(self.blocked_attempts.values()),
+                    blocked_attempts=[dict(actor=actor, **attempt) for actor, attempt in self.blocked_attempts.items()],
                     waiting_newcomers=list(self.waiting_newcomers.values()),
                     stocked_dispatches=list(self.stocked_dispatches.values()),
                     recent_dispatches=self.recent_dispatches, rally_reviews=self.rally_reviews,
@@ -66,7 +66,7 @@ class StaffingReview:
         """Record delivery after a valid final reply, or reapply a delivery during resume."""
         ids = set(self.offered if notice_ids is None else notice_ids)
         delivered = []
-        for entry in (*self.interruptions.values(), *self.blocked_attempts.values(),
+        for entry in (*self.interruptions.values(),
                       *self.waiting_newcomers.values(), *self.stocked_dispatches.values(),
                       *(entry for entry in self.rally_reviews.values() if "notice_id" in entry),
                       *(episode for episode in (self.food_recovery, self.wood_recheck) if episode)):
@@ -75,8 +75,9 @@ class StaffingReview:
                 delivered.append(entry["notice_id"])
         return sorted(delivered)
 
-    def observe(self, snapshot, allocation, production, action_summary, *, turn, samples=(), jobs=None, rallies=()):
-        """Reconcile outstanding notices with fresh telemetry and offer relevant undelivered facts."""
+    def observe(self, snapshot, allocation, production, action_summary, *, turn, samples=(), jobs=None, rallies=(),
+                foundations=()):
+        """Reconcile staffing notices and unresolved work against fresh telemetry."""
         workers = snapshot.records("worker")
         worker_states = worker_jobs(snapshot, samples, {}) if jobs is None else jobs
         current_jobs = observed_jobs(allocation, worker_states)
@@ -96,26 +97,32 @@ class StaffingReview:
         former_food.update(ident for ident, entry in self.interruptions.items() if entry["job"]["resource"] == "food")
         former_wood = {ident: job for ident, job in self.jobs.items() if job["resource"] == "wood"}
         self.observe_interruptions(previous["game_s"], snapshot, samples, current_jobs)
-        self.observe_blocked_attempts(allocation, workers, action_summary, previous["turn"], turn)
+        self.observe_blocked_attempts(workers, action_summary, previous["turn"], turn)
+        action_summary = action_summary[-6:]
         self.observe_newcomers(previous, snapshot, staffing, intents, workers)
         review = {}
         if losses := self.lost_jobs(snapshot, allocation):
             review["lost_jobs"] = losses
-        if blocked := self.blocked_work(allocation):
+        if blocked := self.blocked_work(snapshot, allocation, worker_states, samples, previous["game_s"]):
             review["blocked_staffing"] = blocked
+            review["available_villager_jobs"] = dict(
+                villager_job_options(allocation),
+                open_foundation_ids=[row["tag"] for row in foundations if not row["builder_ids"]],
+            )
         if training := self.training_wait(staffing):
             review["training_wait"] = training
         if rally_checks:
             review["rally_recheck"] = rally_checks
         if dispatches := self.review_stocked_dispatches(snapshot, allocation, action_summary, previous["turn"], turn):
             review["stocked_dispatches"] = dispatches
-        if recovery := self.review_food_recovery(snapshot, allocation, action_summary, previous["turn"], turn, former_food):
+        if recovery := self.review_food_recovery(
+                snapshot, samples, allocation, action_summary, previous, turn, former_food, worker_states=worker_states):
             review["food_recovery"] = recovery
         if recheck := self.review_wood_recheck(snapshot, allocation, action_summary, previous["turn"], turn, former_wood):
             review["wood_recheck"] = recheck
         self.offered = [notice_id for section in review.values()
                         for row in (section if isinstance(section, list) else [section])
-                        for notice_id in row["notice_ids"]]
+                        for notice_id in row.get("notice_ids", ())]
         return review
 
     def review_villager_rallies(self, snapshot, allocation, rallies, turn):
@@ -156,7 +163,7 @@ class StaffingReview:
         return notices
 
     def observe_depleted_food_work(self, snapshot, samples, worker_states, current_jobs):
-        """Keep workers from a confirmed exhausted source until new work is observed."""
+        """Keep workers from an exhausted food source until a delivery or a non-food job is confirmed."""
         interrupted = {ident: entry["job"] for ident, entry in self.interruptions.items()}
         food_jobs = {(ident, job["previous_source"]): job["source_kind"]
                      for jobs in (interrupted, self.jobs, current_jobs) for ident, job in jobs.items()
@@ -177,13 +184,25 @@ class StaffingReview:
                 self.depleted_food_workers.setdefault(
                     ident, dict(source=f"{LABELS[kind]}{source}", source_id=source, game_s=depleted[source])
                 )
+        food_transfers = {}
         for ident, entry in list(self.depleted_food_workers.items()):
+            if ident not in workers:
+                del self.depleted_food_workers[ident]
+                continue
             job = worker_states.get(ident, {})
             target, resource = job.get("source_id"), job.get("resource")
+            if resource in (None, "food"):
+                food_transfers.setdefault(entry["game_s"], {})[ident] = entry["source_id"]
+                continue
             if target is None or target == entry["source_id"] or resource not in SOURCES:
                 continue
             after_depletion = [sample for sample in history if sample.game_s >= entry["game_s"]]
             if harvest_evidence(dict(actors=[ident], target=target), after_depletion, known_targets={target: resource}):
+                del self.depleted_food_workers[ident]
+        for second, previous_sources in food_transfers.items():
+            delivered = food_source_deliveries(event_history(snapshot, samples, second), previous_sources,
+                                               previous_sources=previous_sources)
+            for ident in delivered:
                 del self.depleted_food_workers[ident]
 
     def food_recovery_options(self, allocation, targets, *, snapshot=None, worker_states=None):
@@ -284,7 +303,8 @@ class StaffingReview:
                     forest_options=[dict(dropoff_site_option(site), state=site.get("state")) for site in sites[:2]],
                     notice_ids=[episode["notice_id"]])
 
-    def review_food_recovery(self, snapshot, allocation, action_summary, old_turn, turn, former_food):
+    def review_food_recovery(self, snapshot, samples, allocation, action_summary, previous, turn, former_food, *,
+                             worker_states):
         options = current_options(allocation, "food")
         open_farms = allocation["staffing"].get("open_farm_ids", [])
         open_jobs = bool(open_farms or options["current_target_count"])
@@ -293,10 +313,8 @@ class StaffingReview:
         waiting_food = {entry["actor"] for entry in self.interruptions.values()
                         if entry["job"]["resource"] == "food" and entry["last_seen_s"] == snapshot.game_s
                         and snapshot.game_s - entry["stationary_since"] >= INTERRUPTION_GAME_SECONDS}
-        dispatches = accepted_dispatch_groups(action_summary, old_turn, turn)
+        dispatches = accepted_dispatch_groups(action_summary, previous["turn"], turn)
         episode = self.food_recovery
-        if episode and episode["phase"] == "recheck" and episode["delivered"] and options["workers_now"]:
-            episode = self.food_recovery = None
         if episode is None:
             partial = options["workers_now"] > 0
             affected = sorted(waiting_food if partial else former_food.intersection(workers))
@@ -306,16 +324,31 @@ class StaffingReview:
             )
             if not affected or not (waiting_food or redirected_from_food) or open_farms or (partial and open_jobs):
                 return None
+            prior_sources = {actor: self.jobs.get(actor, {}).get("previous_source") for actor in affected}
+            for actor in affected:
+                if actor in self.interruptions:
+                    prior_sources[actor] = self.interruptions[actor]["job"]["previous_source"]
+                if actor in self.depleted_food_workers:
+                    prior_sources[actor] = self.depleted_food_workers[actor]["source_id"]
+            prior_sources = {actor: source for actor, source in prior_sources.items() if source is not None}
             episode = self.food_recovery = dict(
                 start_turn=turn, phase="interrupted", delivered=False, notice_id=f"food-interruption:{turn}",
-                partial=partial, former_food_workers=affected, baseline_farms=sorted(finished), redirected={})
+                started_game_s=previous["game_s"], previous_sources=prior_sources, partial=partial,
+                former_food_workers=affected, baseline_farms=sorted(finished), redirected={})
 
         partial = episode.get("partial", False)
         if partial and episode["phase"] == "interrupted":
             episode["former_food_workers"] = sorted(waiting_food.union(episode["former_food_workers"]))
+            for actor in waiting_food:
+                source = self.interruptions[actor]["job"].get("previous_source")
+                if source is not None:
+                    episode["previous_sources"].setdefault(actor, source)
         redirected = episode["redirected"]
         affected_workers = workers.keys() & set(episode["former_food_workers"])
-        first_dispatch_turn = old_turn if episode["start_turn"] == turn else episode["start_turn"]
+        if not affected_workers:
+            self.food_recovery = None
+            return None
+        first_dispatch_turn = previous["turn"] if episode["start_turn"] == turn else episode["start_turn"]
         for (action_turn, stock), actors in dispatches.items():
             if stock not in SOURCES or stock == "food" or action_turn < first_dispatch_turn:
                 continue
@@ -326,14 +359,24 @@ class StaffingReview:
                 if episode["phase"] == "interrupted":
                     episode.update(notice_id=f"food-redirect:{episode['start_turn']}:{action_turn}", delivered=False)
 
+        previous_sources = episode["previous_sources"]
+        if previous_sources:
+            history = event_history(snapshot, samples, episode.get("started_game_s"))
+            if food_delivered := food_source_deliveries(history, affected_workers & previous_sources.keys(),
+                                                       previous_sources=previous_sources):
+                redirected_jobs = observed_actor_jobs(sorted(redirected), snapshot, allocation, worker_states)
+                for job in redirected_jobs:
+                    job["accepted_temporary_assignment"] = dict(redirected[job["id"]])
+                self.food_recovery = None
+                return dict(phase="first_delivery_observed", since_turn=episode["start_turn"], notice_ids=[],
+                            redirected_jobs=redirected_jobs,
+                            first_delivery=min(food_delivered.values(), key=lambda row: (row["game_s"], row["worker_id"])))
+
         new_farms = finished.difference(episode["baseline_farms"])
         ready = open_jobs or (not partial and bool(new_farms))
         if partial and not ready and not redirected and not waiting_food.intersection(affected_workers):
-            self.food_recovery = None
             return None
         if not partial and not ready and options["workers_now"]:
-            if episode["phase"] == "interrupted" and not redirected:
-                self.food_recovery = None
             return None
         if ready and episode["phase"] == "interrupted":
             episode.update(phase="recheck", notice_id=f"food-recheck:{episode['start_turn']}", delivered=False)
@@ -421,47 +464,49 @@ class StaffingReview:
                                 **current_options(allocation, stock)))
         return reviews
 
-    def observe_blocked_attempts(self, allocation, workers, action_summary, old_turn, turn):
-        resources = allocation["resources"]
-        self.blocked_attempts = {key: entry for key, entry in self.blocked_attempts.items()
-                                 if entry["actor"] in workers
-                                 and entry["actor"] not in resources[entry["resource"]]["worker_ids"]}
+    def observe_blocked_attempts(self, workers, action_summary, old_turn, turn):
+        """Keep the latest attempted work that was rejected for each named villager."""
         for row in action_summary:
-            code = row.get("reason_code")
-            if (row.get("action") not in ("gather", "assign_farm") or code not in STAFFING_BLOCKERS
-                    or row.get("receipt_status") not in ("not_applicable", "rejected")
-                    or not old_turn <= row.get("turn", -1) < turn):
+            if (row.get("action") not in WORK_ACTIONS or row.get("status") not in ("not_sent", "rejected")
+                    or row.get("reason_code") == "gather_already_targeted"
+                    or "farm_build_results" in row or not old_turn <= row.get("turn", -1) < turn):
                 continue
-            is_farm = row["action"] == "assign_farm" or "farm" in code
-            source = "farm" if is_farm else row.get("resource")
-            stock = STOCK_BY_SOURCE.get(source, source)
-            if stock not in resources:
+            actors = row.get("actors") or (row.get("actor"),)
+            if not isinstance(actors, (list, tuple)):
                 continue
-            actors = set(row.get("actors") or (row.get("actor"),)).intersection(workers)
-            for ident in sorted(actors.difference(resources[stock]["worker_ids"])):
-                key = (stock, ident)
-                previous = self.blocked_attempts.get(key)
-                if previous is None or previous["reason_code"] != code:
-                    self.blocked_attempts[key] = dict(
-                        actor=ident, resource=stock, reason_code=code, turn=row["turn"], feedback=row.get("feedback"),
-                        notice_id=f"blocked:{turn}:{stock}:{ident}:{code}", delivered=False)
+            attempt = {key: row[key] for key in ("action", "action_id", "turn", "game_s", "status", "reason_code",
+                                                 "feedback", "building", "resource", "site", "target") if key in row}
+            for actor in actors:
+                if type(actor) is int and actor in workers:
+                    self.blocked_attempts[actor] = attempt
 
-    def blocked_work(self, allocation):
+    def blocked_work(self, snapshot, allocation, worker_states, samples, previous_s):
+        if not self.blocked_attempts:
+            return []
+        history = event_history(snapshot, samples, 0)
+        recent = [sample for sample in history if sample.game_s >= previous_s]
         groups = {}
-        for entry in self.blocked_attempts.values():
-            if not entry["delivered"]:
-                groups.setdefault((entry["resource"], entry["reason_code"]), []).append(entry)
-        reviews = []
-        for (stock, code), entries in groups.items():
-            newest = max(entries, key=lambda entry: entry["turn"])
-            messages = list(dict.fromkeys(entry["feedback"] for entry in entries if entry["feedback"]))
-            review = dict(resource=stock, reason_code=code, turn=newest["turn"], feedback=newest["feedback"],
-                          actors=sorted(entry["actor"] for entry in entries),
-                          notice_ids=[entry["notice_id"] for entry in entries], **current_options(allocation, stock))
-            if len(messages) > 1:
-                review["related_feedback"] = messages
-            reviews.append(review)
-        return reviews
+        for job in observed_actor_jobs(sorted(self.blocked_attempts), snapshot, allocation, worker_states):
+            if job["job"] == "not_observed":
+                continue
+            actor = job["id"]
+            attempt = self.blocked_attempts[actor]
+            after_failure = [sample for sample in recent if sample.game_s >= attempt.get("game_s", previous_s)]
+            source = worker_states.get(actor, {})
+            known_targets = {source["source_id"]: source["resource"]} if "source_id" in source else {}
+            if (harvest_evidence(dict(actors=[actor]), after_failure, known_targets=known_targets)
+                    or any(construction_advanced(actor, before, after) for before, after in
+                           zip(after_failure, after_failure[1:]))):
+                del self.blocked_attempts[actor]
+                continue
+            waited = waiting_game_seconds(actor, history)
+            if waited is not None and job["job"] != "idle":
+                job = dict(id=actor, job="awaiting_assignment", available_for_reassign=True, requires_reassign=True)
+            key = (attempt["turn"], attempt.get("action_id"), attempt.get("reason_code"), attempt.get("feedback"))
+            group = groups.setdefault(key, dict(attempt, actors=[], workers=[]))
+            group["actors"].append(actor)
+            group["workers"].append(dict(job, waiting_game_s=waited))
+        return list(groups.values())
 
     def observe_newcomers(self, previous, snapshot, staffing, intents, workers):
         waiting = set(staffing["idle_ids"]) | set(staffing["stalled_ids"])
@@ -583,3 +628,44 @@ def observed_jobs(allocation, worker_states):
 def without_job(worker):
     return (worker is not None and worker["target"] == -1 and available_worker(worker, reassign=True)
             and all(worker.get(resource, 0) == 0 for resource in SOURCES))
+
+
+def waiting_game_seconds(actor, history):
+    """Measure the current stationary, jobless span across contiguous samples."""
+    current = history[-1]
+    worker = current.entities[actor]
+    if not (idle(worker) or without_job(worker)):
+        return None
+    since = current.game_s
+    for sample in reversed(history[:-1]):
+        prior = sample.entities.get(actor)
+        if (since - sample.game_s > MAX_SAMPLE_GAP_GAME_SECONDS or prior is None
+                or not (idle(prior) or without_job(prior))
+                or dist(prior["position"][:2], worker["position"][:2]) >= STILL_TILES):
+            break
+        since = sample.game_s
+    elapsed = current.game_s - since
+    return elapsed if idle(worker) or elapsed >= INTERRUPTION_GAME_SECONDS else None
+
+
+def construction_advanced(actor, before, after):
+    """A builder's target may be set while still on the way to the foundation."""
+    worker = after.entities.get(actor, {})
+    previous_worker = before.entities.get(actor, {})
+    target = worker.get("target")
+    if (after.game_s - before.game_s > MAX_SAMPLE_GAP_GAME_SECONDS
+            or not (constructing(previous_worker) and constructing(worker))
+            or target != previous_worker.get("target")
+            or dist(previous_worker["position"][:2], worker["position"][:2]) >= STILL_TILES):
+        return False
+    foundation = before.entities.get(target, {})
+    building = after.entities.get(target, {})
+    if not unfinished_building(foundation) or foundation["kind"] != building.get("kind"):
+        return False
+    x, y = map(floor, worker["position"][:2])
+    gap, _ = footprint_relation((x, y, x + 1, y + 1), footprint_bounds(building["position"], building["kind"]))
+    if gap:
+        return False
+    field = "build_points" if foundation.get("build_points") is not None else "hit_points"
+    previous, current = foundation.get(field), building.get(field)
+    return complete(building) or (previous is not None and current is not None and current > previous)

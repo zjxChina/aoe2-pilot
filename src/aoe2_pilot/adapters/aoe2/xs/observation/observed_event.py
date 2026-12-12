@@ -110,19 +110,71 @@ def event_history(snapshot, samples, since):
     return [*(earlier[second] for second in sorted(earlier)), snapshot]
 
 
-def worker_deliveries(history, resource, actors):
-    """Attribute deposits by the selected workers using reconciled carrying and stock changes."""
+def worker_deposit_events(history, resource, actors):
     valid = reconciled_delivery_intervals(history, resource)
-    delivered = {}
     if valid:
         dropoffs = {row["id"]: row for index in valid for row in history[index + 1].entities.values()
                     if available_dropoff(row, resource)}
         for building in dropoffs.values():
-            for event in iter_deposits(history, building, resource, history[0].game_s,
-                                       worker_ids=set(actors), interval_indices=valid):
-                actor, when = event["worker_id"], event["game_s"]
-                delivered[actor] = min(when, delivered.get(actor, when))
+            yield from iter_deposits(history, building, resource, history[0].game_s,
+                                     worker_ids=actors, interval_indices=valid)
+
+
+def worker_deliveries(history, resource, actors):
+    """Attribute deposits by the selected workers using reconciled carrying and stock changes."""
+    delivered = {}
+    for event in worker_deposit_events(history, resource, set(actors)):
+        actor, when = event["worker_id"], event["game_s"]
+        delivered[actor] = min(when, delivered.get(actor, when))
     return dict(delivery_game_s=delivered, unconfirmed_actors=sorted(set(actors) - delivered.keys()))
+
+
+def food_source_deliveries(history, actors, *, source_ids=None, previous_sources=None):
+    """Follow observed food loaded at a source through to its first reconciled unloading."""
+    deposits = {(event["worker_id"], event["game_s"]): event
+                for event in worker_deposit_events(history, "food", set(actors))}
+    if not deposits:
+        return {}
+    active = {actor for actor, _ in deposits}
+    known_sources = {}
+    loads = {}
+    delivered = {}
+    for before, after in zip(history, history[1:]):
+        targets = source_ids if source_ids is not None else {
+            sample.entities.get(actor, {}).get("target") for sample in (before, after) for actor in active
+        }
+        for sample in (before, after):
+            known_sources.update((ident, sample.entities[ident]["kind"]) for ident in targets & sample.entities.keys()
+                                 if sample.entities[ident]["kind"] in SOURCES["food"])
+        if not 0 < after.game_s - before.game_s <= 2:
+            loads.clear()
+            continue
+        for actor in active - delivered.keys():
+            old = before.entities.get(actor, {})
+            new = after.entities.get(actor, {})
+            if old.get("kind") != "worker" or new.get("kind") != "worker":
+                loads.pop(actor, None)
+                continue
+            change = new["food"] - old["food"]
+            if change > 0:
+                source = new["target"]
+                if (source != old["target"] or source not in known_sources
+                        or source == (previous_sources or {}).get(actor)):
+                    # The new carry gain cannot establish a load from the selected source.
+                    loads.pop(actor, None)
+                    continue
+                earlier_source, amount = loads.get(actor, (None, 0))
+                loads[actor] = source, (amount if earlier_source == source else 0) + change
+            elif change < 0:
+                source, amount = loads.pop(actor, (None, 0))
+                evidence = deposits.get((actor, after.game_s))
+                if evidence and amount > new["food"]:
+                    # Even if the remaining food came from this load, some of it was delivered.
+                    delivered[actor] = dict(worker_id=actor, game_s=after.game_s, building_id=evidence["building_id"],
+                                            source_id=source, source_kind=known_sources[source])
+        if len(delivered) == len(active):
+            break
+    return delivered
 
 
 def harvest_evidence(condition, history, *, known_targets=None):

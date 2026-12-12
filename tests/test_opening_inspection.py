@@ -138,6 +138,26 @@ class BatchPreviewTests(TestCase):
     def preview(self, actions, **kwargs):
         return batch_preview(dict(actions=actions), self.view, self.context, (), [], turn=4, site_reviews={}, **kwargs)
 
+    def test_batch_reports_when_separate_build_orders_leave_a_carcass_without_workers(self):
+        houses = {ident: dict(entity(ident, "house", position=(x, 21, 0)), build_points=0, required_points=25,
+                              hit_points=1, max_hit_points=550) for ident, x in ((51, 23), (52, 29))}
+        sheep = dict(entity(61, "livestock", food=83, position=(23, 26, 0)), life_state="dead")
+        farmers = {ident: dict(self.snapshot.entities[ident], action=613, target=61) for ident in (30, 31)}
+        frame = replace(self.snapshot, entities={**self.snapshot.entities, **houses, **farmers, 61: sheep})
+        self.view = turn_view(frame)
+        self.context = describe_feudal_turn(self.view, (), (), (), {}, None, post_feudal=False)
+        house_orders = [dict(action="continue_build", target=f"H{target}", actors=[actor], reassign=True)
+                        for target, actor in ((51, 30), (52, 31))]
+        first, second = self.preview(house_orders)["actions"]
+        self.assertEqual([first["status"], second["status"]], ["ready_to_attempt", "ready_to_attempt"])
+        self.assertNotIn("carcasses_left_unattended", first["workforce_change"])
+        self.assertEqual(second["workforce_change"]["carcasses_left_unattended"],
+                         [dict(target="F61", remaining=83, workers_before=[31], workers_after=[])])
+        relief = dict(action="gather", resource="livestock", actors=[32], target="F61")
+        for row in self.preview([relief, *house_orders])["actions"]:
+            self.assertEqual(row["status"], "ready_to_attempt")
+            self.assertNotIn("carcasses_left_unattended", row["workforce_change"])
+
     def test_build_with_only_a_foundation_target_does_not_stop_independent_actions(self):
         house = dict(action="build", building="house", actors=[30], target=51)
         move = dict(action="move", actors=[31], point=[30, 25])
@@ -191,6 +211,29 @@ class BatchPreviewTests(TestCase):
                 self.assertEqual(invalid["reason_code"], "invalid_production_count")
                 self.assertEqual(valid["status"], "ready_to_attempt")
                 self.assertEqual(result["budget"]["projected_remaining"]["food"], 25)
+
+    def test_preview_distinguishes_new_farm_work_from_switching_farms_or_moving(self):
+        tree = entity(50, "wood", wood=100, position=(21, 27, 0))
+        farm = dict(entity(51, "farm", position=(28, 26, 0)), build_points=15, required_points=15,
+                    hit_points=480, max_hit_points=480)
+        empty_farm = dict(farm, id=52, position=(28, 31, 0))
+        entities = {**self.snapshot.entities, 30: dict(self.snapshot.entities[30], action=609, target=50),
+                    31: dict(self.snapshot.entities[31], action=609, target=51), 50: tree, 51: farm, 52: empty_farm}
+        self.view = turn_view(replace(self.snapshot, entities=entities))
+        self.context = describe_feudal_turn(self.view, (), (), (), {}, None, post_feudal=False)
+        build = dict(action="build", building="farm", actors=[30], site="T10")
+        gather = dict(action="gather", resource="food", actors=[31], target="P52", reassign=True)
+        opening, exchange = self.preview([build, gather])["actions"]
+        self.assertEqual([opening["status"], exchange["status"]], ["ready_to_attempt", "ready_to_attempt"])
+        self.assertEqual(opening["workforce_change"]["resource_worker_delta_if_applied"], {"wood": -1})
+        self.assertEqual(opening["workforce_change"]["after_construction_if_gathering"],
+                         dict(resource="food", resource_worker_delta={"wood": -1, "food": 1}))
+        self.assertEqual(exchange["workforce_change"]["resource_worker_delta_if_applied"], {"food": 0})
+
+        move = dict(action="move", actors=[30], point=[30, 25], reassign=True)
+        moving, = self.preview([move])["actions"]
+        self.assertEqual(moving["workforce_change"],
+                         dict(previous_jobs={"wood": 1}, resource_worker_delta_if_applied={"wood": -1}))
 
     def test_batch_reports_queue_conflict_and_projected_food_shortage(self):
         train = dict(action="production", operation="train", item="villager", target="T10")
@@ -275,3 +318,5 @@ class BatchPreviewTests(TestCase):
         self.assertEqual(first["status"], "ready_to_attempt")
         self.assertEqual(after["status"], "requires_live_check")
         self.assertEqual(after["live_check"]["after"], "4.1")
+        self.assertEqual(after["workforce_change"]["timing"], "after_current_work")
+        self.assertNotIn("resource_worker_delta_if_applied", after["workforce_change"])

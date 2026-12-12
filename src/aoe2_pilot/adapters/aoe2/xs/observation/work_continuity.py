@@ -1,9 +1,12 @@
 """Describe current jobs and the work affected by an accepted reassignment."""
 
-from ..bridge.xs_bridge import LABELS, STOCK_BY_SOURCE, idle
+from collections import Counter
+
+from ..bridge.xs_bridge import LABELS, SOURCES, STOCK_BY_SOURCE, idle
 from ..trials.build_evidence import construction_workers
 from .farm_work import farm_assignments
-from .observed_event import event_history, worker_deliveries
+from .food_transition import visible_carcasses
+from .observed_event import event_history, food_source_deliveries, worker_deliveries
 from .workforce import gathering_workers, source_status, vacates_farm, worker_jobs
 
 
@@ -19,6 +22,59 @@ def farm_staffing_choices(workers, jobs):
         groups.setdefault(resource, []).append(actor)
     return {resource: dict(worker_ids=actors, food_workers_delta_if_assigned=None if resource == "unknown"
                            else int(resource != "food")) for resource, actors in groups.items()}
+
+
+def carcass_staffing_change(decision, snapshot, jobs, prior):
+    """Project whether this immediate order leaves a still-edible carcass without its workers."""
+    carcasses = visible_carcasses(snapshot)
+    assigned = {ident: set() for ident in carcasses}
+    for actor, job in jobs.items():
+        source = job.get("source_id")
+        if source in assigned and not job.get("source_unconfirmed"):
+            assigned[source].add(actor)
+    for action in prior:
+        if action.get("queue"):
+            continue
+        actors = action["actors"]
+        for workers in assigned.values():
+            workers.difference_update(actors)
+        target = action.get("target")
+        if action["action"] == "gather" and target in assigned:
+            assigned[target].update(actors)
+    actors = set(decision["actors"])
+    target = decision["target"] if decision["action"] == "gather" else None
+    return [dict(target=f"{LABELS[carcasses[ident]['kind']]}{ident}", remaining=carcasses[ident]["food"],
+                 workers_before=sorted(workers), workers_after=[])
+            for ident, workers in assigned.items() if ident != target and workers and workers <= actors]
+
+
+def preview_work_assignment(decision, snapshot, jobs, *, prior=()):
+    """Compare the selected workers' resource roles if a checked proposal takes effect."""
+    action = decision["action"]
+    if action not in ("gather", "build", "continue_build", "worker_move", "stop"):
+        return None
+    actors = decision["actors"]
+    before = Counter(worker_resource(snapshot.entities.get(actor), jobs.get(actor, {})) for actor in actors)
+    resource = STOCK_BY_SOURCE.get(decision.get("resource"))
+    target = {"resource": resource} if action == "gather" else {}
+    preview = dict(previous_jobs=dict(before), **target)
+    if decision.get("queue"):
+        return dict(preview, timing="after_current_work")
+
+    active_resource = resource if action == "gather" else None
+    delta = None if before["unknown"] else {
+        stock: (len(actors) if stock == active_resource else 0) - before[stock]
+        for stock in SOURCES if stock in before or stock == active_resource
+    }
+    preview["resource_worker_delta_if_applied"] = delta
+    if (before["food"] or before["unknown"]) and (unattended := carcass_staffing_change(decision, snapshot, jobs, prior)):
+        preview["carcasses_left_unattended"] = unattended
+    if action == "build":
+        later_resource = "food" if decision["building"] == "farm" else resource
+        if later_resource is not None:
+            later_delta = None if delta is None else dict(delta, **{later_resource: len(actors) - before[later_resource]})
+            preview["after_construction_if_gathering"] = dict(resource=later_resource, resource_worker_delta=later_delta)
+    return preview
 
 
 def reassignment_review(decision, current, observed, samples):
@@ -189,6 +245,61 @@ def observed_reassignment(review, farms, *, food_workers=None):
             result["current_farm_workers"] = occupants
     if food_workers is not None and "food_workers_before" in review:
         result.update(food_workers_now=food_workers, food_workers_net_change=food_workers - review["food_workers_before"])
+    return result
+
+
+def food_handoffs(snapshot, samples, commands, construction):
+    """Report first deliveries for the latest accepted food source assignments."""
+    sites = {site.get("sequence"): site for site in construction}
+    result = []
+    seen = set()
+    for order in reversed(commands):
+        second = order["game_s"]
+        if second > snapshot.game_s:
+            continue
+        action = order["action"]
+        kind, target = order.get("resource"), order.get("target")
+        structure_id = None
+        if action == "assign_farm":
+            kind = "farm"
+        actors = order.get("actors", ())
+        key = kind, target
+        if action in ("gather", "assign_farm") and kind in SOURCES["food"] and type(target) is int:
+            source_ids = {target}
+        elif action == "build" and order["building"] in ("farm", "mill"):
+            site = sites.get(order.get("sequence"), {})
+            key = order["building"], tuple(order["point"])
+            if site.get("state") == "no_foundation_seen":
+                continue
+            if order["building"] == "farm":
+                kind, target = "farm", site.get("structure_id")
+                source_ids = {target} if target is not None else set()
+            else:
+                target, structure_id = None, site.get("structure_id")
+                source_ids = set(site.get("service_source_ids", ()))
+                if not source_ids:
+                    continue
+        else:
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        evidence = (food_source_deliveries(event_history(snapshot, samples, second), actors, source_ids=source_ids)
+                    if source_ids else {})
+        row = dict(ordered_game_s=second, worker_ids=actors, source_ids=sorted(source_ids),
+                   state="awaiting_first_delivery")
+        if (ident := order.get("action_id")) is not None:
+            row["action_id"] = ident
+        if kind in SOURCES["food"] and target is not None:
+            row["target"] = f"{LABELS[kind]}{target}"
+        if structure_id is not None:
+            row["structure_id"] = structure_id
+        if evidence:
+            row.update(state="first_delivery_observed", first_delivery=min(
+                evidence.values(), key=lambda event: (event["game_s"], event["worker_id"])))
+        result.append(row)
+        if len(result) == 2:
+            break
     return result
 
 

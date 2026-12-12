@@ -16,7 +16,7 @@ from ..trials.feudal_goal import (
     feudal_prompt, feudal_queue_feedback, prerequisite_building_progress, prerequisite_stage, upcoming_research_costs,
 )
 from ..trials.task_mode import decision_tasks, task_progress, task_stockpile_targets
-from .food_tradeoffs import food_tradeoff_context, new_livestock_return_options
+from .food_tradeoffs import food_tradeoff_context, livestock_return_options
 from .food_transition import food_context, food_continuity, food_status
 from .game_observation import build_observation, camera_result, camera_steps, encoded_image
 from .game_observation import map_point_visible, mark_failed_placements, mark_site, resource_search_context
@@ -43,7 +43,7 @@ from .task_build_feedback import attach_build_feedback
 from .task_observation import task_turn_context
 from .work_area import WORK_AREAS, resource_work_area, summarize_work_areas
 from .work_continuity import (
-    build_work_reassignment, farm_queued_followup, farm_staffing_choices, observed_reassignment, queued_gather_requests,
+    build_work_reassignment, farm_queued_followup, farm_staffing_choices, food_handoffs, observed_reassignment, queued_gather_requests,
     recent_resource_reassignments, recent_worker_queue_requests,
 )
 from .workforce import dispatch_descriptions, recent_dispatch, resource_allocation, staffing_context
@@ -280,6 +280,8 @@ def describe_feudal_turn(view, samples, commands, action_failures, previous_work
                                                           queue_requests)
     food["continuity"] = food_continuity(observed, descriptions, open_farms=farm_targets,
                                          rejected_targets=allocation["resources"]["food"].get("recently_rejected_targets", ()))
+    if handoffs := food_handoffs(observed, samples, commands, construction):
+        food["continuity"]["food_handoffs"] = handoffs
     if livestock := livestock_food_options(view):
         farms = allocation["staffing"]["farm_jobs"].get("new_farm") or {}
         food["continuity"].update(livestock, new_farm_sites=farms.get("dropoff_sites", []))
@@ -347,8 +349,8 @@ def economy_decision_context(view, context, samples, commands, *, research_costs
     feedback = observed_action_feedback(view, context, commands, action_feedback, samples=samples, linked=linked)
     actions = action_records(commands, feedback, decision_reasons, linked=linked, construction=context.construction,
                              game_s=view.snapshot.game_s)
-    review = (staffing_review.observe(view.snapshot, allocation, context.production, actions[-6:], turn=turn, samples=samples,
-                                      jobs=view.worker_jobs, rallies=rallies)
+    review = (staffing_review.observe(view.snapshot, allocation, context.production, actions, turn=turn, samples=samples,
+                                      jobs=view.worker_jobs, rallies=rallies, foundations=view.foundations)
               if staffing_review is not None else {})
     if staffing_review is not None and (recovery := staffing_review.food_recovery_options(
             allocation, view.targets, snapshot=view.snapshot, worker_states=view.worker_jobs)):
@@ -401,7 +403,7 @@ def prepare_opening_prompt(view, context, evidence, commands, previous_error, *,
                            knowledge_plan=None, action_feedback=(), decision_reasons=(), pending_items=None,
                            pending_reviews=None, pending_feedback=(), site_review_updates=(), samples=(), castle_trial=False,
                            army_trial=False, staffing_review=None, task_profile=None, task_panel=None,
-                           task_green_marks=None, food_facts=None, previous_observation=None, build_feedback=None):
+                           task_green_marks=None, food_facts=None, build_feedback=None):
     """Build the shared observation and objective progress for either source of tasks."""
     observed, capture_size = view.snapshot, view.capture_size
     descriptions, look_options, last_camera = view.descriptions, view.look_options, view.last_camera
@@ -421,12 +423,17 @@ def prepare_opening_prompt(view, context, evidence, commands, previous_error, *,
     building_budget = planned_building_budget(observed, pending_items.values())
     linked = {link["action_id"] for item in pending_items.values() if (link := item.get("last_action"))}
     rallies = production_rallies(observed, samples, commands, production=context.production)
+    previous_recovery = staffing_review.food_recovery if staffing_review is not None else None
     allocation, action_feedback, actions, review = economy_decision_context(
         view, context, samples, commands, research_costs=research_costs, building_budget=building_budget,
         stockpile_targets=stockpile_targets, action_feedback=action_feedback, decision_reasons=decision_reasons,
         staffing_review=staffing_review, turn=turn, linked=linked, rallies=rallies)
+    recovery_review = review.get("food_recovery") or {}
+    first_delivery = recovery_review.get("first_delivery")
+    redirected_jobs = recovery_review.pop("redirected_jobs", ())
     if staffing_review is not None:
-        pending_items = keep_food_recovery_work(pending_items, staffing_review.food_recovery)
+        recovery = previous_recovery if first_delivery else staffing_review.food_recovery
+        pending_items = keep_food_recovery_work(pending_items, recovery, first_delivery=first_delivery)
     rally_context = {"production_rallies": rallies} if rallies else {}
     if any(row["kind"] == "town_center" for row in rallies):
         rally_context["available_villager_jobs"] = villager_job_options(allocation)
@@ -481,12 +488,13 @@ def prepare_opening_prompt(view, context, evidence, commands, previous_error, *,
                            if "action_id" in (work := item.get("temporary_work") or {})}
     livestock_routes = active_livestock_routes(observed, samples, commands)
     pending_moves = livestock_routes.keys()
-    livestock_returns = new_livestock_return_options(observed, previous_observation, context.food["continuity"],
-                                                      pending_moves)
+    livestock_returns = livestock_return_options(observed, context.food["continuity"], pending_moves)
     if (recovery := review.get("food_recovery")) and (offered := recovery.pop("owned_livestock_offered_for_move", ())):
         remaining = sorted(set(offered) - pending_moves - set(livestock_returns.get("actors", ())))
         if remaining:
             recovery["owned_livestock_offered_for_move"] = remaining
+    delivered_work = {item["id"]: work for item in item_view
+                      if (work := item.get("temporary_work_review")) and "first_delivery" in work}
     food_prompt, food_tradeoffs = food_tradeoff_context(
         observed, food_facts, allocation, context.production, training_progress,
         remaining_trends=context.food["remaining_trends"],
@@ -496,13 +504,15 @@ def prepare_opening_prompt(view, context, evidence, commands, previous_error, *,
         recent_reassignments=recent_resource_reassignments(commands, allocation["resources"], linked=saved_reassignments),
         food_area=context.work_areas.get("food"), livestock_returns=livestock_returns,
         livestock_routes=livestock_routes,
+        delivered_work=delivered_work, first_delivery=first_delivery, redirected_jobs=redirected_jobs,
+        planned_villager_target=villager_target,
     )
     if pending_site_review and pending_site_review["building"] == "mill":
         pending_site_review = dict(pending_site_review,
                                    current_livestock_dropoffs=food_tradeoffs["food"].get("livestock_dropoffs", []))
     shown_reviews = food_tradeoffs.get("due_review", {})
     shown_item_fields = {
-        "temporary_work_review": shown_reviews.get("temporary_work_reviews", {}),
+        "temporary_work_review": shown_reviews.get("temporary_work_reviews", {}) | delivered_work,
         "staffing_dispatch_review": shown_reviews.get("staffing_dispatch_reviews", {}),
     }
     prompt_items = [

@@ -10,6 +10,7 @@ from ..actions.map_action_checks import assess_build_site
 from ..actions.production_orders import is_training_group, production_request, training_item
 from ..bridge.xs_bridge import FEUDAL_BUILDINGS
 from ..observation.resource_ledger import stocks
+from ..observation.work_continuity import preview_work_assignment
 from ..trials.placement_feedback import pending_duplicate
 from .action_batch import (MAX_BATCH_ACTIONS, StepResult, decision_actions, is_farm_group, run_batch, run_farm_group,
                            run_training_group)
@@ -157,6 +158,8 @@ def batch_preview(request, view, context, samples, commands, *, turn, site_revie
             row["workforce_change"] = dict(pending_villagers_added=additional_training(decision, projected_queues))
             if snapshot.backend == "xs":
                 projected_training.append(dict(decision, code=2, player_villagers_created_at_receipt=snapshot.created))
+        elif change := preview_work_assignment(decision, snapshot, view.worker_jobs, prior=simulated):
+            row["workforce_change"] = change
         if snapshot.backend == "aoe2control" and name in ("train", "train_military"):
             projected_queues[training_item(decision)] = decision.get("queue_total", 1)
         simulated.append(decision)

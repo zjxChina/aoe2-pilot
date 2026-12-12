@@ -19,13 +19,16 @@ CAMERA_REACH_TILES = 17
 FOOD_CONTINUITY_GUIDE = (
     "food_continuity 将现有采食来源、仍在携粮的村民和能马上派工的目标分开。"
     "余量为 null 时，当前没有读到可靠余量。羊、浆果、狩猎和农田可以同时供粮。"
+    "unattended_carcasses 列出本轮还有余量、暂未观察到采集岗位的尸体。盖房后追加的采集要等施工结束。"
     "趁羊或浆果还在产粮，可在 pending_items 里记下你选的接续来源和下一步。已知地点可填 site，回查条件由你写入 review_if。"
     "已有同一安排时沿用待办编号更新。你可以维持现有采食，同时决定是否准备另一处食物或开田。"
+    "food_handoffs 记录近期采食安排的新来源。只有 first_delivery_observed 表示已核对该来源的首次交粮。"
+    "开始赶路、带粮或全局库存上涨时，仍可能等待该来源的交粮证据。"
     "owned_livestock 是可移动的己方活家畜。straight_tiles 估算到最近已完工交粮点的可用交付格。"
     "赶家畜用 move，target 可直接用 livestock_dropoffs 的编号，交粮点在画面外也可以下令。"
     "可结合现有食物余量，提前比较接羊、继续采集和新开田。"
     "food_recovery_options 并列显示当前食物、可造田的位置和旧浆果点的回查。"
-    "workers_from_depleted_food 是原食物已采空、尚待确认接上新工作的村民。"
+    "workers_from_depleted_food 是原食物已采空的村民，直到新食物有实测交粮，或已证实转入其他采集工作。"
     "结合他们当前的岗位、open_farms 和 farm_budget 决定如何安排。"
     "berry_rechecks 的 last_seen_remaining 是上次观测余量，current_remaining 为 null 表示本轮余量未知。"
     "farm_builds 是可委托选址的建造参数，仍须自行选择一名村民；reassign_worker_ids 按当前岗位列出，"
@@ -35,6 +38,11 @@ INDEPENDENT_FOOD_GUIDE = (
     "已可采的食物和独立建造可以同批下令。只有后项必须等前项被受理时才填 depends_on；"
     "需要地基完工才能做的派工留到新观察。"
 )
+
+
+def visible_carcasses(snapshot):
+    return {ident: row for ident, row in snapshot.entities.items()
+            if row["kind"] in ("livestock", "hunt") and row.get("life_state") == "dead" and row["food"] > 0}
 
 
 def food_continuity(snapshot, descriptions, *, open_farms=(), rejected_targets=()):
@@ -67,9 +75,18 @@ def food_continuity(snapshot, descriptions, *, open_farms=(), rejected_targets=(
             risky.append(tag)
         else:
             ordinary.setdefault(kind, []).append(tag)
-    return dict(current_work=worked, workers_carrying_food=sorted(carrying),
-                current_targets=ordinary, retaliating_hunt_targets=risky,
-                open_farms=[target for target in open_farms if target not in rejected_targets])
+    result = dict(current_work=worked, workers_carrying_food=sorted(carrying),
+                  current_targets=ordinary, retaliating_hunt_targets=risky,
+                  open_farms=[target for target in open_farms if target not in rejected_targets])
+    unattended = []
+    for ident, row in visible_carcasses(snapshot).items():
+        tag = f"{LABELS[row['kind']]}{ident}"
+        work = worked.get(tag, {})
+        if not work.get("worker_ids") and not work.get("possible_worker_ids"):
+            unattended.append(dict(target=tag, remaining=row["food"]))
+    if unattended:
+        result["unattended_carcasses"] = unattended
+    return result
 
 
 def food_rows(snapshot):

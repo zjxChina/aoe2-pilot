@@ -8,7 +8,7 @@ from aoe2_pilot.adapters.aoe2.xs.observation.economy_knowledge import knowledge_
 from aoe2_pilot.adapters.aoe2.xs.observation.resource_report import dropoff_comparisons, dropoff_focus
 from aoe2_pilot.adapters.aoe2.xs.observation.farm_work import farm_assignments
 from aoe2_pilot.adapters.aoe2.xs.trials.feudal_goal import feudal_prompt
-from aoe2_pilot.adapters.aoe2.xs.observation.food_transition import food_context, food_status
+from aoe2_pilot.adapters.aoe2.xs.observation.food_transition import food_context, food_continuity, food_status
 from aoe2_pilot.adapters.aoe2.xs.observation.pending_item import update_pending_items
 from aoe2_pilot.adapters.aoe2.xs.observation.resource_ledger import resource_ledger
 from aoe2_pilot.adapters.aoe2.xs.observation.prompt_context import OBJECT_COLUMNS
@@ -16,6 +16,7 @@ from aoe2_pilot.adapters.aoe2.xs.observation.turn_observation import describe_fe
 from aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch import command_from
 from aoe2_pilot.adapters.aoe2.xs.actions.action_feedback import ActionCheckError
 from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
+from aoe2_pilot.adapters.aoe2.xs.observation.work_continuity import food_handoffs
 from aoe2_pilot.adapters.aoe2.xs.observation.workforce import dispatch_descriptions, resource_allocation, workforce_context
 from xs_fixtures import entity, sample
 
@@ -25,6 +26,46 @@ def full(second, *entities, food=25):
 
 
 class FoodTransitionTests(unittest.TestCase):
+    def test_new_mill_handoff_refers_to_the_service_area_and_actual_structure(self):
+        order = dict(action="build", building="mill", target=68, resource="berries", game_s=20,
+                     actors=[11], sequence=4, point=[20, 20])
+        site = dict(sequence=4, state="foundation_seen", structure_id=73, service_source_ids=[62, 63])
+        handoff, = food_handoffs(full(22), (), [order], [site])
+        self.assertNotIn("target", handoff)
+        self.assertEqual(handoff["source_ids"], [62, 63])
+        self.assertEqual(handoff["structure_id"], 73)
+
+    def test_unattended_carcasses_require_a_current_positive_dead_reading(self):
+        empty_job = dict(entity(61, "livestock", food=83), life_state="dead")
+        staffed = dict(entity(62, "livestock", food=48), life_state="dead")
+        live = dict(entity(63, "livestock", food=100), life_state="alive")
+        unknown = entity(64, "livestock", food=100)
+        depleted = dict(entity(65, "livestock", food=0), life_state="dead")
+        worker = entity(11, action=613, target=62)
+        view = observe_turn(full(20, empty_job, staffed, live, unknown, depleted, worker),
+                            Image.new("RGB", (1616, 909)), (), {11}, (), feudal_trial=True, map_actions=True)
+        facts = food_continuity(view.snapshot, view.descriptions)
+        self.assertEqual(facts["unattended_carcasses"], [dict(target="F61", remaining=83)])
+
+    def test_new_food_handoff_requires_loading_and_delivering_from_the_new_source(self):
+        center = entity(10, "town_center")
+        berries = entity(62, "berries", food=125)
+        worker = entity(11, target=62, food=8)
+        order = dict(action="gather", action_id="4.1", resource="berries", target=62, actors=[11], game_s=20)
+        started = full(20, center, berries, worker)
+        old_unloaded = full(21, center, berries, dict(worker, target=10, secondary_target=62, food=0), food=33)
+        arrived = full(22, center, berries, dict(worker, food=0), food=33)
+        harvesting = full(23, center, berries, dict(worker, food=3), food=36)
+        unloaded = full(24, center, berries, dict(worker, target=10, food=0), food=39)
+        history = [started, old_unloaded, arrived, harvesting, unloaded]
+        for current in history[:-1]:
+            row, = food_handoffs(current, history, [order], [])
+            self.assertEqual(row["state"], "awaiting_first_delivery")
+        row, = food_handoffs(unloaded, history, [order], [])
+        self.assertEqual(row["state"], "first_delivery_observed")
+        self.assertEqual(row["first_delivery"], dict(worker_id=11, game_s=24, building_id=10,
+                                                     source_id=62, source_kind="berries"))
+
     def test_food_handoff_preserves_unknown_sources_and_offers_current_food(self):
         old = entity(60, "livestock", food=20)
         empty = entity(61, "livestock", food=0)

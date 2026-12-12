@@ -375,6 +375,12 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
     if staffing_review:
         training_note = ("训练理由是近期记录，无法逐单对应新生村民。"
                          if "training_wait" in staffing_review else "")
+        blocked_note = (
+            "blocked_staffing 保留村民上次被退回的工作和本轮岗位，观察到采集或施工进展后移除。"
+            "waiting_game_s 是本次连续空闲或原地无任务的已观察游戏秒，null 表示当前无法确认空闲。"
+            "requires_reassign 表示游戏尚未标为空闲，改派时填写 reassign:true。"
+            "available_villager_jobs 列出当前可采目标、空田、造田地点和没有观察到施工者的地基。"
+            if "blocked_staffing" in staffing_review else "")
         dispatch_note = ""
         if "stocked_dispatches" in staffing_review:
             dispatch_note = (
@@ -383,11 +389,13 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
                 "是否在工作区见 on_site_worker_ids。coverage.demand 为 not_observed 表示这段时间无已知计划费用、支出或待核对扣费，"
                 "仍可能有你尚未提出的用途。请把这个资源的库存和支出、其他资源的缺口"
                 "和自己原来的安排放在一起看。可直接派工的岗位见 current_target_examples，"
-                "回查线索见 recheck_actions；造田选项仍需自行选址。"
+                "回查线索见 recheck_actions 和 vision_actions；造田选项仍需自行选址。"
                 "结合未完成事项，决定继续、开放新岗位，或暂时改派并写明回查条件。")
         food_recovery_note = ""
         if recovery := staffing_review.get("food_recovery"):
-            if recovery["phase"] == "interrupted":
+            if recovery["phase"] == "first_delivery_observed":
+                food_recovery_note = "这批村民已观察到从新来源首次交粮，证据见 first_delivery。"
+            elif recovery["phase"] == "interrupted":
                 interruption = (
                     f"部分采食岗位中断，仍有 {recovery['workers_now']} 人采食，当前没有空田或已确认的可派工食物。"
                     if recovery.get("partial") else "采食中断且没有空田。")
@@ -403,7 +411,8 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
                 food_recovery_note = (
                     "采食回查。" + opportunity + "完工田可能已有农夫，只用 open_farm_ids 中的空田派工。"
                     "核对这批改派人员的当前岗位，并结合新机会决定是否调整。")
-            food_recovery_note += "redirected_workers 中的 resource 是已受理的去向，current_resource 是本轮确认的岗位。"
+            if "redirected_workers" in recovery:
+                food_recovery_note += "redirected_workers 中的 resource 是已受理的去向，current_resource 是本轮确认的岗位。"
         wood_recheck_note = ("原伐木工转去补粮后，本轮仍未确认有人伐木。wood_recheck 给出这批人的当前岗位、"
                              "已经采到食物的证据，以及可直接观察或回查的其他林区。请根据新画面自行决定是否转场、"
                              "调哪些人，以及是否需要交付点。" if "wood_recheck" in staffing_review else "")
@@ -412,7 +421,7 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
             "检查这次分工变化是否需要调整。"
             "旧来源余量为 null 表示未确认。"
             "work_state_unconfirmed 中的人只是暂时没有可核实的采集岗位，仍可能在移动或换目标。"
-            f"{training_note}{dispatch_note}{food_recovery_note}{wood_recheck_note}"
+            f"{training_note}{blocked_note}{dispatch_note}{food_recovery_note}{wood_recheck_note}"
             "由你决定是否维持、改派、准备岗位或续训，理由仍写在 reason。"
             "若安排是临时的，可以在现有待办记下回查条件。\n"
             + json.dumps(staffing_review, ensure_ascii=False))

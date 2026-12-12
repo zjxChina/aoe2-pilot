@@ -375,7 +375,7 @@ class ResourceReportTests(unittest.TestCase):
                 self.assertIn(json.dumps(continuity, ensure_ascii=False), prompt)
                 self.assertEqual(prompt.count('"owned_livestock":'), 1)
 
-    def test_new_remote_livestock_offer_precedes_food_facts_and_skips_past_or_assigned_units(self):
+    def test_remote_livestock_remain_available_across_turns_until_they_reach_a_dropoff(self):
         size = (1616, 909)
         center = entity(10, "town_center", position=(25, 24, 0))
         mill = dict(entity(20, "mill", position=(55, 24, 0)), build_points=35, required_points=35,
@@ -390,32 +390,40 @@ class ResourceReportTests(unittest.TestCase):
                            owned_livestock={ident: herd[ident] for ident in (41, 42, 43, 44, 45)})
         move = dict(action="bring_livestock", actors=[45], point=[27.5, 24.5], target=10,
                     game_s=39, sequence=1, turn=1, code=13)
-        history = (before, observed)
-        view = observe_turn(observed, Image.new("RGB", size), history, {11}, [move], feudal_trial=True, map_actions=True)
-        context = describe_feudal_turn(view, history, [move], (), {}, None, post_feudal=False)
+        waiting = replace(observed, game_s=42)
+        arrived = replace(observed, game_s=90, owned_livestock={**observed.owned_livestock,
+                          41: dict(herd[41], position=(27.5, 23.5, 0)),
+                          42: dict(herd[42], position=(56.5, 24.5, 0)),
+                          45: dict(herd[45], position=(27.5, 24.5, 0))})
+        history = (before, observed, waiting, arrived)
+        expected_return = {"actors": [41, 42], "dropoff_targets": ["T10", "M20"]}
+        expected_route = [dict(actors=[45], target=10, point=move["point"], state="movement_unconfirmed")]
 
         with TemporaryDirectory() as tmp:
             log = Path(tmp) / "actions.jsonl"
-            for profile in (None, EARLY_ECONOMY):
-                for prior, expected in ((before, {"actors": [42], "dropoff_targets": ["T10", "M20"]}),
-                                        (observed, None)):
+            for frame in (observed, waiting, arrived):
+                samples = tuple(row for row in history if row.game_s <= frame.game_s)
+                view = observe_turn(frame, Image.new("RGB", size), samples, {11}, [move], feudal_trial=True, map_actions=True)
+                context = describe_feudal_turn(view, samples, [move], (), {}, None, post_feudal=False)
+                for profile in (None, EARLY_ECONOMY):
                     prompt = prepare_opening_prompt(
                         view, context, {}, [move], None, action_failures=(), auto_scout_result=None,
                         resource_views=(), pending_site_review=None, last_model_choice=None,
                         post_feudal=False, log=log, turn=2, task_profile=profile,
-                        samples=history, previous_observation=prior)[0]
+                        samples=samples)[0]
                     lines = prompt.splitlines()
                     tradeoffs = json.loads(lines[lines.index(FOOD_TRADEOFF_HEADING) + 1])
-                    self.assertEqual(tradeoffs.get("livestock_return_options"), expected)
-                    self.assertEqual(next(iter(tradeoffs)), "livestock_return_options" if expected else "livestock_on_route")
-                    self.assertEqual(tradeoffs["livestock_on_route"], [dict(
-                        actors=[45], target=10, point=move["point"], state="movement_unconfirmed")])
+                    if frame is arrived:
+                        self.assertNotIn("livestock_return_options", tradeoffs)
+                        self.assertNotIn("livestock_on_route", tradeoffs)
+                    else:
+                        self.assertEqual(next(iter(tradeoffs)), "livestock_return_options")
+                        self.assertEqual(tradeoffs["livestock_return_options"], expected_return)
+                        self.assertEqual(tradeoffs["livestock_on_route"], expected_route)
 
         self.assertEqual(active_livestock_routes(observed, history, [move]), {45: (move, "movement_unconfirmed")})
-        arrived = replace(observed, game_s=90, owned_livestock={**observed.owned_livestock,
-                          45: dict(herd[45], position=(27.5, 24.5, 0))})
         later = replace(observed, game_s=120)
-        self.assertEqual(active_livestock_routes(later, (*history, arrived), [move]), {})
+        self.assertEqual(active_livestock_routes(later, history, [move]), {})
 
     def test_due_food_review_offers_camera_and_rebuilds_gather_targets_from_the_new_view(self):
         image = Image.new("RGB", (1616, 909))

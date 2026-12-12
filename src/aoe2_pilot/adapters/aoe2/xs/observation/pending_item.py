@@ -42,17 +42,25 @@ def pending_sites(context):
     return [site for row in context.allocation["resource_report"].values() for site in row["sites"]] + context.survey_sites
 
 
-def keep_food_recovery_work(items, episode):
+def keep_food_recovery_work(items, episode, *, first_delivery=None):
     """Attach accepted redirects to an existing food item without changing its staffing intent."""
     if not episode or not episode["redirected"]:
         return items
     ident = episode.get("pending_item_id")
+    if ident is None and first_delivery is not None:
+        explicit = [ident for ident, item in items.items()
+                    if (work := item.get("temporary_work")) and work["review_resource"] == "food"
+                    and episode["redirected"].keys() & set(work["actors"])]
+        if len(explicit) == 1:
+            ident = explicit[0]
     if ident is None:
         ident = next((ident for ident, item in items.items()
                       if (item.get("staffing_intent") or {}).get("expected_resource") == "food"
                       and not item.get("temporary_work")), None)
     item = items.get(ident)
-    if not item or item.get("temporary_work"):
+    if item is None:
+        return items
+    if (work := item.get("temporary_work")) and (first_delivery is None or work["review_resource"] != "food"):
         return items
     previous = item.get("food_recovery_work", {})
     since_turn = episode["start_turn"]
@@ -61,6 +69,10 @@ def keep_food_recovery_work(items, episode):
     assignments = {row["actor"]: row for row in previous.get("assignments", ())}
     assignments.update((actor, dict(actor=actor, **order)) for actor, order in episode["redirected"].items())
     work = dict(previous, since_turn=since_turn, assignments=[assignments[actor] for actor in sorted(assignments)])
+    if previous.get("since_turn") != since_turn:
+        work.pop("first_delivery", None)
+    if first_delivery is not None:
+        work["first_delivery"] = first_delivery
     if not previous and item["status"] == "deferred" and item.get("review_if"):
         work["use_review_if"] = True
     episode["pending_item_id"] = ident
@@ -353,6 +365,7 @@ def parse_pending_item(request, previous, sites, *, worker_ids=None, game_s=None
         item["food_recovery_work"] = recovery
         if clear_work:
             item["food_recovery_work"] = dict(recovery, assignments=[])
+            item["food_recovery_work"].pop("first_delivery", None)
         elif "review_if" in request and (status == "deferred" or condition is None):
             item["food_recovery_work"] = dict(recovery, use_review_if=condition is not None)
     if not clear_work and (dispatches := (current or {}).get("staffing_dispatches")):
@@ -586,6 +599,8 @@ def temporary_work_review(item, site, snapshot, allocation, worker_states, *, du
             job["accepted_temporary_assignment"] = dict(resource=order["resource"], turn=order["turn"])
     if resource != "food":
         return review
+    if delivery := item.get("food_recovery_work", {}).get("first_delivery"):
+        review["first_delivery"] = delivery
     staffing = allocation["staffing"]
     open_farms = [tag for tag in staffing.get("open_farm_ids", ()) if tag in offered]
     if assignments and open_farms and not recovery.get("use_review_if"):

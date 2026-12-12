@@ -148,7 +148,6 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                                                instructions=instructions, pinned_cards=(BASE_ECONOMY_CARD,))
     assessments = None
     model_timeouts = 0
-    previous_observation = collector.samples()[-1] if feudal_trial else None
     site_reviews = dict(restored_site_reviews or {})
     pending_items = dict(pending_items or {})
     resolver = WindowCapture(Win32CaptureBackend(), clock)
@@ -616,8 +615,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                     pending_reviews=pending_reviews, pending_feedback=pending_feedback,
                     site_review_updates=site_review_updates, samples=samples,
                     staffing_review=staffing_review, task_profile=task_profile, task_panel=task_panel,
-                    task_green_marks=task_green_marks, food_facts=facts, previous_observation=previous_observation,
-                    build_feedback=build_feedback)
+                    task_green_marks=task_green_marks, food_facts=facts, build_feedback=build_feedback)
                 if updated is not pending_items:
                     pending_items = updated
                     save_pending_items()
@@ -664,7 +662,6 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                                  match_tasks=partial(match_remaining_tasks, action_samples=samples, snapshot=observed),
                                  task_profile=task_profile, task_panel=task_panel),
                         })
-                    previous_observation = observed
                 else:
                     answer = requests.ask(images=images, prompt=prompt, timeout_seconds=model_budget, record_usage=record)
                 model_timeouts = 0

@@ -74,8 +74,10 @@ def current_options(allocation, stock):
     rejected = set(row.get("recently_rejected_targets", ()))
     targets = list(dict.fromkeys(target for target in row["current_targets"] if target not in rejected))
     sites = allocation["resource_report"][stock]["sites"]
+    vision = [site["scout_action"] for site in sites if site.get("scout_action")][:2]
+    rechecks = [site["camera_action"] for site in sites if site.get("camera_action") and not site.get("scout_action")][:2]
     return dict(workers_now=row["workers"], current_target_count=len(targets), current_target_examples=targets[:3],
-                recheck_actions=[site["camera_action"] for site in sites if site.get("camera_action")][:2])
+                recheck_actions=rechecks, **({"vision_actions": vision} if vision else {}))
 
 
 def farm_construction(snapshot):

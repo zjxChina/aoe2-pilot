@@ -78,7 +78,7 @@ GAME_ACTIONS_GUIDE = """\n每轮只返回一个JSON对象。action 是本轮请�
 {"action":"inspect_action","action_id":"12.1"} 回查历史提案、投递、游戏回执和已观察到的效果。也可用 sequence 查 XS 序号，或用 entity 查单位、建筑相关的近期六条记录，每次选一种编号。
 {"action":"inspect_workers","actors":[村民数字ID]} 回查这些人的当前岗位、携带和交付状态、可确认的原岗位与其占用情况。
 {"action":"inspect_ledger","resource":"food","window_game_s":30} 查所选资源近期已确认的入库、花费和未归因库存变化。window_game_s 可省略，实际覆盖时长见 observed_window_game_s，采样不够时可能更短。
-{"action":"preview_batch","actions":[与 batch 相同的动作]} 按当前观察估算总花费及每项余量，核对人选、队列、占地、镜头和依赖。requires_live_check 表示实际发令前还有条件需核对。选定后提交 batch。所有只读查询和查卡共用本轮一次查阅机会。
+{"action":"preview_batch","actions":[与 batch 相同的动作]} 按当前观察估算花费、余量和岗位变化，核对人选、队列、占地、镜头和依赖。workforce_change 给出提案生效后的岗位差额，null 表示原岗位未确认。carcasses_left_unattended 表示本步会调走某只尚有余量尸体的最后一批已知采集者，已计入本批前面各步。建造后的采集、追加任务和新人到岗由后续观察核对。requires_live_check 表示发令前还有条件需核对。选定后提交 batch。所有只读查询和查卡共用本轮一次查阅机会。
 派工和建造按村民实际位置选目标。直线超过34格时，先评估是否值得转场，确认后可附 allow_long_travel:true 并写明用途。
 production 的 operation:"cancel" 请单独提交。目前可从 production_queues 的 cancel 取消一个画面已确认的村民训练项，结果不明时先重新观察。
 {"action":"observe","reason":"等待什么或重新核对什么"}

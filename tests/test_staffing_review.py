@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 
 from PIL import Image
 
+from aoe2_pilot.adapters.aoe2.xs.observation.food_tradeoffs import FOOD_TRADEOFF_HEADING
 from aoe2_pilot.adapters.aoe2.xs.observation.pending_item import (
     PENDING_ITEMS_SCHEMA, keep_food_recovery_work, pending_item_view, review_pending_items, update_pending_items,
 )
@@ -33,7 +34,8 @@ def allocation(*, food_workers=(), targets=(), idle=(), pending=0):
                                 current_targets=list(targets))},
         resource_report={"food": {"sites": []}},
         staffing=dict(idle_ids=list(idle), stalled_ids=[], pending_births_at_least=pending,
-                      centers_with_unknown_pending_births=[]),
+                      centers_with_unknown_pending_births=[], current_gather_targets={"food": list(targets)},
+                      open_farm_ids=[]),
     )
 
 
@@ -416,7 +418,7 @@ class StaffingReviewTests(unittest.TestCase):
         repeated = tracker.observe(replace(lost, game_s=25), offered, {}, (), turn=7)
         self.assertNotIn("food_recovery", repeated)
 
-    def test_depleted_food_workers_stay_with_farm_options_until_each_is_observed_harvesting(self):
+    def test_depleted_food_workers_stay_until_food_is_delivered_or_other_work_starts(self):
         tracker = StaffingReview()
         center = entity(99, "town_center")
         berry = entity(21, "berries", food=20)
@@ -457,9 +459,12 @@ class StaffingReviewTests(unittest.TestCase):
         state["staffing"]["open_farm_ids"] = []
         tracker.observe(harvesting, state, {}, (), turn=5, samples=[walking, harvesting])
         options = tracker.food_recovery_options(state, harvesting.entities, snapshot=harvesting)
-        self.assertEqual([row["id"] for row in options["workers_from_depleted_food"]], [12])
+        self.assertEqual([row["id"] for row in options["workers_from_depleted_food"]], [11, 12])
         chopping = sample(23, center, farm, dict(first, target=50, food=2), dict(second, target=31, wood=1))
-        tracker.observe(chopping, state, {}, (), turn=6, samples=[active, harvesting, chopping])
+        tracker.observe(chopping, state, {}, (), turn=6, samples=[active, walking, harvesting, chopping])
+        self.assertEqual(set(tracker.depleted_food_workers), {11})
+        delivered = sample(24, center, farm, dict(first, target=99, food=0), dict(second, target=31, wood=1), food=52)
+        tracker.observe(delivered, state, {}, (), turn=7, samples=[walking, harvesting, chopping, delivered])
         self.assertEqual(tracker.depleted_food_workers, {})
 
     def test_food_recovery_starts_when_former_gatherers_are_already_on_other_jobs(self):
@@ -569,6 +574,97 @@ class StaffingReviewTests(unittest.TestCase):
         self.assertIs(keep_food_recovery_work(items, episode), items)
         view = pending_item_view(items[ident], (), snapshot=snapshot, allocation=state)
         self.assertNotIn("temporary_work_review", view)
+
+    def test_first_food_delivery_keeps_the_current_budget_with_the_redirected_workers(self):
+        center = entity(10, "town_center")
+        berries = entity(62, "berries", food=100, position=(6, 5, 0))
+        tree = entity(31, "wood", wood=100, position=(8, 5, 0))
+        lumberjack = entity(11, action=609, target=31)
+        forager = entity(12, action=609, target=62)
+
+        def frame(second, worker, food, receipt=None, *, wood_worker=lumberjack):
+            return replace(sample(second, center, berries, tree, wood_worker, worker, wood=190, food=food,
+                                  receipt=receipt), age=0, farm_available=True)
+
+        start = frame(20, forager, 89)
+        train = dict(action="train", actors=[], target=10, sequence=1, code=2, game_s=21,
+                     player_villagers_created_at_receipt=start.created)
+        paid = frame(21, forager, 39, dict(sequence=1, code=2, target=10, food_before=89, game_s=21))
+        loaded = frame(22, dict(forager, food=4), 39)
+        returned = dict(forager, target=10, secondary_target=62)
+        delivered = frame(23, returned, 43)
+        next_round = frame(24, returned, 43, wood_worker=dict(lumberjack, action=-1, target=-1))
+        ident = "todo-2-1"
+        plan = {ident: dict(status="active", purpose="接续采食", next_step="留意果丛入库",
+                            staffing_intent=dict(expected_resource="food", actors=[12]))}
+        tracker = StaffingReview()
+        tracker.observe(start, allocation(food_workers=[12], targets=["B62"]), {}, (), turn=5)
+        tracker.food_recovery = dict(
+            start_turn=5, started_game_s=20, phase="recheck", delivered=True, notice_id="food-recheck:5",
+            former_food_workers=[11, 12], previous_sources={11: 61, 12: 61}, baseline_farms=[],
+            redirected={11: dict(resource="wood", turn=5)}, pending_item_id=ident)
+        panel = read_task_panel(EARLY_ECONOMY, dict(screen_tasks=[
+            dict(text="已囤积 39/500 食物。", checked=False),
+            dict(text="已训练 2/21 个村民。", checked=False),
+        ]), loaded.game_s)
+        with TemporaryDirectory() as tmp:
+            log = Path(tmp) / "actions.jsonl"
+            image = Image.new("RGB", (1609, 906))
+
+            def observe(snapshot, history, items, turn):
+                view = observe_turn(snapshot, image, history, (), [train], feudal_trial=True, map_actions=True)
+                context = describe_feudal_turn(view, history, [train], (), {}, None, post_feudal=False)
+                prompt, _, _, items = prepare_opening_prompt(
+                    view, context, {}, [train], None, action_failures=(), auto_scout_result=None, resource_views=(),
+                    pending_site_review=None, last_model_choice=None, post_feudal=False, log=log,
+                    turn=turn, task_profile=EARLY_ECONOMY, samples=history, pending_items=items,
+                    staffing_review=tracker, task_panel=panel)
+                lines = prompt.splitlines()
+                return json.loads(lines[lines.index(FOOD_TRADEOFF_HEADING) + 1]), items
+
+            history = [start, paid, loaded]
+            before, plan = observe(loaded, history, plan, 6)
+            self.assertNotIn("food_supply_after_delivery", before)
+            checkpoint = json.loads(json.dumps(tracker.state()))
+            plan_before_delivery = plan
+            first, plan = observe(delivered, [*history, delivered], plan, 7)
+            supply = first["food_supply_after_delivery"]
+            self.assertEqual(supply["first_delivery"]["game_s"], 23)
+            self.assertEqual(supply["food"]["current_target_remaining_by_source"], {"berries": 100})
+            self.assertEqual((supply["food"]["observed_income"], supply["food"]["observed_spending"]), (4, 50))
+            self.assertEqual(supply["training"]["accepted_pending_births_at_least"], 1)
+            self.assertEqual(supply["training"]["unpaid_food"], (21 - 2 - 1) * 50)
+            self.assertEqual(supply["food"]["food_needed_for_stock_goal_and_orders"], 500 + (21 - 2 - 1) * 50 - 43)
+            self.assertEqual(supply["farm"]["wood_after_one_if_built"], 130)
+            self.assertEqual(supply["temporary_work_reviews"][ident]["current_jobs"][0]["job"], "wood")
+            self.assertNotIn("unlinked_temporary_workers", supply)
+            self.assertIsNone(tracker.food_recovery)
+
+            refreshed, _ = observe(next_round, [*history, delivered], plan, 8)
+            after = refreshed["food_supply_after_delivery"]
+            self.assertEqual(after["first_delivery"], supply["first_delivery"])
+            self.assertEqual(after["temporary_work_reviews"][ident]["current_jobs"][0]["job"], "idle")
+
+            explicit = dict(plan[ident], temporary_work=dict(actors=[11], resource="wood", review_resource="food"))
+            explicit.pop("food_recovery_work")
+            plans = keep_food_recovery_work({ident: explicit}, dict(start_turn=5, redirected={11: dict(resource="wood", turn=5)}),
+                                            first_delivery=supply["first_delivery"])
+            shown, _ = observe(next_round, [*history, delivered], plans, 9)
+            self.assertEqual(shown["food_supply_after_delivery"]["temporary_work_reviews"][ident]["current_jobs"][0]["id"], 11)
+
+            close = dict(id=ident, status="closed", reason="结束旧采食安排")
+            closed, _ = update_pending_items(dict(pending_items=[close]), plan_before_delivery, (), 6)
+            tracker = StaffingReview(checkpoint)
+            tracker.food_recovery["redirected"][12] = dict(resource="wood", turn=5)
+            shown, items = observe(delivered, [*history, delivered], closed, 7)
+            outcome = shown["food_supply_after_delivery"]
+            self.assertEqual(items, {})
+            self.assertEqual(outcome["first_delivery"], supply["first_delivery"])
+            self.assertEqual((outcome["food"], outcome["farm"]), (supply["food"], supply["farm"]))
+            self.assertEqual(outcome["temporary_work_reviews"], {})
+            self.assertEqual(
+                [(job["id"], job["job"], job["accepted_temporary_assignment"]) for job in outcome["unlinked_temporary_workers"]],
+                [(11, "wood", dict(resource="wood", turn=5)), (12, "food", dict(resource="wood", turn=5))])
 
     def test_wood_recheck_waits_for_food_work_and_preserves_the_original_cohort(self):
         tracker = StaffingReview()
@@ -724,22 +820,42 @@ class StaffingReviewTests(unittest.TestCase):
         self.assertFalse(tracker.observe(between_farms, allocation(), {}, (), turn=2, samples=[outside_view]))
         self.assertFalse(tracker.observe(switched, allocation(food_workers=[11]), {}, (), turn=3))
 
-    def test_failed_staffing_notices_are_emitted_for_changed_blockers_only(self):
+    def test_refused_gather_stays_until_each_worker_is_observed_collecting(self):
         tracker = StaffingReview()
-        current = sample(10, entity(11), entity(12))
-        tracker.observe(current, allocation(), {}, (), turn=101)
-        failure = dict(turn=101, action="gather", actors=[11, 12], resource="farm", receipt_status="not_applicable",
-                       reason_code="farm_worker_count", feedback="一块田一次只接一人")
-        output = tracker.observe(replace(current, game_s=12), allocation(), {}, [failure], turn=102)
-        self.assertEqual(output["blocked_staffing"][0]["actors"], [11, 12])
-        tracker.acknowledge()
-        same_failure = dict(failure, turn=102, actors=[11])
-        self.assertFalse(tracker.observe(replace(current, game_s=14), allocation(), {}, [same_failure], turn=103))
-        new_failure = dict(same_failure, turn=103, reason_code="farm_occupied", feedback="这块田已有人")
-        output = tracker.observe(replace(current, game_s=16), allocation(), {}, [new_failure], turn=104)
-        self.assertEqual(output["blocked_staffing"][0]["feedback"], "这块田已有人")
-        tracker.acknowledge()
-        self.assertFalse(tracker.observe(replace(current, game_s=18), allocation(), {}, [new_failure], turn=105))
+        stalled = entity(11, action=613)
+        idle_worker = entity(12)
+        berries = entity(21, "berries", food=50)
+        waiting = sample(10, stalled, idle_worker, berries)
+        work = allocation(idle=[12], targets=["B21"])
+        tracker.observe(waiting, work, {}, (), turn=1)
+        failure = dict(turn=1, action_id="1.1", game_s=12, action="gather", actors=[11, 12], status="not_sent",
+                       receipt_status="not_applicable", reason_code="worker_unavailable", feedback="请附 reassign:true")
+        failed = replace(waiting, game_s=14)
+        report = tracker.observe(failed, work, {}, [failure], turn=2, samples=[waiting])
+        blocked, = report["blocked_staffing"]
+        self.assertEqual(blocked["actors"], [11, 12])
+        self.assertEqual([row["waiting_game_s"] for row in blocked["workers"]], [4, 4])
+        self.assertTrue(blocked["workers"][0]["requires_reassign"])
+        self.assertNotIn("requires_reassign", blocked["workers"][1])
+        self.assertEqual(report["available_villager_jobs"]["gather_targets"], {"food": ["B21"]})
+        self.assertFalse(tracker.acknowledge())
+        tracker = StaffingReview(json.loads(json.dumps(tracker.state())))
+        accepted = dict(turn=2, game_s=16, action="gather", actors=[11, 12], resource="berries", status="accepted",
+                        receipt_status="accepted", target=21)
+        walking = sample(16, dict(stalled, target=21), dict(idle_worker, action=609, target=21), berries)
+        history = [waiting, failed, walking]
+        report = tracker.observe(walking, allocation(food_workers=[11, 12]), {}, [accepted], turn=3, samples=history)
+        self.assertEqual(report["blocked_staffing"][0]["actors"], [11, 12])
+        self.assertTrue(all(row["waiting_game_s"] is None for row in report["blocked_staffing"][0]["workers"]))
+
+        collecting = dict(walking.entities[11], food=1)
+        first_work = sample(17, collecting, walking.entities[12], berries)
+        report = tracker.observe(first_work, allocation(food_workers=[11, 12]), {}, (), turn=4, samples=history)
+        self.assertEqual(report["blocked_staffing"][0]["actors"], [12])
+        second_work = sample(18, collecting, dict(walking.entities[12], food=1), berries)
+        self.assertNotIn("blocked_staffing", tracker.observe(second_work, allocation(food_workers=[11, 12]), {}, (),
+                                                             turn=5, samples=[*history, first_work]))
+        self.assertFalse(tracker.state()["blocked_attempts"])
 
     def test_training_review_requires_an_observed_birth_and_still_unfilled_job(self):
         tracker = StaffingReview()
@@ -856,21 +972,72 @@ class StaffingReviewTests(unittest.TestCase):
         confirmed.acknowledge(delivered)
         self.assertFalse(confirmed.observe(replace(lost, game_s=21), allocation(), {}, (), turn=4))
 
-    def test_same_blocker_reports_new_workers_and_merges_same_turn_attempts(self):
+    def test_retries_update_only_the_workers_in_each_refused_action(self):
         tracker = StaffingReview()
         current = sample(10, entity(11), entity(12), entity(13))
-        tracker.observe(current, allocation(), {}, (), turn=1)
-        blocked = dict(turn=1, action="assign_farm", actor=11, receipt_status="not_applicable",
-                       reason_code="farm_occupied", feedback="田已占用")
-        review = tracker.observe(replace(current, game_s=13), allocation(), {}, [blocked], turn=2)
+        work = allocation(idle=[11, 12, 13])
+        tracker.observe(current, work, {}, (), turn=1)
+        blocked = dict(turn=1, action_id="1.1", game_s=12, action="assign_farm", actor=11, status="not_sent",
+                       receipt_status="not_applicable", reason_code="farm_occupied", feedback="田已占用")
+        review = tracker.observe(replace(current, game_s=13), work, {}, [blocked], turn=2, samples=[current])
         self.assertEqual(review["blocked_staffing"][0]["actors"], [11])
         tracker.acknowledge()
-        batch = [dict(blocked, turn=2, actor=ident) for ident in (11, 12, 13)]
-        review = tracker.observe(replace(current, game_s=17), allocation(), {}, batch, turn=3)
-        self.assertEqual(review["blocked_staffing"][0]["actors"], [12, 13])
-        tracker.acknowledge()
-        self.assertFalse(tracker.observe(replace(current, game_s=21), allocation(), {},
-                                         [dict(blocked, turn=3, actor=13)], turn=4))
+        next_attempt = dict(blocked, turn=2, action_id="2.1", game_s=14, action="build", building="lumber_camp",
+                            actor=12, reason_code="woodline_unconfirmed", feedback="当前只确认到散树")
+        skipped = dict(blocked, turn=2, action_id="2.2", game_s=15, actor=13, status="not_attempted")
+        review = tracker.observe(replace(current, game_s=15), work, {}, [next_attempt, skipped], turn=3)
+        old, new = review["blocked_staffing"]
+        self.assertEqual((old["actors"], old["turn"]), ([11], 1))
+        self.assertEqual((new["actors"], new["feedback"]), ([12], "当前只确认到散树"))
+        retry = dict(next_attempt, turn=3, action_id="3.1", game_s=16, status="rejected", receipt_status="rejected",
+                     site="forest-30", feedback="新镜头还没确认这片树林")
+        review = tracker.observe(replace(current, game_s=17), work, {}, [retry], turn=4)
+        self.assertEqual(review["blocked_staffing"][1]["action_id"], "3.1")
+        self.assertEqual(review["blocked_staffing"][1]["feedback"], "新镜头还没确认这片树林")
+
+    def test_refused_build_enters_prompt_and_stays_through_travel_to_foundation(self):
+        tracker = StaffingReview()
+        center = entity(99, "town_center")
+        worker = entity(11)
+        berries = entity(21, "berries", food=50)
+        foundation = dict(entity(30, "house", position=(5, 5, 0)), build_points=0, required_points=10,
+                          hit_points=1, max_hit_points=550)
+        idle_frame = sample(10, center, worker, berries, foundation)
+        failure = dict(turn=1, game_s=12, action_id="1.1", action="build", delivery="not_sent",
+                       receipt_status="not_applicable", reason_code="woodline_unconfirmed", message="当前只确认到散树",
+                       requested_parameters=dict(actors=[11], building="lumber_camp", site="wood-20"))
+
+        with TemporaryDirectory() as tmp:
+            log = Path(tmp) / "actions.jsonl"
+            history = []
+
+            def prompt(snapshot, turn, feedback=(), profile=None):
+                history.append(snapshot)
+                view = observe_turn(snapshot, Image.new("RGB", (800, 600)), history, (), (),
+                                    feudal_trial=True, map_actions=True)
+                context = describe_feudal_turn(view, history, (), (), {}, None, post_feudal=False)
+                return prepare_opening_prompt(
+                    view, context, {}, (), None, action_failures=(), auto_scout_result=None, resource_views=(),
+                    pending_site_review=None, last_model_choice=None, post_feudal=False, log=log, turn=turn,
+                    samples=history, staffing_review=tracker, action_feedback=feedback, task_profile=profile)[0]
+
+            self.assertNotIn("blocked_staffing", prompt(idle_frame, 1))
+            blocked_prompt = prompt(replace(idle_frame, game_s=14), 2, [failure], profile=EARLY_ECONOMY)
+            self.assertIn('"open_foundation_ids": ["H30"]', blocked_prompt)
+            self.assertIn('"waiting_game_s": 4', blocked_prompt)
+            self.assertIn("当前只确认到散树", blocked_prompt)
+            tracker.acknowledge()
+            worker = dict(worker, action=602, target=30, position=(7, 5, 0))
+            traveling = sample(16, center, worker, berries, foundation)
+            self.assertIn('"blocked_staffing"', prompt(traveling, 3))
+            at_foundation = sample(17, center, dict(worker, position=(6, 5, 0)), berries, foundation)
+            self.assertIn('"blocked_staffing"', prompt(at_foundation, 4))
+            building = dict(foundation, build_points=1)
+            started = sample(18, center, at_foundation.entities[11], berries, building)
+            self.assertNotIn('"blocked_staffing"', prompt(started, 5))
+            events = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(events[1]["staffing_review"]["blocked_staffing"][0]["site"], "wood-20")
+        self.assertNotIn("blocked_staffing", events[-1].get("staffing_review", {}))
 
     def test_a_later_newcomer_prompts_even_when_training_queue_remains(self):
         tracker = StaffingReview()

@@ -15,18 +15,15 @@ RESOURCE_REVIEW_HEADING = "到期待办可用的资源操作"
 FOOD_TRADEOFF_HEADING = "食物接续、木材与出村取舍"
 
 
-def new_livestock_return_options(snapshot, previous, continuity, pending_moves):
-    """Offer newly owned livestock outside the existing delivery areas once per observation change."""
-    if previous is None or not (dropoffs := continuity.get("livestock_dropoffs")):
-        return {}
-    new = snapshot.owned_livestock.keys() - previous.owned_livestock.keys() - pending_moves
-    if not new:
+def livestock_return_options(snapshot, continuity, pending_moves):
+    """Keep unassigned livestock outside delivery areas available until they are on a route."""
+    if not (dropoffs := continuity.get("livestock_dropoffs")):
         return {}
     assigned = {target for row in snapshot.records("worker").values()
                 for target in (row.get("target"), row.get("secondary_target"))}
-    available = new - assigned
+    available = snapshot.owned_livestock.keys() - assigned - pending_moves
     actors = sorted(row["id"] for row in continuity["owned_livestock"] if row["id"] in available
-                    and row["straight_tiles"] > WORK_AREA_TILES)
+                    and row.get("straight_tiles", 0) > WORK_AREA_TILES)
     return dict(actors=actors, dropoff_targets=[row["tag"] for row in dropoffs]) if actors else {}
 
 
@@ -67,9 +64,51 @@ def berry_supply_time(site, targets, trends, game_s):
     return round(remaining * (last - first) / used)
 
 
+def food_supply_after_delivery(tradeoffs, production, delivered_work, *, first_delivery, planned_villager_target,
+                               food_workers, redirected_jobs=()):
+    """Report the current food budget and the original cohort's jobs after a verified handoff."""
+    food, wood, training = (tradeoffs[key] for key in ("food", "wood", "training"))
+    pending = training["accepted_pending_births_at_least"]
+    orders = [row["remaining_after_accepted_orders"] for row in training["task_births"].values()]
+    if planned_villager_target is not None:
+        orders.append(None if pending is None else max(0, planned_villager_target - production["villagers_alive"] - pending))
+    remaining_orders = max(orders) if orders and None not in orders else None
+    unit_cost = training["villager_food_cost"]
+    unpaid_training_food = remaining_orders * unit_cost if remaining_orders is not None and unit_cost is not None else None
+    goal = food["stock_goal"]
+    income = sum(food["observed_income_by_source"].values())
+    spending = food["observed_spending"]
+    remaining = {}
+    for target in food["gather_targets"]:
+        if (amount := target.get("remaining")) is not None:
+            kind = target["kind"]
+            remaining[kind] = remaining.get(kind, 0) + amount
+    first_delivery = first_delivery or max(
+        (work["first_delivery"] for work in delivered_work.values()), key=lambda event: event["game_s"])
+    linked_workers = {job["id"] for work in delivered_work.values() for job in work["current_jobs"]}
+    unlinked_workers = [job for job in redirected_jobs if job["id"] not in linked_workers]
+    return dict(
+        first_delivery=first_delivery,
+        food=dict(stock=food["stock"], workers=food_workers, window_game_s=food["window_game_s"],
+                  observed_income=income, observed_spending=spending,
+                  current_target_remaining_by_source=remaining,
+                  stock_goal=goal, food_needed_for_stock_goal_and_orders=(
+                      max(0, goal + unpaid_training_food - food["stock"])
+                      if goal is not None and unpaid_training_food is not None else None)),
+        training=dict(accepted_pending_births_at_least=pending, remaining_orders=remaining_orders,
+                      villager_food_cost=unit_cost, unpaid_food=unpaid_training_food),
+        farm=dict(wood_stock=wood["stock"], open_farms=food["open_farms"], **wood["farm"]),
+        temporary_work_reviews={
+            ident: {key: work[key] for key in ("state", "current_targets", "current_jobs")}
+            for ident, work in delivered_work.items()},
+        **({"unlinked_temporary_workers": unlinked_workers} if unlinked_workers else {}),
+    )
+
+
 def food_tradeoff_context(snapshot, facts, allocation, production, training_progress, *,
                           remaining_trends, lumber_camp_state, food_goal, due_items,
-                          recent_reassignments=(), food_area=None, livestock_returns=None, livestock_routes=None):
+                          recent_reassignments=(), food_area=None, livestock_returns=None, livestock_routes=None,
+                          delivered_work=None, first_delivery=None, redirected_jobs=(), planned_villager_target=None):
     food = facts["food"]
     resource_report = allocation["resource_report"]
     food_report = resource_report["food"]
@@ -132,6 +171,16 @@ def food_tradeoff_context(snapshot, facts, allocation, production, training_prog
     )
     if recent_reassignments:
         tradeoffs["recent_reassignments"] = recent_reassignments
+    delivered_work = delivered_work or {}
+    supply_note = ""
+    if first_delivery or delivered_work:
+        tradeoffs["food_supply_after_delivery"] = food_supply_after_delivery(
+            tradeoffs, production, delivered_work, first_delivery=first_delivery,
+            planned_villager_target=planned_villager_target, food_workers=food["workers"],
+            redirected_jobs=redirected_jobs)
+        supply_note = ("food_supply_after_delivery 同时给出首次交粮、近期收支、可采余量、"
+                       "待排村民的粮食开销、造田预算和临时改派者的当前岗位。"
+                       "未付的训练开销按已受理队列估算，null 表示余单或费用尚未确认。")
     training_note = ""
     if villager_tasks_covered(training_progress):
         _, reassignable = staffing_candidates(snapshot.records("worker"))
@@ -145,14 +194,16 @@ def food_tradeoff_context(snapshot, facts, allocation, production, training_prog
                          "还要等队首处理、新人出生和上岗。结合本轮岗位与支出决定是否继续出村。")
     reassign_note = ("可用 temporary_work.action_id 把 recent_reassignments 中已受理的改派关联到待办，"
                      "回查条件由你用 review_if 填写。" if recent_reassignments else "")
-    livestock_note = ("livestock_return_options 列出本轮新归己方、仍在交粮区外且无人采集的活家畜。"
+    livestock_note = ("livestock_return_options 列出仍在交粮区外、可赶回且尚未安排采集的己方活家畜。"
                       "可用 move，从 dropoff_targets 选交粮点。何时送、送去哪由你决定。" if livestock_returns else "")
     if returning:
         livestock_note += ("livestock_on_route 中 in_transit 表示位置已变化、正在赶路，"
                            "movement_unconfirmed 表示刚下令，位置待更新。需要改去另一处时可指定新目的地。")
     if any(target["kind"] == "livestock" for target in food_report["ordinary_targets"]):
-        livestock_note += ("牲畜的 life_state 为 dead 表示已宰、余量会逐渐腐坏，alive 表示活体，unknown 表示状态未知。"
-                           "同一处优先集中采一只有余量的尸体。可先把下一只活的赶回等候，采完再宰。"
+        livestock_note += ("牲畜的 life_state 为 dead 表示已死，alive 表示活体，unknown 表示状态未知。"
+                           "牲畜死后，剩余的肉会随游戏时间自动减少，没人采也会腐坏。"
+                           "尽量集中人手，把已经宰的同一只尽快采完。补房优先考虑空闲村民或能暂时调开的伐木工，"
+                           "让正在采羊的人继续采。确实需要调人时，可以先安排接手。可让下一只活羊先回家等候。"
                            "直接派工采活体，或把新人集结点指向活体，都可能提前宰杀。")
     prompt = (f"{FOOD_TRADEOFF_HEADING}\n" + json.dumps(tradeoffs, ensure_ascii=False, separators=(",", ":"))
               + "\n" + livestock_note
@@ -165,7 +216,7 @@ def food_tradeoff_context(snapshot, facts, allocation, production, training_prog
               "open_farms 是本轮确认可接手的空田。build_options 是可尝试的新田选址，建造者由你选。"
               "结合采食来源、木材和队列决定取舍。若把食物接续或开田延到后面，"
               "用 pending_items 记下下一步和 review_if。临时改派可在同一待办写 temporary_work，由派工回执提供实际人选。"
-              + reassign_note + training_note + "\n")
+              + reassign_note + training_note + supply_note + "\n")
     if due_items:
         current_targets = {stock: [tag for tag in balance["current_targets"]
                                    if tag not in balance.get("recently_rejected_targets", ())]
@@ -179,8 +230,8 @@ def food_tradeoff_context(snapshot, facts, allocation, production, training_prog
                              if site["resource_kind"] != "berries" and site["current_target_count"] == 0
                              and site.get("camera_action")],
         )
-        temporary_reviews = {item["id"]: jobs for item in due_items
-                             if (jobs := item.get("temporary_work_review")) and "food_options" in jobs}
+        temporary_reviews = {item["id"]: jobs for item in due_items if item["id"] not in delivered_work
+                             and (jobs := item.get("temporary_work_review")) and "food_options" in jobs}
         staffing_note = ""
         if temporary_reviews:
             review["temporary_work_reviews"] = temporary_reviews
