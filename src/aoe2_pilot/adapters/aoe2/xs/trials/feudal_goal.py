@@ -45,6 +45,8 @@ ECONOMY_GUIDE = (
     "staffing 把还没上岗的人、已接受但尚未核对出生的订单下界、"
     "本轮可用工作和最近食物收支放在一起。"
     "resource_balance 并排给出各资源库存、近期净变化和采集人数。结合下一笔支出和可用岗位决定是否改派。"
+    "资源与岗位对照的 preparation 是下一阶段的筹备费用。shortfall_after_current_costs 扣除了本阶段已知的待付费用，"
+    "null 表示库存或当前费用未知。可结合可采编号、镜头回查和 vision_actions 补视野动作决定何时开始筹备。"
     "stalled_ids 需要显式 reassign:true 才能尝试调动。"
     "recent_training_intents 保留已接受订单的原话和此后全局出生数；出生数按全局统计。"
     "carried_unbanked 是尚未入库的量。workers 和 worker_ids 含按旧目标或携带量推定的岗位。"
@@ -101,17 +103,22 @@ def opening_instructions(*, post_feudal=False, castle_trial=False, army_trial=Fa
     return goal + SELF_TASK_GUIDE + opening_tool_instructions(research=research, army=army)
 
 
-def upcoming_research_costs(snapshot, *, post_feudal, castle_trial):
-    """Return the next age's unpaid resource costs for the current objective."""
+def age_research_costs(snapshot, *, post_feudal, castle_trial):
+    """Return current unpaid costs and any subsequent age worth preparing for."""
     if post_feudal:
-        return {}
-    if snapshot.age == 0 and snapshot.feudal_state in (0, 1):
-        return {"food": snapshot.upgrade_food}
-    feudal_paid = snapshot.age == 0 and snapshot.feudal_state in (2, 4)
-    if castle_trial and (snapshot.age == 1 or feudal_paid) and snapshot.castle_state in (0, 1):
+        return {}, None
+    castle_costs = {}
+    if castle_trial and snapshot.castle_state in (-1, 0, 1):
         costs = {"food": snapshot.castle_food_cost, "gold": snapshot.castle_gold_cost}
-        return {resource: cost for resource, cost in costs.items() if cost is not None}
-    return {}
+        castle_costs = {resource: cost for resource, cost in costs.items() if cost is not None}
+    if snapshot.age == 0 and snapshot.feudal_state in (-1, 0, 1):
+        food = snapshot.feudal_food_cost if snapshot.feudal_state == -1 else snapshot.upgrade_food
+        current = {"food": food} if food is not None else {}
+        preparation = (dict(item="castle", costs=castle_costs, unknown_current_costs=("food",) if food is None else ())
+                       if castle_costs else None)
+        return current, preparation
+    feudal_paid = snapshot.age == 0 and snapshot.feudal_state in (2, 4)
+    return (castle_costs if snapshot.age == 1 or feudal_paid else {}), None
 
 
 def research_blocker(snapshot):

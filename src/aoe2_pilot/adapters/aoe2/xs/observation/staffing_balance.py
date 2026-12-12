@@ -80,6 +80,19 @@ def current_options(allocation, stock):
                 recheck_actions=rechecks, **({"vision_actions": vision} if vision else {}))
 
 
+def preparation_context(allocation, planned_costs, *, item, costs, unknown_current_costs=()):
+    """Show later expenses alongside their job options, outside the current budget."""
+    resources = {}
+    for stock, cost in costs.items():
+        amount = allocation["resources"][stock]["stock"]
+        available = (None if amount is None or stock in unknown_current_costs
+                     else max(0, amount - planned_costs.get(stock, 0)))
+        gap = None if available is None else max(0, cost - available)
+        resources[stock] = dict(cost=cost, stock_after_current_costs=available, shortfall_after_current_costs=gap,
+                                **(current_options(allocation, stock) if gap != 0 else {}))
+    return dict(item=item, resources=resources)
+
+
 def farm_construction(snapshot):
     cost = snapshot.building_cost("farm")
     dropoffs = [f"{LABELS[row['kind']]}{row['id']}" for row in finished_dropoffs(snapshot, "food")]

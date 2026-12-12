@@ -8,7 +8,7 @@ BASE_ECONOMY_CARD = "economy-allocation"
 FOOD_TRANSITION_EXPERIENCE = "food-transition-experience"
 ECONOMY_CARDS = (BASE_ECONOMY_CARD, "food-income", FOOD_TRANSITION_EXPERIENCE, "wood-income", "gold-income",
                  "stone-income", "resource-dropoff", "building-layout", "find-food-xs", "villager-production",
-                 "feudal-prerequisites", "castle-prerequisites", "economic-research")
+                 "feudal-prerequisites", "castle-prerequisites", "economic-research", "fast-castle-experience")
 
 CARD_TOPICS = (
     "普通开局的出村、近期支出和资源分工原则",
@@ -24,6 +24,7 @@ CARD_TOPICS = (
     "核对已完工的封建前置和还缺的类别，比较建筑用途",
     "升城堡的资源、封建建筑前置和城镇中心研发条件",
     "村民、农田、伐木、采金和采石科技的用途及研发队列取舍",
+    "快速城堡时代银牌复盘，出村与补房并行、提前接续食物、封建前安排采金",
 )
 
 KNOWLEDGE_DIRECTORY = (

@@ -13,7 +13,7 @@ from .economy_knowledge import cards_for_context, select_economy_cards
 from .farm_work import farm_assignments
 from ..trials.army_goal import army_progress
 from ..trials.feudal_goal import (
-    feudal_prompt, feudal_queue_feedback, prerequisite_building_progress, prerequisite_stage, upcoming_research_costs,
+    age_research_costs, feudal_prompt, feudal_queue_feedback, prerequisite_building_progress, prerequisite_stage,
 )
 from ..trials.task_mode import decision_tasks, task_progress, task_stockpile_targets
 from .food_tradeoffs import food_tradeoff_context, livestock_return_options
@@ -38,7 +38,7 @@ from .resource_report import dropoff_comparisons, dropoff_focus, mining_survey_f
 from .resource_report import resource_report, scout_site_view
 from .resource_sites import update_resource_rechecks
 from .pending_item import OPEN_STATUSES, keep_food_recovery_work, pending_item_view, pending_sites
-from .staffing_balance import staffing_balance_context, villager_job_options
+from .staffing_balance import preparation_context, staffing_balance_context, villager_job_options
 from .task_build_feedback import attach_build_feedback
 from .task_observation import task_turn_context
 from .work_area import WORK_AREAS, resource_work_area, summarize_work_areas
@@ -338,13 +338,16 @@ def prepare_model_images(view, evidence, output, *, feudal_trial, building_trial
 
 
 def economy_decision_context(view, context, samples, commands, *, research_costs, building_budget, stockpile_targets=None,
-                             action_feedback=(), decision_reasons=(), staffing_review=None, turn, linked=(), rallies=()):
+                             preparation=None, action_feedback=(), decision_reasons=(), staffing_review=None, turn,
+                             linked=(), rallies=()):
     """Use the same receipts, expense comparison and staffing review for either goal entry point."""
     planned_costs = dict(research_costs)
     if building_budget:
         planned_costs["wood"] = building_budget["total_wood"]
     comparison = resource_comparison(context.economy, context.allocation, planned_costs,
                                      stockpile_targets=stockpile_targets)
+    if preparation is not None:
+        comparison["preparation"] = preparation_context(context.allocation, planned_costs, **preparation)
     allocation = dict(context.allocation, comparison=comparison)
     feedback = observed_action_feedback(view, context, commands, action_feedback, samples=samples, linked=linked)
     actions = action_records(commands, feedback, decision_reasons, linked=linked, construction=context.construction,
@@ -418,7 +421,7 @@ def prepare_opening_prompt(view, context, evidence, commands, previous_error, *,
     stockpile_targets = task_stockpile_targets(progress) if progress is not None else None
     resource_stats = visible_resource_stats(observed, capture_size)
     owned_buildings = owned_building_status(observed)
-    research_costs = upcoming_research_costs(observed, post_feudal=post_feudal, castle_trial=castle_trial)
+    research_costs, preparation = age_research_costs(observed, post_feudal=post_feudal, castle_trial=castle_trial)
     pending_reviews = pending_reviews or {}
     building_budget = planned_building_budget(observed, pending_items.values())
     linked = {link["action_id"] for item in pending_items.values() if (link := item.get("last_action"))}
@@ -426,7 +429,8 @@ def prepare_opening_prompt(view, context, evidence, commands, previous_error, *,
     previous_recovery = staffing_review.food_recovery if staffing_review is not None else None
     allocation, action_feedback, actions, review = economy_decision_context(
         view, context, samples, commands, research_costs=research_costs, building_budget=building_budget,
-        stockpile_targets=stockpile_targets, action_feedback=action_feedback, decision_reasons=decision_reasons,
+        stockpile_targets=stockpile_targets, preparation=preparation, action_feedback=action_feedback,
+        decision_reasons=decision_reasons,
         staffing_review=staffing_review, turn=turn, linked=linked, rallies=rallies)
     recovery_review = review.get("food_recovery") or {}
     first_delivery = recovery_review.get("first_delivery")

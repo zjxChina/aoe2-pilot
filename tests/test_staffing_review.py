@@ -22,7 +22,7 @@ from aoe2_pilot.adapters.aoe2.xs.observation.turn_observation import (
 )
 from aoe2_pilot.adapters.aoe2.xs.runtime.runner import play
 from aoe2_pilot.adapters.aoe2.xs.trials.early_economy import EARLY_ECONOMY
-from aoe2_pilot.adapters.aoe2.xs.trials.feudal_goal import feudal_prompt, opening_instructions, opening_tool_instructions, upcoming_research_costs
+from aoe2_pilot.adapters.aoe2.xs.trials.feudal_goal import age_research_costs, feudal_prompt, opening_instructions, opening_tool_instructions
 from aoe2_pilot.adapters.aoe2.xs.trials.records import pending_items_history, staffing_review_history
 from aoe2_pilot.core.model import ModelError
 from xs_fixtures import entity, sample
@@ -320,19 +320,49 @@ class StaffingReviewTests(unittest.TestCase):
 
     def test_only_unpaid_research_costs_contribute_to_current_shortages(self):
         observed = replace(sample(10), age=0, feudal_state=1, feudal_food_cost=460,
-                           castle_food_cost=780, castle_gold_cost=180)
-        self.assertEqual(upcoming_research_costs(observed, castle_trial=True, post_feudal=False), {"food": 460})
+                           castle_state=0, castle_food_cost=780, castle_gold_cost=180)
+        current, preparation = age_research_costs(observed, castle_trial=True, post_feudal=False)
+        self.assertEqual(current, {"food": 460})
+        self.assertEqual(preparation, dict(item="castle", costs={"food": 780, "gold": 180}, unknown_current_costs=()))
+        unavailable = replace(observed, feudal_state=-1, feudal_food_cost=None)
+        current, preparation = age_research_costs(unavailable, castle_trial=True, post_feudal=False)
+        self.assertEqual(current, {})
+        self.assertEqual(preparation["unknown_current_costs"], ("food",))
         castle = replace(observed, age=1, castle_state=1)
-        self.assertEqual(upcoming_research_costs(castle, castle_trial=True, post_feudal=False),
-                         {"food": 780, "gold": 180})
+        self.assertEqual(age_research_costs(castle, castle_trial=True, post_feudal=False),
+                         ({"food": 780, "gold": 180}, None))
         for paid in (2, 4):
             feudal_paid = replace(observed, feudal_state=paid, castle_state=0)
-            self.assertEqual(upcoming_research_costs(feudal_paid, castle_trial=True, post_feudal=False),
-                             {"food": 780, "gold": 180})
-            self.assertEqual(upcoming_research_costs(feudal_paid, castle_trial=False, post_feudal=False), {})
+            self.assertEqual(age_research_costs(feudal_paid, castle_trial=True, post_feudal=False),
+                             ({"food": 780, "gold": 180}, None))
+            self.assertEqual(age_research_costs(feudal_paid, castle_trial=False, post_feudal=False), ({}, None))
         for phase in (replace(castle, castle_state=4), replace(castle, castle_state=2)):
-            self.assertEqual(upcoming_research_costs(phase, castle_trial=True, post_feudal=False), {})
-        self.assertEqual(upcoming_research_costs(castle, castle_trial=False, post_feudal=True), {})
+            self.assertEqual(age_research_costs(phase, castle_trial=True, post_feudal=False), ({}, None))
+        self.assertEqual(age_research_costs(castle, castle_trial=True, post_feudal=True), ({}, None))
+        self.assertEqual(age_research_costs(observed, castle_trial=False, post_feudal=False), ({"food": 460}, None))
+
+    def test_opening_prompt_prepares_for_castle_without_double_counting_feudal_food(self):
+        center = entity(10, "town_center", position=(25, 25, 0))
+        gold = entity(61, "gold", wood=450, position=(29, 26, 0))
+        snapshot = replace(sample(20, center, gold, food=510), camera=(25, 25, 0),
+                           age=0, feudal_state=1, feudal_food_cost=490, castle_state=0,
+                           castle_food_cost=800, castle_gold_cost=200, minerals={"gold": 50})
+        view = observe_turn(snapshot, Image.new("RGB", (1616, 909)), (), (), (), feudal_trial=True, map_actions=True)
+        context = describe_feudal_turn(view, (), (), (), {}, None, post_feudal=False, castle_trial=True)
+        with TemporaryDirectory() as tmp:
+            log = Path(tmp) / "actions.jsonl"
+            prompt, _, _, _ = prepare_opening_prompt(
+                view, context, {}, (), None, action_failures=(), auto_scout_result=None, resource_views=(),
+                pending_site_review=None, last_model_choice=None, post_feudal=False,
+                castle_trial=True, log=log, turn=1)
+        comparison = json.loads(next(line.split("：", 1)[1] for line in prompt.splitlines()
+                                     if line.startswith("资源与岗位对照：")))
+        self.assertEqual(comparison["resources"]["food"]["known_plan_cost"], 490)
+        self.assertNotIn("known_plan_cost", comparison["resources"]["gold"])
+        self.assertEqual(comparison["preparation"]["item"], "castle")
+        food, gold = (comparison["preparation"]["resources"][kind] for kind in ("food", "gold"))
+        self.assertEqual((food["stock_after_current_costs"], food["shortfall_after_current_costs"]), (20, 780))
+        self.assertEqual((gold["shortfall_after_current_costs"], gold["current_target_examples"]), (150, ["G61"]))
 
     def test_unseen_berries_offer_a_recheck_and_farm_options_before_a_staffing_interruption(self):
         tracker = StaffingReview()

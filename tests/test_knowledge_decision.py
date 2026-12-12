@@ -3,8 +3,10 @@ from dataclasses import replace
 from unittest.mock import Mock
 
 from aoe2_pilot.adapters.aoe2.xs.observation.economy_knowledge import load_economy_knowledge, select_economy_cards
+from aoe2_pilot.adapters.aoe2.xs.observation.task_observation import task_instructions
 from aoe2_pilot.adapters.aoe2.xs.runtime.knowledge_decision import KnowledgeDecision
 from aoe2_pilot.adapters.aoe2.xs.runtime.model_requests import ModelRequestBudget
+from aoe2_pilot.adapters.aoe2.xs.trials.fast_castle import FAST_CASTLE
 from aoe2_pilot.adapters.aoe2.xs.trials.feudal_goal import feudal_prompt, opening_instructions
 from aoe2_pilot.core.model import ModelError
 from xs_fixtures import sample
@@ -77,6 +79,24 @@ class KnowledgeDecisionTests(unittest.TestCase):
         self.assertEqual(next_turn.count(self.knowledge[card]), 1)
         self.assertIn('"stock": 64', next_turn)
         self.assertNotIn('"stock": 54', next_turn)
+        self.assertEqual(self.events[0]["status"], "loaded")
+
+    def test_fast_castle_experience_is_discoverable_without_preloading(self):
+        card = "fast-castle-experience"
+        consultation = KnowledgeDecision(self.knowledge, instructions=task_instructions(FAST_CASTLE))
+        cards = select_economy_cards(dict(action="train"))
+        model = Mock()
+        model.ask.side_effect = [dict(action="consult_knowledge", question="如何准备升城堡的资源？", cards=[card]),
+                                 dict(action="observe"), dict(action="observe")]
+        for turn in (1, 2):
+            consultation.ask(model, images=(), prompt=f"本轮观察 {turn}", cards=cards,
+                             deadline=20, record=self.events.append, clock=lambda: 10)
+        first, after_lookup, next_turn = [call.kwargs for call in model.ask.call_args_list]
+        self.assertIn(card, first["system_prompt"])
+        self.assertNotIn(card, cards)
+        self.assertNotIn(self.knowledge[card], first["system_prompt"] + first["prompt"])
+        self.assertEqual(after_lookup["prompt"].count(self.knowledge[card]), 1)
+        self.assertEqual(next_turn["prompt"].count(self.knowledge[card]), 1)
         self.assertEqual(self.events[0]["status"], "loaded")
 
     def test_closing_the_card_keeps_the_supplied_observation(self):
