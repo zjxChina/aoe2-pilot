@@ -56,6 +56,7 @@ ECONOMY_GUIDE = (
     "site 有 camera_action 时可切镜头核对，last_seen_remaining 是历史读数。"
     "historical_mine_ids 是矿区回查线索。已知矿区的旧矿编号可用于 camera，派工仍需本轮可采编号。"
     "build_anchor 是本轮可用于委托选址的 resource_id。回查点需等新画面给出可用资源编号。"
+    "林区的 can_bind_lumber_camp 表示本轮是否确认到可绑定的连片树木。visible 只说明当前看到该区的资源。"
     "林区回查后，bindable_sites 列出本轮可绑定的 site 和 resource_id。scout_action 是可直接提交的补视野 move。"
     "食物报告区分普通目标、会反击的猎物和已确认采空。"
     "recent_gather_order 给出已接受的派工、派工前记录的岗位，以及本轮目标仍对应这条命令的人。"

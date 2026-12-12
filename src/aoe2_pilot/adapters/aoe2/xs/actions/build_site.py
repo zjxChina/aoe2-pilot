@@ -18,7 +18,7 @@ from .dropoff_conflict import dropoff_conflict_check
 from ..observation.game_observation import RESOURCE_QUANTITY, entity_in_playfield, map_point_visible
 from ..observation.resource_report import referenced_site
 from ..observation.resource_sites import RESOURCE_RECOVERY_FIELDS
-from ..observation.work_area import WORK_AREAS, WORK_AREA_TILES, connected_trees
+from ..observation.work_area import MIN_LUMBER_CAMP_TREES, WORK_AREAS, WORK_AREA_TILES, connected_trees
 
 
 AREA_BUILDINGS = {site: building for site, building in WORK_AREAS.values()}
@@ -142,7 +142,8 @@ def passage_risk(geometry, building):
 
 def service_area_option(area, *, infer_recheck=True):
     option = {key: area[key] for key in ("site", "tile", "state", "resource_kind", "build_anchor",
-                                        "known_resources", "current_target_count", *RESOURCE_RECOVERY_FIELDS)
+                                        "known_resources", "current_target_count", "can_bind_lumber_camp",
+                                        *RESOURCE_RECOVERY_FIELDS)
               if key in area}
     if (infer_recheck and not (option.get("scout_action") or option.get("scout_state"))
             and area.get("state") in (None, "reviewed_no_current_target")
@@ -170,11 +171,13 @@ def redundant_dropoff_error(comparison, known_sites=(), *, stage=None):
 def lumber_area_rejection(reason, message, known_sites, *, site=None, anchor_id=None, details=None):
     options = []
     details = dict(details or {}, selected_site=site)
+    details["can_bind_lumber_camp"] = False
     rejected_anchor = f"W{anchor_id}" if anchor_id is not None else None
     for _, area in known_sites:
         option = service_area_option(area, infer_recheck=False)
         if area["site"] == site or (rejected_anchor and option.get("build_anchor") == rejected_anchor):
             option.pop("build_anchor", None)
+            option["can_bind_lumber_camp"] = False
         if area["site"] == site and (option.get("scout_action") or option.get("scout_state")):
             details.pop("camera_action", None)
             details.update({key: option[key] for key in ("tile", "state", *RESOURCE_RECOVERY_FIELDS)
@@ -267,7 +270,7 @@ def resource_area(building, site, anchor_id, targets, snapshot, size, work_areas
         selected = next((row for row in sources if row["id"] == (anchor_id or reported_anchor)), None)
         selected = selected or area_anchor(center, sources, targets)
         group = connected_trees(sources, selected) if selected else []
-        if len(group) < 2:
+        if len(group) < MIN_LUMBER_CAMP_TREES:
             raise lumber_area_rejection(
                 "woodline_unconfirmed", "所选区域目前只确认到散树，伐木场需要绑定当前可确认的连片树林。",
                 known_sites, site=site, anchor_id=anchor_id, details={"source_ids": [row["id"] for row in sources]})

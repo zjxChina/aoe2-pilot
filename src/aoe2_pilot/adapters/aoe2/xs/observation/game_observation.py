@@ -9,7 +9,7 @@ from PIL import ImageDraw
 from ..trials.build_evidence import DROP_OFFS, STOCKS, complete
 from ..actions.building_space import delivery_occupancy, finished_dropoffs, footprint_bounds, nearby_dropoffs
 from .farm_work import farm_assignments
-from ..bridge.xs_bridge import FEUDAL_BUILDINGS, LABELS, MINERAL_QUANTITY_FIELDS, auto_scouting, idle
+from ..bridge.xs_bridge import FEUDAL_BUILDINGS, LABELS, MINERAL_QUANTITY_FIELDS, auto_scouting, idle, worker_dispatch_state
 
 
 COLORS = {"W": "#a9ee6a", "B": "#ff84bd", "F": "#fff1a0", "D": "#ff9966", "V": "#8ad7ff", "T": "#ffffff",
@@ -262,6 +262,8 @@ def build_observation(snapshot, image, initial, *, map_actions=False, farms=None
         if kind == "worker":
             details = dict(idle=idle(entity), new=ident not in initial, work_target=entity["target"],
                            wood=entity["wood"], food=entity["food"])
+            if map_actions:
+                details["assignment_state"] = worker_dispatch_state(entity)
         if kind == "scout":
             details = dict(on_screen=on_map, auto_scouting=auto_scouting(entity),
                            distance_from_camera=round(dist(entity["position"][:2], snapshot.camera[:2]), 1))

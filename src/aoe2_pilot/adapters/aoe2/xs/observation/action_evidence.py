@@ -14,6 +14,7 @@ from ..trials.build_evidence import complete, construction_workers, unfinished_b
 from .game_observation import RESOURCE_QUANTITY
 from .production import town_center_targets, training_observation
 from .production_rally import rally_evidence
+from .resource_report import referenced_site
 from .resource_sites import RESOURCE_RECOVERY_FIELDS, find_resource_site, site_recheck, site_targets
 from .work_area import WORK_AREA_TILES
 from .work_continuity import build_work_reassignment, observed_reassignment
@@ -89,7 +90,7 @@ def action_records(commands, feedback, reasons=(), *, limit=6, linked=(), constr
         details = entry.get("details") or {}
         if last_seen := details.get("last_seen_resource"):
             row["last_seen_resource"] = last_seen
-        for key in ("farm_options", "resource_options", "castle_buildings", "farm", "worker",
+        for key in ("farm_options", "resource_options", "castle_buildings", "farm", "worker", "workers",
                     "already_targeted", "already_queued", "current_target", "conflicting_build",
                     "existing_markets", "market_trade_supported", "passage_gaps", "reduced_access",
                     "footprint_blockers", "town_center_spacing", "redundant_dropoff", "same_area_candidate", "site_alternative",
@@ -194,9 +195,14 @@ def resource_recheck(view, report, samples, entry, commands=()):
     if source[quantity] <= 0 or view.snapshot.entities.get(ident, {}).get(quantity, source[quantity]) <= 0:
         return None
     point = source["position"][:2]
-    nearby = [row for row in report.get(stock, {}).get("sites", ()) if row.get("resource_kind", stock) == kind
+    sites = report.get(stock, {}).get("sites", ())
+    berry_site = referenced_site(sites, f"berries-{ident}") if kind == "berries" else None
+    if kind == "berries" and berry_site is None and (entry.get("details") or {}).get("berry_site"):
+        return None
+    nearby = [row for row in sites if row.get("resource_kind", stock) == kind
               and dist(row["tile"], point) <= WORK_AREA_TILES]
-    site = min(nearby, key=lambda row: (ident not in row.get("source_ids", ()), dist(row["tile"], point)), default=None)
+    site = berry_site or min(
+        nearby, key=lambda row: (ident not in row.get("source_ids", ()), dist(row["tile"], point)), default=None)
     if site is not None:
         recovery = site_recheck(view, site, commands) if not site.get("current_target_count") or site.get("camera_action") else {}
     else:
@@ -214,7 +220,8 @@ def resource_recheck(view, report, samples, entry, commands=()):
             recovery = dict(camera_action=dict(action="camera", direction=direction))
     if recovery:
         return dict(recovery, last_seen_game_s=sighting.game_s,
-                    last_seen_resource=dict(kind=kind, remaining=source[quantity], game_s=sighting.game_s))
+                    last_seen_resource=dict(kind=kind, remaining=source[quantity], game_s=sighting.game_s),
+                    **({"berry_site": berry_site["site"]} if berry_site else {}))
     return None
 
 
@@ -228,11 +235,12 @@ def observed_action_feedback(view, context, commands, feedback, *, samples=(), l
                 if seq not in recent_sequences and order.get("action_id") in linked)
     result = []
     for entry in chain(feedback, recalled):
-        if context is not None and (recheck := resource_recheck(view, context.allocation["resource_report"],
-                                                                samples, entry, commands)):
-            details = {key: value for key, value in (entry.get("details") or {}).items()
-                       if key not in RESOURCE_RECOVERY_FIELDS}
-            entry = dict(entry, details=dict(details, **recheck))
+        if context is not None:
+            recheck = resource_recheck(view, context.allocation["resource_report"], samples, entry, commands)
+            details = entry.get("details") or {}
+            if recheck or "berry_site" in details:
+                refreshed = {key: value for key, value in details.items() if key not in RESOURCE_RECOVERY_FIELDS}
+                entry = dict(entry, details=dict(refreshed, **(recheck or {})))
         if (context is not None and entry["action"] == "gather"
                 and entry.get("reason_code") in ("site_without_gather_target", "target_unavailable", "resource_depleted")):
             params = entry.get("applied_parameters") or entry.get("requested_parameters", {})

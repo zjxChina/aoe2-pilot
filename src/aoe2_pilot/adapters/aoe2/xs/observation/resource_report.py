@@ -7,7 +7,9 @@ from ..actions.building_space import delivery_occupancy, finished_dropoffs, near
 from ..bridge.xs_bridge import LABELS, STOCK_BY_SOURCE, idle
 from .food_transition import FOOD_KINDS
 from .game_observation import RESOURCE_QUANTITY, map_point_visible
-from .work_area import CAMERA_REACH_TILES, MIN_FOREST_TREES, WORK_AREAS, WORK_AREA_TILES, connected_trees
+from .work_area import (
+    CAMERA_REACH_TILES, MIN_FOREST_TREES, MIN_LUMBER_CAMP_TREES, WORK_AREAS, WORK_AREA_TILES, connected_trees,
+)
 
 
 WOOD_SITE_PREFIXES = ("wood", "forest")
@@ -315,7 +317,7 @@ def resource_report(snapshot, samples, current_targets, descriptions, food, farm
 
 def woodline_anchor(trees):
     trees = tuple(trees)
-    return next((tree["id"] for tree in trees if len(connected_trees(trees, tree)) > 1), None)
+    return next((tree["id"] for tree in trees if len(connected_trees(trees, tree)) >= MIN_LUMBER_CAMP_TREES), None)
 
 
 def observed_sites(snapshot, kind, last_seen, current_targets, camera_steps, full_views=(), *, occupied=None):
@@ -372,6 +374,8 @@ def observed_sites(snapshot, kind, last_seen, current_targets, camera_steps, ful
                     sighting_game_s=[min(measured_times), max(measured_times)] if measured_times else [],
                     current_target_count=len(visible),
                     current_remaining=sum(snapshot.entities[ident][quantity] for ident in visible) if visible else None)
+        if kind == "wood":
+            site["can_bind_lumber_camp"] = anchor_id is not None
         if len(measured) < len(group):
             site["position_only_resources"] = len(group) - len(measured)
         if kind in ("gold", "stone"):

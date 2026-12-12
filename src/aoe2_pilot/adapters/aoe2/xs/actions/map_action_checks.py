@@ -14,10 +14,12 @@ from .dropoff_conflict import dropoff_conflict_check
 from .build_site import layout_for_point, nearby_farm_points, occupied_tiles, overlaps_resource_tiles, recent_resource_obstacles
 from .action_feedback import ActionCheckError
 from .worker_queue import bind_worker_queue
-from ..bridge.xs_bridge import LABELS, RESOURCES, available_worker, command_verb, constructing
+from ..bridge.xs_bridge import LABELS, RESOURCES, command_verb, worker_dispatch_state
 from ..observation.game_observation import RESOURCE_QUANTITY, entity_in_playfield, map_point_visible
 from ..observation.site_review import site_review_key
-from ..observation.work_area import DELIVERY_HISTORY_GAME_S, MIN_FOREST_TREES, WORK_AREA_TILES, connected_trees
+from ..observation.work_area import (
+    DELIVERY_HISTORY_GAME_S, MIN_FOREST_TREES, MIN_LUMBER_CAMP_TREES, WORK_AREA_TILES, connected_trees,
+)
 
 
 REJECTIONS = {
@@ -35,20 +37,32 @@ LOCAL_VILLAGER_TRAVEL_TILES = 34
 
 def require_available_worker(actor, observed, current, reassign):
     for snapshot in (observed, current):
-        worker = snapshot.entities.get(actor)
-        if not worker or worker["kind"] != "worker":
-            state = "unavailable"
-            message = f"村民 {actor} 在游戏 {snapshot.game_s} 秒的校验观察中不可用，请从新观察里选人。"
-        elif available_worker(worker, reassign):
+        state = worker_dispatch_state(snapshot.entities.get(actor))
+        if state == "idle" or (state == "requires_reassign" and reassign):
             continue
-        elif constructing(worker):
-            state, message = "building", f"村民 {actor} 正在施工，请等其完工或另选人。"
+        if state == "unavailable":
+            message = f"村民 {actor} 在游戏 {snapshot.game_s} 秒的校验观察中不可用，请从新观察里选人。"
+        elif state == "building":
+            message = f"村民 {actor} 正在施工，请等其完工或另选人。"
         else:
-            state = "requires_reassign"
             message = (f"村民 {actor} 未确认空闲。"
                        "如果确定要调动这名村民，请附 reassign:true。")
         raise ActionCheckError("worker_unavailable", message,
                                details={"worker": {"id": actor, "state": state, "game_s": snapshot.game_s}})
+
+
+def require_available_workers(actors, observed, current, reassign, *, already_targeted=()):
+    failures = []
+    for actor in actors:
+        try:
+            require_available_worker(actor, observed, current, reassign)
+        except ActionCheckError as error:
+            failures.append(error)
+    if failures:
+        details = dict(failures[0].details, workers=[error.details["worker"] for error in failures])
+        if already_targeted:
+            details["already_targeted"] = list(already_targeted)
+        raise ActionCheckError("worker_unavailable", " ".join(map(str, failures)), details=details)
 
 
 def check_villager_travel(decision, snapshot, point, *, start=None, starts=None):
@@ -204,7 +218,9 @@ def recheck_build_binding(decision, snapshot, size):
         anchor = area_anchor(ground["region"], sources, snapshot.entities)
         decision.update(resource_id=anchor["id"] if anchor else None,
                         resource=anchor["kind"] if anchor else None)
-    if decision["building"] == "lumber_camp" and (anchor is None or len(connected_trees(sources, anchor)) < 2):
+    if decision["building"] == "lumber_camp" and (
+        anchor is None or len(connected_trees(sources, anchor)) < MIN_LUMBER_CAMP_TREES
+    ):
         raise ActionCheckError("woodline_unconfirmed", "执行前的新观察未能确认原先绑定的连片树林，请回查该资源区。",
                                details={"region": ground["region"], "source_ids": ground["source_ids"]})
 

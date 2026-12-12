@@ -189,7 +189,8 @@ def play(args, collector, model, initial_snapshot, deadline, *,
     def record_pending_outcomes(results=None, *, overflow=0):
         nonlocal pending_items
         outcomes = linked_step_outcomes(pending_feedback, turn, results, overflow=overflow, feedback=action_feedback)
-        updated = settle_pending_actions(pending_items, outcomes, commands=commands)
+        updated = settle_pending_actions(pending_items, outcomes, commands=commands,
+                                        feedback=(row for row in action_feedback if row["turn"] == turn))
         if updated is not pending_items:
             pending_items = updated
             save_pending_items()

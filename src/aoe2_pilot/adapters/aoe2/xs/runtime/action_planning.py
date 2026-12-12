@@ -7,6 +7,7 @@ from ..actions.production_orders import production_request
 from ..actions.rally import parse_rally
 from ..actions.resource_orders import resolve_gather_site
 from ..actions.unit_orders import UNIT_ACTIONS, parse_unit_order
+from ..observation.action_evidence import resource_recheck
 from ..trials.placement_feedback import placement_constraints
 
 
@@ -37,11 +38,20 @@ def resolve_action(request, view, economy, samples, commands, sent, *, farm_fail
     else:
         delegated = feudal and name == "gather" and request.get("site") is not None
         resolved = resolve_gather_site(request, view, economy, commands) if delegated else game_request
-        decision = parse_decision(resolved, view.targets, map_actions=map_actions, feudal=feudal,
-                                  castle=castle or (task_mode and name == "research_castle"),
-                                  survey_sites=economy.survey_sites if feudal else (),
-                                  farm_targets=economy.farm_targets if feudal else (),
-                                  farm_states=view.farm_states, camera_steps=view.look_options)
+        try:
+            decision = parse_decision(resolved, view.targets, map_actions=map_actions, feudal=feudal,
+                                      castle=castle or (task_mode and name == "research_castle"),
+                                      survey_sites=economy.survey_sites if feudal else (),
+                                      farm_targets=economy.farm_targets if feudal else (),
+                                      farm_states=view.farm_states, camera_steps=view.look_options)
+        except ActionCheckError as error:
+            if feudal and name == "gather" and not delegated and error.reason_code == "invalid_target":
+                rejection = dict(action=name, reason_code=error.reason_code, requested_target=resolved.get("target"),
+                                 requested_parameters=resolved)
+                recovery = resource_recheck(view, economy.allocation["resource_report"], samples, rejection, commands)
+                if recovery and "berry_site" in recovery:
+                    error.details = dict(error.details or {}, **recovery)
+            raise
         if delegated:
             decision["site"] = resolved["site"]
     if "queue_total" in game_request and feudal:

@@ -14,6 +14,7 @@ from .economic_research import research_building
 
 WORK_ACTIONS_GUIDE = """
 派工用 {"action":"gather","actors":[村民数字ID],"target":本轮资源编号,"reason":"依据"}。从本轮 current_targets 选可派工目标。resource 可省略，也可填与目标匹配的资源大类或具体类型。调动正在工作的村民时填 reassign:true。单条采集命令最多发送六人。提交超过六人时可拆成多条，或用 reassign:true 显式整组改派，由回执列出尚未发送的人选。
+村民的 assignment_state 是派工校验状态。idle 可直接指派，requires_reassign 要显式附 reassign:true，building 正在施工。work_target 给出当前目标编号；目标相同的村民可先观察进展。
 也可用 {"action":"gather","actors":[村民数字ID],"site":本轮资源区或工作区编号}，由工具在同一区选具体采集对象。site 与 target 两项选一。工作区内有多种食物时用 resource 指定具体类型，例如 berries。没有可派工编号时可用结果里的回看或补视野动作。
 编号失效时，若 action_summary 有 camera_action，可回查旧地点。last_seen_resource 是上次读数，回查后用新观察提供的编号派工。
 派村民耕田也用 gather，从 farm_targets 选空田，每块田只派一人。造新田用 {"action":"build","building":"farm","actors":[村民数字ID],"site":交粮点编号}，从 farm_jobs 的 new_farm.dropoff_sites 选已完工的城镇中心或磨坊。手选田位时给 point:[地图X,地图Y] 并省略 site。farm_jobs 的 open_farms_to_recheck 和 new_farm.sites_to_recheck 提供回看动作，切回后按新画面核对。

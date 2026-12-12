@@ -21,7 +21,7 @@ MAX_PENDING_ITEMS = 3
 OBJECTIVES_EXAMPLE = {"buildings": {"house": 1}, "villagers": 8, "stockpile": {"food": 240}}
 ITEM_FIELDS = ("purpose", "next_step", "site", "temporary_work", "staffing_intent", "after_delivery",
                "review_if", "planned_buildings", "planned_villager_target", "search_for", "food_recovery_work",
-               "staffing_dispatches", "staffing_dispatch_turn", "objectives")
+               "staffing_dispatches", "staffing_dispatch_turn", "objectives", "berry_recheck")
 PENDING_ITEMS_SCHEMA = 3
 STAGE_NAMES = ("黑暗", "封建", "城堡", "帝王")
 STAGE_PURPOSE = re.compile(
@@ -345,6 +345,10 @@ def parse_pending_item(request, previous, sites, *, worker_ids=None, game_s=None
         if problem:
             return None, problem
         item["temporary_work"] = work
+    if (current and (recheck := current.get("berry_recheck"))
+            and purpose_key(item["purpose"]) == purpose_key(current["purpose"])
+            and site in (current.get("site"), recheck["site"])):
+        item["berry_recheck"] = recheck
     if recovery := (current or {}).get("food_recovery_work"):
         item["food_recovery_work"] = recovery
         if clear_work:
@@ -421,7 +425,7 @@ def review_pending_items(items, facts, turn, *, snapshot=None, samples=()):
     return updated, reviews
 
 
-def settle_pending_actions(items, outcomes, *, commands=()):
+def settle_pending_actions(items, outcomes, *, commands=(), feedback=()):
     """Record accepted staffing dispatches and update the exact linked action."""
     updated = items
     for ident, item in items.items():
@@ -445,6 +449,36 @@ def settle_pending_actions(items, outcomes, *, commands=()):
                     updated_item["temporary_work"] = work
                 else:
                     link["temporary_work_error"] = problem
+    return keep_berry_rechecks(updated, feedback)
+
+
+def keep_berry_rechecks(items, feedback):
+    """Save the known area on the item associated with a stale berry dispatch."""
+    updated = items
+    for entry in feedback:
+        details = entry.get("details") or {}
+        if not (site := details.get("berry_site")) or not (action := entry.get("action_id")):
+            continue
+        open_items = {ident: item for ident, item in updated.items() if item["status"] in OPEN_STATUSES}
+        matches = [ident for ident, item in open_items.items()
+                   if (item.get("last_action") or {}).get("action_id") == action]
+        if not matches:
+            matches = [ident for ident, item in open_items.items() if item.get("site") == site]
+        if not matches:
+            matches = [ident for ident, item in open_items.items() if item.get("search_for") == "berries"]
+        if not matches:
+            matches = [ident for ident, item in open_items.items()
+                       if item.get("search_for") == "food"
+                       or (item.get("staffing_intent") or {}).get("expected_resource") == "food"
+                       or (item.get("temporary_work") or {}).get("review_resource") == "food"]
+        if len(matches) == 1:
+            ident = matches[0]
+            item = updated[ident]
+            recheck = dict(site=site, action_id=action, requested_target=entry["requested_target"])
+            if item.get("berry_recheck") != recheck:
+                if updated is items:
+                    updated = dict(items)
+                updated[ident] = dict(item, berry_recheck=recheck)
     return updated
 
 
@@ -636,6 +670,12 @@ def pending_item_view(item, sites, *, snapshot=None, allocation=None, samples=()
                         and (row.get("scout_action") or row.get("scout_state"))), None)
         if recheck:
             result["search_review"]["site_recheck"] = {key: recheck[key] for key in ("site", *keys) if key in recheck}
+    if saved := item.get("berry_recheck"):
+        berry_site = referenced_site(sites, saved["site"])
+        result["berry_recheck"] = (dict(saved, **{key: berry_site[key] for key in keys if key in berry_site})
+                                   if berry_site else dict(saved, state="reference_not_in_current_report"))
+        if berry_site and berry_site["site"] != saved["site"]:
+            result["berry_recheck"]["matched_site"] = berry_site["site"]
     if snapshot is not None and "after_delivery" in item:
         result["after_delivery_review"] = delivery_review(item["after_delivery"], snapshot, samples)
     temporary = "temporary_work" in item or bool(recovery.get("assignments"))

@@ -107,7 +107,8 @@ def inspect_site(request, view, context, commands):
         rows = site_targets(site, view.targets)
         known = {key: site[key] for key in ("site", "tile", "resource_kind", "build_anchor", "known_resources",
                                            "state", "last_seen_remaining", "last_seen_game_s", "sighting_game_s",
-                                           "last_checked_game_s", "position_only_resources") if key in site}
+                                           "last_checked_game_s", "position_only_resources",
+                                           "can_bind_lumber_camp") if key in site}
         destinations = nearby_dropoffs(site["tile"], dropoffs, occupied)[:3]
         if site.get("worker_ids"):
             work = [site]
@@ -123,7 +124,7 @@ def inspect_site(request, view, context, commands):
             detail["open_farms"] = farms
         if work:
             detail["work_area_delivery"] = [delivery_comparison(area, ()) for area in work]
-        if not rows and not farms:
+        if (not rows and not farms) or site.get("can_bind_lumber_camp") is False:
             detail.update(site_recheck(view, site, commands))
         details.append(detail)
     return dict(status="observed", resource=resource, observed_game_s=view.snapshot.game_s, sites=details)

@@ -412,6 +412,14 @@ def available_worker(unit, reassign):
             and (reassign or (unit["target"] == -1 and unit["action"] == -1)))
 
 
+def worker_dispatch_state(unit):
+    if not unit or unit["kind"] != "worker":
+        return "unavailable"
+    if constructing(unit):
+        return "building"
+    return "idle" if idle(unit) else "requires_reassign"
+
+
 def auto_scouting(unit):
     return unit.get("scouting") is True or unit["action"] == AUTO_SCOUT_ACTION or unit["order"] == AUTO_SCOUT_ORDER
 

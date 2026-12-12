@@ -10,18 +10,19 @@ from unittest.mock import Mock, patch
 
 from PIL import Image
 
-from aoe2_pilot.adapters.aoe2.xs.actions.action_feedback import ActionCheckError, record_action_feedback
+from aoe2_pilot.adapters.aoe2.xs.actions.action_feedback import ActionCheckError, action_feedback_entry, record_action_feedback
 from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
 from aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch import command_from, dispatch_command
 from aoe2_pilot.adapters.aoe2.xs.observation.production import town_center_production, training_observation
 from aoe2_pilot.adapters.aoe2.xs.observation.action_evidence import (
     action_facts, action_records, observed_action_feedback, recent_action_summary,
 )
-from aoe2_pilot.adapters.aoe2.xs.observation.pending_item import pending_item_view, update_pending_item
+from aoe2_pilot.adapters.aoe2.xs.observation.pending_item import PENDING_ITEMS_SCHEMA, pending_item_view, update_pending_item
 from aoe2_pilot.adapters.aoe2.xs.observation.prompt_context import action_summary_for_prompt
 from aoe2_pilot.adapters.aoe2.xs.observation.turn_observation import describe_feudal_turn, observe_turn
+from aoe2_pilot.adapters.aoe2.xs.runtime.action_planning import resolve_action
 from aoe2_pilot.adapters.aoe2.xs.trials.feudal_goal import feudal_prompt
-from aoe2_pilot.adapters.aoe2.xs.trials.records import pending_journal_outcomes
+from aoe2_pilot.adapters.aoe2.xs.trials.records import pending_items_history, pending_journal_outcomes
 
 from xs_fixtures import entity, sample
 
@@ -131,6 +132,54 @@ class DecisionContinuityTests(unittest.TestCase):
                 self.assertEqual(row["last_seen_resource"], dict(kind=kind, remaining=100, game_s=8))
                 depleted = replace(earlier, entities={10: center, 50: dict(source, **{quantity: 0}), 51: nearby})
                 self.assertEqual(observed_action_feedback(view, context, (), [entry], samples=[depleted]), [entry])
+
+    def test_stale_berry_receipt_retains_recheck_on_the_existing_food_item(self):
+        worker = entity(11, position=(26, 88, 0))
+        first = entity(50, "berries", food=100, position=(26.5, 82.5, 0))
+        second = dict(first, id=51, position=(27.5, 83.5, 0))
+        earlier = replace(sample(8, worker, first, second), camera=(26, 83, 0), view_scope="full")
+        current = replace(sample(12, worker), camera=(24, 94, 0), view_scope="full")
+        frame = Image.new("RGB", (1616, 909))
+        view = observe_turn(current, frame, [earlier], (), (), feudal_trial=True, map_actions=True)
+        context = describe_feudal_turn(view, [earlier], (), (), {}, None, post_feudal=False)
+        camera = dict(action="camera", site="berries-50")
+        for target in (51, "B51"):
+            request = dict(action="gather", resource="food", target=target, actors=[11])
+            with self.assertRaises(ActionCheckError) as raised:
+                resolve_action(request, view, context, [earlier], (), (), map_actions=True)
+            error = raised.exception
+            self.assertEqual(error.reason_code, "invalid_target")
+            self.assertEqual(error.details["camera_action"], camera)
+            self.assertEqual(error.details["berry_site"], "berries-50")
+        decision, *_ = resolve_action(camera, view, context, [earlier], (), (), map_actions=True)
+        self.assertEqual(decision["point"], [26.5, 82.5])
+
+        receipt = action_feedback_entry(30, "fixture", current, request, action_facts, current=current,
+                                        stage="parse", reason_code=error.reason_code, message=str(error),
+                                        action_id="30.1", details=error.details)
+        food = dict(status="active", purpose="接续采食", next_step="等羊采完看下一处", site="F1",
+                    staffing_intent=dict(expected_resource="food", actors=[11]))
+        housing = dict(status="active", purpose="补住房", next_step="回基地补房")
+        checkpoint = dict(event="pending_items", schema_version=PENDING_ITEMS_SCHEMA,
+                          items={"todo-2-1": food, "todo-5-2": housing})
+        items, _ = pending_items_history([checkpoint, dict(event="action_feedback", **receipt)])
+        self.assertEqual(items["todo-5-2"], housing)
+        self.assertEqual(items["todo-2-1"]["site"], "F1")
+        sites = context.allocation["resource_report"]["food"]["sites"]
+        review = pending_item_view(items["todo-2-1"], sites)["berry_recheck"]
+        self.assertEqual((review["action_id"], review["camera_action"]), ("30.1", camera))
+
+        reopened = replace(earlier, game_s=16)
+        new_view = observe_turn(reopened, frame, [earlier, current], (), (), feudal_trial=True, map_actions=True)
+        new_context = describe_feudal_turn(new_view, [earlier, current], (), (), {}, None, post_feudal=False)
+        sites = new_context.allocation["resource_report"]["food"]["sites"]
+        review = pending_item_view(items["todo-2-1"], sites)["berry_recheck"]
+        self.assertEqual((review["state"], review["build_anchor"]), ("visible", "B50"))
+        self.assertNotIn("camera_action", review)
+        refreshed, = observed_action_feedback(new_view, new_context, (), [receipt], samples=[earlier, current])
+        self.assertNotIn("camera_action", refreshed["details"])
+        gather, *_ = resolve_action(request, new_view, new_context, [earlier, current], (), (), map_actions=True)
+        self.assertEqual((gather["target"], gather["actors"]), (51, [11]))
 
     def test_one_item_survives_other_actions_and_can_be_deferred_or_closed(self):
         plan = dict(status="active", purpose="核对林区", next_step="先看成片林", site="forest-42")

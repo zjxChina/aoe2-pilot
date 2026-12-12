@@ -10,11 +10,11 @@ from ..observation.production import town_center_targets, training_conditions
 from ..observation.work_continuity import accepted_reassignment, recent_worker_queue_requests
 from .action_feedback import ActionCheckError
 from .economic_research import validate_economic_research
-from .map_action_checks import REJECTIONS, check_villager_travel, require_available_worker
+from .map_action_checks import REJECTIONS, check_villager_travel, require_available_workers
 from .worker_queue import bind_current_gather, bind_worker_queue
 from ..trials.records import append
 from ..bridge.transport import publish
-from ..bridge.xs_bridge import ACCEPTED_CODES, MAP_RESOURCES, command_verb, encode_command, receipt_matches
+from ..bridge.xs_bridge import ACCEPTED_CODES, MAP_RESOURCES, command_verb, encode_command, receipt_matches, worker_dispatch_state
 from ..trials.build_evidence import unfinished_building
 
 
@@ -90,8 +90,7 @@ def command_from(decision, observed, current, *, queue_predecessor=None, command
         if target is None or target["kind"] != decision["building"] or not unfinished_building(target):
             raise ActionCheckError("foundation_unavailable", "该地基已完工或不再可用，续建未发送。")
         reassign = decision["reassign"]
-        for actor in decision["actors"]:
-            require_available_worker(actor, observed, current, reassign)
+        require_available_workers(decision["actors"], observed, current, reassign)
         check_villager_travel(decision, current, target["position"])
         return command_verb("continue_build", reassign=reassign)
     if not target or target["kind"] != observed.entities[decision["target"]]["kind"]:
@@ -111,9 +110,17 @@ def command_from(decision, observed, current, *, queue_predecessor=None, command
     quantity = RESOURCE_QUANTITY.get(target["kind"])
     if quantity is not None and target[quantity] <= 0:
         raise ActionCheckError("resource_depleted", "当前目标已无可采资源")
+    actors = decision["actors"]
+    queued = decision.get("queue")
+    already_targeted = [actor for actor in actors
+                        if (worker := current.entities.get(actor)) and worker.get("target") == target["id"]
+                        and worker.get("action", -1) != -1 and worker_dispatch_state(worker) == "requires_reassign"]
+    if not queued and already_targeted and len(already_targeted) == len(actors):
+        raise ActionCheckError("gather_already_targeted", "游戏已记录这批村民的当前目标都是所选资源。采集进展以后续观察为准。",
+                               details={"already_targeted": already_targeted, "current_target": target["id"]})
     if target["kind"] == "farm":
         validate_farm_gather(target["id"], decision["actors"], current, observed)
-    if decision.get("queue"):
+    if queued:
         if queue_predecessor is None:
             origins = bind_current_gather(decision, observed, current, recent_worker_queue_requests(current, commands))
             check_villager_travel(decision, current, target["position"], starts=origins)
@@ -122,8 +129,7 @@ def command_from(decision, observed, current, *, queue_predecessor=None, command
             check_villager_travel(decision, current, target["position"], start=origin)
         return command_verb("gather", queue=True)
     reassign = decision.get("reassign", False)
-    for actor in decision["actors"]:
-        require_available_worker(actor, observed, current, reassign)
+    require_available_workers(actors, observed, current, reassign, already_targeted=already_targeted)
     check_villager_travel(decision, current, target["position"])
     return command_verb("gather", reassign=reassign)
 

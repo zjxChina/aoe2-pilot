@@ -7,6 +7,7 @@ from PIL import Image
 from aoe2_pilot.adapters.aoe2.xs.trials.feudal_goal import feudal_prompt
 from aoe2_pilot.adapters.aoe2.xs.bridge.xs_bridge import encode
 from aoe2_pilot.adapters.aoe2.xs.actions.action_protocol import parse_decision
+from aoe2_pilot.adapters.aoe2.xs.actions.action_feedback import ActionCheckError
 from aoe2_pilot.adapters.aoe2.xs.observation.resource_ledger import resource_comparison, resource_ledger
 from aoe2_pilot.adapters.aoe2.xs.observation.turn_observation import describe_feudal_turn, observe_turn
 from aoe2_pilot.adapters.aoe2.xs.actions.command_dispatch import command_from
@@ -181,6 +182,27 @@ class ResourceLedgerTests(unittest.TestCase):
         self.assertEqual(food["observed_spending"], 0)
         self.assertEqual(food["orders_without_confirmed_cost"], {"train": 1})
         self.assertEqual(food["unattributed_net_change"], -40)
+
+    def test_gather_feedback_lists_all_blocked_workers_and_existing_targets(self):
+        ready, stalled, builder, gathering = (entity(21), entity(22, action=613), entity(23, action=602),
+                                               entity(24, target=51, action=609))
+        berries = entity(51, "berries", food=70)
+        snapshot = sample(100, ready, stalled, builder, gathering, berries)
+        view = observe_turn(snapshot, Image.new("RGB", (800, 600)), (), (), (),
+                            feudal_trial=True, map_actions=True)
+        states = {row["id"]: row["assignment_state"] for row in view.descriptions if row["kind"] == "worker"}
+        self.assertEqual(states, {21: "idle", 22: "requires_reassign", 23: "building", 24: "requires_reassign"})
+        gather = dict(action="gather", actors=[21, 22, 23, 24], target=51)
+        with self.assertRaises(ActionCheckError) as blocked:
+            command_from(gather, snapshot, snapshot)
+        self.assertEqual(blocked.exception.reason_code, "worker_unavailable")
+        self.assertEqual([row["id"] for row in blocked.exception.details["workers"]], [22, 23, 24])
+        self.assertEqual(blocked.exception.details["already_targeted"], [24])
+
+        with self.assertRaises(ActionCheckError) as duplicate:
+            command_from(dict(gather, actors=[24], reassign=True), snapshot, snapshot)
+        self.assertEqual(duplicate.exception.reason_code, "gather_already_targeted")
+        self.assertEqual(command_from(dict(gather, actors=[21, 22], reassign=True), snapshot, snapshot), 5)
 
     def test_military_spending_replays_actual_debits_and_leaves_masked_cost_unknown(self):
         worker = entity(21, food=10)

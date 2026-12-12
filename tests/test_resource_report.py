@@ -656,7 +656,14 @@ class ResourceReportTests(unittest.TestCase):
         self.assertEqual(site["state"], "visible")
         self.assertTrue(site["site"].startswith("forest-"))
         self.assertIn(site["build_anchor"], ("W50", "W51"))
+        self.assertTrue(site["can_bind_lumber_camp"])
         self.assertEqual(site["camera_action"], {"action": "camera", "site": site["site"]})
+        partial = replace(current, entities={50: current.entities[50]})
+        historical, = observed_sites(partial, "wood", last_seen, {50}, {"right": (24, 21)})
+        self.assertEqual((historical["state"], historical["current_target_count"]), ("visible", 1))
+        self.assertFalse(historical["can_bind_lumber_camp"])
+        self.assertNotIn("build_anchor", historical)
+        self.assertEqual(historical["camera_action"], {"action": "camera", "site": historical["site"]})
 
     def test_manual_point_can_bind_a_work_area_and_compare_its_finished_mill(self):
         point = [25, 94]

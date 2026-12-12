@@ -157,7 +157,8 @@ def pending_items_history(events):
         subsequent = events[index + 1:]
         gather_events = [row for row in subsequent if (row.get("command") or {}).get("action") == "gather"]
         items = settle_pending_actions(items, pending_journal_outcomes(subsequent),
-                                       commands=recorded_commands(gather_events))
+                                       commands=recorded_commands(gather_events),
+                                       feedback=(row for row in subsequent if row.get("event") == "action_feedback"))
     else:
         if (item := checkpoint.get("item")) and item["status"] in OPEN_STATUSES:
             items[f"P{checkpoint['turn']}-1"] = item

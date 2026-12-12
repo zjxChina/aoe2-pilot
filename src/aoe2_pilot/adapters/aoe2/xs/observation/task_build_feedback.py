@@ -144,9 +144,10 @@ def attach_build_feedback(profile, progress, latest, view, context, samples):
                                                details.get("selected_site") or requested.get("site"))
             if options:
                 feedback["resource_options"] = options
-            if any(option.get("current_target_count") == 0 and option.get("camera_action") for option in options):
+            if any(option.get("camera_action") and (option.get("current_target_count") == 0
+                   or option.get("can_bind_lumber_camp") is False) for option in options):
                 feedback["recheck_guidance"] = (
-                    "历史资源区的 current_target_count 为 0 时，若选择回查，可原样单独提交该区的 camera_action，"
+                    "历史资源区缺少本轮可用的建造锚点时，若选择回查，可原样单独提交该区的 camera_action，"
                     "也可放在批次最后。看到新画面后再决定是否建造。")
             if candidate := current_same_area_candidate(objective.building, entry, view, context, samples):
                 feedback["same_area_candidate"] = candidate
