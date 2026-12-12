@@ -281,3 +281,37 @@ class UnitOrderTests(TestCase):
         self.assertFalse(uncertain["verified"])
         self.assertEqual(uncertain["uncertain_training_births"], [7, 8, 9])
         self.assertEqual(uncertain["accepted_training_without_birth"], [])
+
+    def test_control_first_army_counts_three_confirmed_births_from_one_queue_request(self):
+        initial = replace(sample(10), age=1, castle_state=1, backend="aoe2control", queued_units={"archer": 0})
+        research = dict(action="research_castle", target=42, sequence=1, game_s=20)
+        research_receipt = dict(sequence=1, verb=10, code=9, target=42, game_s=20, food_before=806, gold_before=202)
+        researching = replace(initial, game_s=20, castle_state=2, receipt=research_receipt)
+        castle = replace(initial, game_s=180, age=2, castle_state=3)
+        units = {ident: dict(id=ident, unit="archer", position=(5, 5, 0)) for ident in (21, 22, 23)}
+        born = []
+        for second, ident in enumerate(units, 210):
+            military = {key: unit for key, unit in units.items() if key <= ident}
+            born.append(replace(castle, game_s=second, military=military, queued_units={"archer": 3 - len(military)}))
+        march = dict(action="rally_army", actors=list(units), point=[5, 5], game_s=215, sequence=3)
+        final = replace(born[-1], game_s=216)
+
+        for ordered, extra_gap, verified in ((181, 0, True), (182, 0, True), (182, 2, False)):
+            with self.subTest(ordered=ordered, extra_gap=extra_gap):
+                order = dict(action="train_military", unit="archer", sequence=2, game_s=ordered, target=50, queue_total=3)
+                receipt = dict(sequence=2, code=2, target=50, game_s=ordered, training_queue=dict(
+                    item="archer", pending_before=0, pending_after=0,
+                ))
+                accepted = replace(castle, game_s=ordered + 1, receipt=receipt)
+                queued = replace(castle, game_s=ordered + 2 + extra_gap, queued_units={"archer": 3})
+                history = [initial, researching, castle, accepted, queued]
+                before_births = evaluate_army(history, [research, order])
+                self.assertEqual(army_progress(before_births, queued)["accepted_pending_birth_count"], 3 if verified else 0)
+                proof = evaluate_army([*history, *born, final], [research, order, march])
+                self.assertEqual(proof["verified"], verified)
+                if verified:
+                    self.assertEqual(proof["rallied_ids"], [21, 22, 23])
+                    self.assertEqual([row["id"] for row in proof["training_births"][2]["units"]], [21, 22, 23])
+                    self.assertEqual(proof["accepted_pending_birth_count"], 0)
+                else:
+                    self.assertEqual(proof["unconfirmed_training_quantities"], [2])

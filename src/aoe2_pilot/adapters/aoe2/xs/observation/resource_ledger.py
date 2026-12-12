@@ -5,6 +5,7 @@ from collections import Counter
 from ..trials.build_evidence import complete
 from ..bridge.xs_bridge import SOURCES, STOCK_BY_SOURCE, constructing
 from ..trials.placement_feedback import tile
+from .receipt_evidence import RECEIPT_EFFECT_GAME_S, effect_window, observed_training_additions, receipt_indices
 
 
 LEDGER_GAME_SECONDS = 180
@@ -58,9 +59,136 @@ def observed_debit(command, pair, resource, code, expected=None):
     return paid
 
 
-def resource_ledger(snapshot, samples, commands, *, window_game_s=LEDGER_GAME_SECONDS):
+def control_costs(order, snapshot):
+    action = order["action"]
+    if action == "train":
+        return {"food": snapshot.training_food}
+    if action == "build":
+        return {"wood": snapshot.building_cost(order["building"])}
+    if action == "research_feudal":
+        return {"food": snapshot.upgrade_food}
+    if action == "research_castle":
+        return dict(food=snapshot.castle_food_cost, gold=snapshot.castle_gold_cost)
+    if action == "research":
+        return order.get("research_cost") or snapshot.economic_techs.get(order["technology"], {}).get("cost")
+    return order.get("training_cost") or snapshot.military_options.get(order["unit"], {}).get("cost")
+
+
+def order_effect_quantity(order, before, after, receipt):
+    action = order["action"]
+    if action in ("train", "train_military"):
+        return observed_training_additions(order, before, after, receipt)
+    if action == "build":
+        kind = order["building"]
+        old = before.records(kind)
+        return next((1 for ident, row in after.records(kind).items()
+                     if ident not in old and tile(row["position"]) == tile(order["point"])), None)
+    if action == "research":
+        tech = after.economic_techs.get(order["technology"], {})
+        return 1 if tech.get("state") in (2, 3, 4) else None
+    age = "feudal" if action == "research_feudal" else "castle"
+    return 1 if getattr(after, f"{age}_state") in (2, 3, 4) else None
+
+
+def control_debit(order, window, receipt_sample, resource, expected):
+    if receipt_sample is None:
+        return None, None, None, "receipt_missing"
+    if not window:
+        return None, None, None, "effect_window_unobserved"
+    receipt = receipt_sample.receipt
+    before = window[0]
+    observed_receipt = before is receipt_sample
+    opening = stocks(before).get(resource) if observed_receipt else receipt.get(f"{resource}_before")
+    if opening is None or expected is None:
+        return None, None, None, "cost_or_stock_unknown"
+    reason = "effect_unconfirmed"
+    paid, debit_sample = None, None
+    for earlier, after in zip(window, window[1:]):
+        if carried_drops(earlier, after, resource):
+            return None, None, None, "possible_delivery"
+        current = stocks(after).get(resource)
+        observed_debit_amount = opening - current if current is not None else None
+        if observed_debit_amount != paid:
+            # Game state can confirm the order after the stock has already decreased.
+            paid, debit_sample = observed_debit_amount, after
+        observed_receipt |= after is receipt_sample
+        if not observed_receipt:
+            continue
+        quantity = order_effect_quantity(order, before, after, receipt)
+        if quantity is None:
+            continue
+        if expected > 0 and paid == expected * quantity:
+            return paid, debit_sample, after.game_s, None
+        reason = "debit_unconfirmed"
+    return None, None, None, reason
+
+
+def spending_orders(commands, latest_s, *, after_s=None):
+    orders = {}
+    for command in commands:
+        if command["action"] not in DEBITS:
+            continue
+        second = command["game_s"]
+        if second <= latest_s and (after_s is None or second > after_s):
+            orders.setdefault(command.get("sequence", id(command)), command)
+    return sorted(orders.values(), key=lambda command: (command["game_s"], command.get("sequence", -1)))
+
+
+def control_spending(history, orders, opening_sample):
+    """Match earlier receipts as needed, then report debits inside the stock interval."""
+    opening_s = opening_sample.game_s
+    indices = receipt_indices(history)
+    next_order, transactions = {}, []
+    needed_since = dict.fromkeys(SOURCES, opening_s)
+    for order in reversed(orders):
+        resources, code = DEBITS[order["action"]]
+        index = indices.get((order.get("sequence"), code, order["target"]))
+        receipt_sample = history[index] if index is not None else None
+        expected = control_costs(order, receipt_sample or history[-1]) or {}
+        second = order["game_s"]
+        latest_effect = (receipt_sample.game_s if receipt_sample is not None else second) + RECEIPT_EFFECT_GAME_S
+        for resource in resources:
+            amount = expected.get(resource, 0 if expected else None)
+            if amount is not None and amount <= 0:
+                continue
+            stop = next_order.get(resource)
+            next_order[resource] = second
+            if latest_effect < needed_since[resource]:
+                continue
+            # An unresolved predecessor can still overlap a relevant order.
+            needed_since[resource] = min(needed_since[resource], second)
+            transactions.append((order, resource, amount, index, stop))
+    unsettled = {}
+    for order, resource, amount, index, stop in reversed(transactions):
+        second = order["game_s"]
+        category = f"build_{order['building']}" if order["action"] == "build" else order["action"]
+        receipt_sample = history[index] if index is not None else None
+        receipt_s = receipt_sample.game_s if receipt_sample else None
+        if unsettled.get(resource, -1) >= second:
+            paid, debit_sample, effect_s, reason = None, None, None, "overlapping_orders"
+        else:
+            window = effect_window(history, index, order, stop_before_s=stop) if index is not None else ()
+            paid, debit_sample, effect_s, reason = control_debit(order, window, receipt_sample, resource, amount)
+            if paid is None and index is not None:
+                followup = effect_window(history, index, order, stop_before_s=stop, from_receipt=True)
+                if len(followup) > 1:
+                    paid, debit_sample, effect_s, reason = control_debit(order, followup, receipt_sample, resource, amount)
+        if paid is None:
+            unsettled[resource] = (receipt_s if receipt_s is not None else second) + RECEIPT_EFFECT_GAME_S
+            if second <= opening_s:
+                continue
+        elif debit_sample.game_s < opening_s or debit_sample is opening_sample:
+            continue
+        yield dict(sequence=order.get("sequence"), action=category, resource=resource, amount=paid,
+                   command_game_s=second, receipt_observed_game_s=receipt_s,
+                   debit_game_s=debit_sample.game_s if debit_sample is not None else None,
+                   effect_game_s=effect_s, reason=reason)
+
+
+def resource_ledger(snapshot, samples, commands, *, window_game_s=LEDGER_GAME_SECONDS, include_order_evidence=False):
     oldest = snapshot.game_s - window_game_s
-    history = [sample for sample in samples if oldest <= sample.game_s < snapshot.game_s] + [snapshot]
+    evidence_history = [sample for sample in samples if sample.game_s < snapshot.game_s] + [snapshot]
+    history = [sample for sample in evidence_history if sample.game_s >= oldest]
     opening, current = stocks(history[0]), stocks(snapshot)
     incomes = {resource: Counter() for resource in SOURCES}
     costs = {resource: Counter() for resource in SOURCES}
@@ -88,10 +216,22 @@ def resource_ledger(snapshot, samples, commands, *, window_game_s=LEDGER_GAME_SE
                 if resource == "food" and kind == "farm":
                     farms_delivering.add(source)
 
-    for command in commands:
+    order_evidence = []
+    if snapshot.backend == "aoe2control":
+        orders = spending_orders(commands, snapshot.game_s)
+        for proof in control_spending(evidence_history, orders, history[0]):
+            resource, category, paid = proof["resource"], proof["action"], proof["amount"]
+            if paid is None:
+                unconfirmed[resource][category] += 1
+            else:
+                costs[resource][category] += paid
+            if include_order_evidence:
+                order_evidence.append(proof)
+        orders = ()
+    else:
+        orders = spending_orders(commands, snapshot.game_s, after_s=history[0].game_s)
+    for command in orders:
         action, second = command["action"], command["game_s"]
-        if action not in DEBITS or not history[0].game_s < second <= snapshot.game_s:
-            continue
         resources, code = DEBITS[action]
         category = f"build_{command['building']}" if action == "build" else action
         pair = pairs.get(second)
@@ -117,6 +257,11 @@ def resource_ledger(snapshot, samples, commands, *, window_game_s=LEDGER_GAME_SE
                 unconfirmed[resource][category] += 1
             else:
                 costs[resource][category] += paid
+            if include_order_evidence:
+                order_evidence.append(dict(sequence=command.get("sequence"), action=category, resource=resource,
+                                           amount=paid, command_game_s=second, debit_game_s=second if paid else None,
+                                           effect_game_s=second if paid else None,
+                                           reason="debit_unconfirmed" if paid is None else None))
 
     rows = {}
     for resource in SOURCES:
@@ -132,7 +277,8 @@ def resource_ledger(snapshot, samples, commands, *, window_game_s=LEDGER_GAME_SE
     worked_farms = {row["target"] for row in snapshot.records("worker").values()
                     if row["target"] in complete_farms and not constructing(row)}
     return dict(window_game_s=snapshot.game_s - history[0].game_s, resources=rows,
-                farms_with_current_worker=len(worked_farms), farms_with_observed_delivery=len(farms_delivering))
+                farms_with_current_worker=len(worked_farms), farms_with_observed_delivery=len(farms_delivering),
+                **({"order_evidence": order_evidence} if include_order_evidence else {}))
 
 
 def food_budget(snapshot, ledger, reserve):

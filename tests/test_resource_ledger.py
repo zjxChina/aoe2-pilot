@@ -183,6 +183,101 @@ class ResourceLedgerTests(unittest.TestCase):
         self.assertEqual(food["orders_without_confirmed_cost"], {"train": 1})
         self.assertEqual(food["unattributed_net_change"], -40)
 
+    def test_control_joins_receipt_and_delayed_training_cost_once(self):
+        before = replace(sample(16, food=200), backend="aoe2control", queued_units={"villager": 0})
+        receipt = dict(sequence=1, code=2, target=61, game_s=17, food_before=200, backend="aoe2control")
+        accepted = replace(before, game_s=18, receipt=receipt)
+        paid = replace(before, game_s=19, food=150, queued_units={"villager": 1})
+        order = dict(action="train", sequence=1, target=61, game_s=17)
+        old = resource_ledger(accepted, [before], [order])["resources"]["food"]
+        self.assertEqual(old["orders_without_confirmed_cost"], {"train": 1})
+        current = resource_ledger(paid, [before, accepted], [order, order.copy()], include_order_evidence=True)
+        self.assertEqual(current["resources"]["food"]["spending_by_action"], {"train": 50})
+        proof, = current["order_evidence"]
+        self.assertEqual((proof["command_game_s"], proof["receipt_observed_game_s"], proof["effect_game_s"]),
+                         (17, 18, 19))
+
+    def test_control_counts_delayed_debit_only_when_opening_stock_excludes_it(self):
+        before = replace(sample(16, food=200), backend="aoe2control", queued_units={"villager": 0})
+        receipt = dict(sequence=1, code=2, target=61, game_s=17, food_before=200)
+        accepted = replace(before, game_s=18, receipt=receipt)
+        debited = replace(before, game_s=19, food=150)
+        enqueued = replace(debited, game_s=20, queued_units={"villager": 1})
+        end = replace(enqueued, game_s=48)
+        order = dict(action="train", sequence=1, target=61, game_s=17)
+        for seconds, prior, spending in ((32, 200, 50), (30, 200, 50), (29, 150, 0)):
+            with self.subTest(seconds=seconds):
+                ledger = resource_ledger(end, [before, accepted, debited, enqueued], [order],
+                                         window_game_s=seconds, include_order_evidence=True)
+                food = ledger["resources"]["food"]
+                self.assertEqual((food["opening_stock"], food["observed_spending"], food["unattributed_net_change"]),
+                                 (prior, spending, 0))
+                if spending:
+                    proof, = ledger["order_evidence"]
+                    self.assertEqual((proof["debit_game_s"], proof["effect_game_s"]), (19, 20))
+                else:
+                    self.assertEqual(ledger["order_evidence"], [])
+
+    def test_control_uses_unchanged_receipt_queue_to_isolate_a_later_debit(self):
+        worker = entity(21, food=10)
+        before = replace(sample(234, worker, food=84), backend="aoe2control", queued_units={"villager": 0})
+        receipt = dict(sequence=22, code=2, target=61, game_s=235, food_before=84, training_queue=dict(
+            item="villager", pending_before=0, pending_after=0,
+        ))
+        accepted = replace(before, game_s=236, food=94, receipt=receipt, entities={21: dict(worker, food=0)})
+        paid = replace(accepted, game_s=237, food=44, receipt=None, queued_units={"villager": 1})
+        order = dict(action="train", sequence=22, target=61, game_s=235)
+        for opening_s in (234, 233):
+            with self.subTest(opening_s=opening_s):
+                result = resource_ledger(paid, [replace(before, game_s=opening_s), accepted],
+                                         [order], include_order_evidence=True)
+                proof, = result["order_evidence"]
+                self.assertEqual((proof["amount"], proof["effect_game_s"]), (50, 237))
+                self.assertEqual(result["resources"]["food"]["observed_spending"], 50)
+
+        late = replace(paid, game_s=239)
+        result = resource_ledger(late, [before, accepted], [order], include_order_evidence=True)
+        self.assertEqual(result["resources"]["food"]["observed_spending"], 0)
+        inconsistent = replace(accepted, queued_units={"villager": 1})
+        result = resource_ledger(paid, [replace(before, game_s=233), inconsistent],
+                                 [order], include_order_evidence=True)
+        self.assertEqual(result["order_evidence"][0]["reason"], "effect_window_unobserved")
+
+    def test_control_leaves_simultaneous_deliveries_and_overlapping_orders_uncertain(self):
+        worker = entity(21, food=10)
+        before = replace(sample(16, worker, food=200), backend="aoe2control", queued_units={"villager": 0})
+        receipt = dict(sequence=1, code=2, target=61, game_s=17, food_before=200, training_queue=dict(
+            item="villager", pending_before=0, pending_after=0,
+        ))
+        accepted = replace(before, game_s=18, receipt=receipt)
+        paid = replace(accepted, game_s=19, receipt=None, food=160, queued_units={"villager": 1},
+                       entities={21: dict(worker, food=0)})
+        order = dict(action="train", sequence=1, target=61, game_s=17)
+        result = resource_ledger(paid, [before, accepted], [order], include_order_evidence=True)
+        self.assertEqual(result["order_evidence"][0]["reason"], "possible_delivery")
+
+        second = dict(order, sequence=2, game_s=18)
+        overlapping = replace(paid, food=150, entities=before.entities,
+                              receipt=dict(receipt, sequence=2, game_s=18))
+        result = resource_ledger(overlapping, [before, accepted], [order, second], include_order_evidence=True)
+        self.assertEqual(result["resources"]["food"]["observed_spending"], 0)
+        self.assertEqual([row["reason"] for row in result["order_evidence"]],
+                         ["effect_window_unobserved", "overlapping_orders"])
+
+    def test_control_keeps_pre_window_order_as_overlap_evidence(self):
+        before = replace(sample(16, food=200), backend="aoe2control", queued_units={"villager": 0})
+        receipt = dict(sequence=1, code=2, target=61, game_s=17, food_before=200)
+        accepted = replace(before, game_s=18, receipt=receipt)
+        second_accepted = replace(before, game_s=20, receipt=dict(receipt, sequence=2, game_s=19))
+        paid = replace(before, game_s=21, food=150, queued_units={"villager": 1})
+        order = dict(action="train", sequence=1, target=61, game_s=17)
+        second = dict(order, sequence=2, game_s=19)
+        ledger = resource_ledger(paid, [before, accepted, second_accepted], [order, second],
+                                 window_game_s=3, include_order_evidence=True)
+        proof, = ledger["order_evidence"]
+        self.assertEqual((proof["sequence"], proof["reason"]), (2, "overlapping_orders"))
+        self.assertEqual(ledger["resources"]["food"]["observed_spending"], 0)
+
     def test_gather_feedback_lists_all_blocked_workers_and_existing_targets(self):
         ready, stalled, builder, gathering = (entity(21), entity(22, action=613), entity(23, action=602),
                                                entity(24, target=51, action=609))

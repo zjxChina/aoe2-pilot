@@ -150,6 +150,8 @@ def acknowledged_command(decision, receipt_frame, turn, commands, *, work_reassi
     receipt = receipt_frame.receipt
     action = decision["action"]
     command = dict(decision, turn=turn, sequence=receipt["sequence"], game_s=receipt["game_s"], code=receipt["code"])
+    if receipt.get("backend") == "aoe2control":
+        command.update(receipt_observed_game_s=receipt_frame.game_s, backend="aoe2control")
     if decision.get("remaining_actors"):
         command["dispatch"] = partial_gather_dispatch(decision, sent=True, receipt_code=receipt["code"])
     if receipt_elapsed_s is not None:

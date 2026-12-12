@@ -26,7 +26,7 @@ def compact_observed_effect(effect):
     return {key: effect[key] for key in (
         "state", "game_s", "workers_matching_target", "structure_id", "delivery",
         "site_destination", "accepted_pending_birth_at_least", "player_births_since_last_training_receipt",
-        "arrived_ids", "moved_ids", "unavailable_ids", "new_unit", "matched", "game_readback",
+        "arrived_ids", "moved_ids", "unavailable_ids", "new_unit", "new_units", "matched", "game_readback",
         "readback_game_s", "new_units_at_rally", "stopped_ids",
     ) if key in effect}
 
@@ -326,7 +326,8 @@ def observed_effect(view, context, order, *, birth=None, samples=(), commands=()
     if action == "stop":
         return worker_stop_result(order, observed)
     if action == "train_military":
-        return dict(state="birth_observed", new_unit=birth) if birth else dict(state="birth_unconfirmed")
+        return (dict(state="birth_observed", new_unit=birth[0], **({"new_units": birth} if len(birth) > 1 else {}))
+                if birth else dict(state="birth_unconfirmed"))
     if action == "set_rally":
         return rally_evidence(order, observed, samples, commands)
     return None
