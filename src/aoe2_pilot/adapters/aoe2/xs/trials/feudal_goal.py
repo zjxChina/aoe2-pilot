@@ -446,7 +446,7 @@ def feudal_prompt(snapshot, commands, evidence, targets, previous_error, *, food
         decision_focus += ("\n这些选址旧复核已失效。当前可见的同片资源已有新的交付证据或覆盖。"
                            "remaining 是所选资源余量。median_tiles_saved 是按可用交付格估算的单程距离差。"
                            + json.dumps(site_review_updates, ensure_ascii=False))
-    decision_focus += site_review_feedback(site_review)
+    decision_focus += site_review_feedback(site_review, snapshot=snapshot)
     latest_action = next((row for row in reversed(action_summary)
                           if row.get("delivery") not in (None, "not_applicable")), {})
     camera_action = latest_action.get("camera_action")

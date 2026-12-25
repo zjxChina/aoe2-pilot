@@ -219,6 +219,11 @@ class StaffingReview:
         staffing = allocation["staffing"]
         options = dict(food_workers=food["workers_now"], open_farms=staffing["open_farm_ids"],
                        current_food_targets=food["current_target_examples"], **farm_build_options(staffing))
+        if options["open_farms"] and (episode is not None or transfers):
+            options["farm_assignment_note"] = (
+                "接手现成空田的木材开销为零，仍在耕作的农夫换田只改变田位，"
+                "可以比较其他可调村民或新人接手能增加多少采食人手。"
+            )
         if transfers:
             workers = observed_actor_jobs(sorted(transfers), snapshot, allocation, worker_states or {})
             for row in workers:

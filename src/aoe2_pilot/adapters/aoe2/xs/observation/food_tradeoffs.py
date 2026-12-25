@@ -208,13 +208,14 @@ def food_tradeoff_context(snapshot, facts, allocation, production, training_prog
     prompt = (f"{FOOD_TRADEOFF_HEADING}\n" + json.dumps(tradeoffs, ensure_ascii=False, separators=(",", ":"))
               + "\n" + livestock_note
               + "remaining_trends 按同一目标列出近期实测余量，unknown 表示样本不足或本轮余量不可见。"
+              "旧来源还在产粮时可以提前回查下一处，回看仍无可采编号时可比较补视野、改采其他食物和接手空田的首次交粮时间。"
               "磨坊服务区比较。livestock_dropoffs 给出当前羊区的余量、已有交粮点和到可用交付格的距离估算，"
               "其中 recent_area_delivery 为已观察交粮。visible_berry_sites 给出可接续的果区、可采余量和最近交粮点。"
               "estimated_game_s_at_observed_rate 是按同一批果丛近期消耗估计的剩余游戏秒数，null 为暂无可估算的消耗。"
               "berry_rechecks 里的 camera_action 用于回看，scout_action 用于补视野。派工用新观察确认的编号。"
               "mill_and_lumber_camp 给出若同时新建磨坊和伐木场的总木耗及当前缺口。"
               "open_farms 是本轮确认可接手的空田。build_options 是可尝试的新田选址，建造者由你选。"
-              "结合采食来源、木材和队列决定取舍。若把食物接续或开田延到后面，"
+              "若把食物接续或开田延到后面，"
               "用 pending_items 记下下一步和 review_if。临时改派可在同一待办写 temporary_work，由派工回执提供实际人选。"
               + reassign_note + training_note + supply_note + "\n")
     if due_items:

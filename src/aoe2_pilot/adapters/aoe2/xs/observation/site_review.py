@@ -114,7 +114,7 @@ def site_options_text(options, *, current_view=False):
     return "\n".join(lines)
 
 
-def site_review_feedback(review):
+def site_review_feedback(review, *, snapshot=None):
     if not review:
         return ""
     building = review["building"]
@@ -151,6 +151,12 @@ def site_review_feedback(review):
         food_options = [row for row in options if row.get("resource_kind") in ("berries", "livestock")]
         if food_options:
             lines.append(site_options_text(food_options, current_view=current_view))
+        if snapshot is not None:
+            mill_and_first_farm = snapshot.building_cost("mill") + snapshot.building_cost("farm")
+            lines.append(
+                "比较沿用已有交粮点、回查下一处食物后就近建点和另开田区各能多早接上交粮，"
+                f"其中另开田区的磨坊加首田需 {mill_and_first_farm:g} 木（现有 {snapshot.wood:g} 木）。"
+            )
         options = [row for row in options if row.get("resource_kind") not in ("berries", "livestock")]
     if history:
         lines.append("该服务区的历史观察。\n" + site_options_text([dict(history, stock=group["stock"])]))

@@ -62,4 +62,4 @@ def build_prompt(snapshot, commands, evidence, targets, prior_error, *, producti
     return (GOAL + "\n" + FOUNDATION_TOOL + "\n" + TRAINING_QUEUE_GUIDE + FOOD_CONTINUITY_GUIDE
             + SITE_REVIEW_PROTOCOL + ("\n" + EXTENSIONS if evidence["verified"] else "") +
             "\n当前状态：" + json.dumps(context, ensure_ascii=False) +
-            "\n画面标记：" + json.dumps(targets, ensure_ascii=False) + site_review_feedback(site_review))
+            "\n画面标记：" + json.dumps(targets, ensure_ascii=False) + site_review_feedback(site_review, snapshot=snapshot))
