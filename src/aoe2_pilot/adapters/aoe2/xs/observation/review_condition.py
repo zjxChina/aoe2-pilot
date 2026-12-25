@@ -5,6 +5,7 @@ from operator import ge, gt, le, lt
 import re
 
 from .observed_event import event_evidence, read_event_condition, worker_deliveries
+from .resource_depletion import DEPLETION_EVENT, depletion_evidence, read_depletion
 
 STOCK_NAMES = {"木材": "wood", "食物": "food", "黄金": "gold", "石料": "stone"}
 STOCK_METRICS = {f"{resource}_stock": ((resource, "stock"), f"{name}库存") for name, resource in STOCK_NAMES.items()}
@@ -40,7 +41,7 @@ LEGACY_FARM_CHECKS = {
 }
 
 
-def read_check(raw, *, allow_legacy_text=False, snapshot=None):
+def read_check(raw, *, allow_legacy_text=False, snapshot=None, sites=(), previous=None):
     """Read a condition shared by short waits and saved reviews."""
     if not isinstance(raw, dict):
         return None
@@ -48,7 +49,11 @@ def read_check(raw, *, allow_legacy_text=False, snapshot=None):
             and text.strip() and len(raw) == 1):
         return dict(text=text.strip()[:120])
     if "event" in raw:
-        return read_event_condition(raw, snapshot) if "metric" not in raw else None
+        if "metric" in raw:
+            return None
+        if raw["event"] == DEPLETION_EVENT:
+            return read_depletion(raw, snapshot, sites, previous)
+        return read_event_condition(raw, snapshot)
     metric, op, value = (raw.get(key) for key in ("metric", "op", "value"))
     if (not isinstance(metric, str) or metric not in METRICS or not isinstance(op, str) or op not in OPERATORS
             or type(value) not in (int, float) or isinstance(value, float) and not isfinite(value)):
@@ -56,13 +61,14 @@ def read_check(raw, *, allow_legacy_text=False, snapshot=None):
     return dict(metric=metric, op=op, value=value)
 
 
-def read_review_if(raw, *, allow_legacy_text=False, snapshot=None):
+def read_review_if(raw, *, allow_legacy_text=False, snapshot=None, sites=(), previous=None):
     if not isinstance(raw, dict) or len(raw) != 1:
         return None
     mode, checks = next(iter(raw.items()))
     if mode not in ("all", "any") or not isinstance(checks, list) or not 1 <= len(checks) <= 4:
         return None
-    parsed = [read_check(check, allow_legacy_text=allow_legacy_text, snapshot=snapshot) for check in checks]
+    parsed = [read_check(check, allow_legacy_text=allow_legacy_text, snapshot=snapshot, sites=sites, previous=previous)
+              for check in checks]
     return {mode: parsed} if all(check is not None for check in parsed) else None
 
 
@@ -112,6 +118,11 @@ def evaluate_review(condition, facts, *, history=()):
     readings, states = [], set()
     for check in checks:
         if "event" in check:
+            if check["event"] == DEPLETION_EVENT:
+                state, reading = depletion_evidence(check, history)
+                states.add(state)
+                readings.append(reading)
+                continue
             if check["event"] == "workers_delivered":
                 progress = worker_deliveries(history, check["resource"], check["actors"])
                 readings.append(progress)

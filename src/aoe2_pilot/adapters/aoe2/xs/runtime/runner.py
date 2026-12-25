@@ -14,14 +14,16 @@ from ..actions.action_feedback import ActionCheckError, TRACKED_ACTIONS, action_
 from ..actions.command_dispatch import dispatch_command, partial_gather_dispatch, record_action_failure
 from ..actions.action_preflight import check_batch_conflicts, require_current_view, validate_action
 from ..trials.records import append, cancellation_pending, model_usage_summary, resume_history, unconfirmed_cancellation
-from ..bridge.xs_bridge import Collector, VIEW_RESPONSE_TIMEOUT, prepared_token
+from ..bridge.xs_bridge import Collector, MAX_WATCHED_RESOURCES, VIEW_RESPONSE_TIMEOUT, prepared_token
 from ..actions.action_protocol import action_id
 from ..actions.build_preview import preview_build
 from ..actions.production_orders import is_training_group, production_order
 from ..observation.economy_knowledge import knowledge_choice
 from ..observation.action_evidence import action_facts
 from ..observation.action_lookup import inspect_action
+from ..observation.gather_after import gather_after_status, ready_gather_after
 from ..observation.inspection import inspect_ledger, inspect_workers
+from ..observation.resource_depletion import tracked_resources
 from ..observation.resource_sites import inspect_site
 from ..observation.task_build_feedback import build_feedback_history, remember_build_feedback
 from ..observation.work_continuity import reassignment_review
@@ -82,7 +84,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
     from ..observation.food_transition import food_continuity
     from ..observation.game_observation import VIEW_HISTORY_LIMIT, encoded_image, remember_decision_reason, retain_view_reason
     from ..observation.pending_item import (
-        PENDING_ITEMS_SCHEMA, pending_sites, review_pending_items, settle_pending_actions, update_pending_items,
+        PENDING_ITEMS_SCHEMA, evaluate_pending_item, pending_sites, review_pending_items, settle_pending_actions, update_pending_items,
     )
     from ..observation.production import town_center_production
     from ..observation.staffing_review import StaffingReview
@@ -240,7 +242,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
             append(log, dict(event="task_panel_read", turn=turn, frame=frame.frame_id,
                              panel=task_panel, xs_progress=xs_progress))
 
-    def execute_step(request, ident, *, farm_group_id=None, training_group_id=None, ignored_dependencies=()):
+    def execute_step(request, ident, *, farm_group_id=None, training_group_id=None, ignored_dependencies=(), saved_gather=None):
         nonlocal sequence, previous_error, auto_scout_result, uncertain_cancel, assessments, stop, end_run
         name = request["action"]
         explicit_wait = name == "observe" and request.get("wait_for") is not None
@@ -251,8 +253,10 @@ def play(args, collector, model, initial_snapshot, deadline, *,
         current = action_samples[-1]
         metadata = dict(turn=turn, action_id=ident, frame=frame.frame_id, game_s=observed.game_s,
                         elapsed_s=round(time.monotonic() - requested, 3), answer=request)
+        if saved_gather is not None:
+            metadata["source"] = "gather_after"
         standalone = farm_group_id is None and training_group_id is None
-        if feudal_trial and standalone:
+        if feudal_trial and standalone and saved_gather is None:
             remember_decision_reason(decision_reasons, request, turn, observed.game_s, action_id=ident)
             choices.append(knowledge_choice(request))
         try:
@@ -277,7 +281,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
             if decision.get("remaining_actors"):
                 decision["dispatch"] = partial_gather_dispatch(decision)
             if feudal_trial:
-                if standalone:
+                if standalone and saved_gather is None:
                     choices[-1] = knowledge_choice(request, decision)
                 decision = retain_view_reason(decision, request)
             if name == "observe":
@@ -357,9 +361,26 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                     append(log, dict(metadata, event="build_pending", decision=decision, placement=pending))
                     raise ActionCheckError("placement_pending", f"该村民的同点建造仍等地基（上次发送于游戏 {pending['last_sent_game_s']} 秒）")
             check_window()
+            checks = next(iter(saved_gather["review_if"].values())) if saved_gather is not None else ()
+            needs_facts = any("metric" in check for check in checks)
             verb, current = validate_action(decision, view, collector, deadline, placements=placements,
                                             queue_predecessor=predecessor, commands=commands,
-                                            task_profile=task_profile, task_panel=task_panel)
+                                            task_profile=task_profile, task_panel=task_panel, require_full_view=needs_facts)
+            if saved_gather is not None:
+                live_samples = collector.samples()
+                live_facts = {}
+                if needs_facts:
+                    fresh = observe_turn(current, image, live_samples, initial, commands,
+                                         feudal_trial=feudal_trial, map_actions=map_actions)
+                    context = describe_feudal_turn(fresh, live_samples, commands, action_failures, dict(previous_work_areas),
+                                                   pending_site_review, post_feudal=post_feudal, castle_trial=castle_trial,
+                                                   action_feedback=action_feedback)
+                    live_facts = food_decision_facts(current, context)
+                review = evaluate_pending_item(saved_gather, live_facts, current, live_samples)
+                readiness = gather_after_status(saved_gather, review, current, live_samples, commands)
+                if readiness["status"] != "ready":
+                    raise ActionCheckError("gather_after_changed", "后续派工的条件在发令前发生变化，指令未发送。",
+                                           details=readiness)
             if name == "build":
                 site_key = site_review_key(decision)
                 report = economy_observation.allocation["resource_report"] if feudal_trial else None
@@ -510,6 +531,19 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                  message="逐人记录造田结果。已受理的建造仍需核对地基。", details={"farm_build_results": rows})
         return result
 
+    def dispatch_saved_gather(item_id):
+        ident = action_id(turn, 1)
+        item = pending_items[item_id]
+        plan = item["gather_after"]
+        pending_items[item_id] = dict(item, gather_after=dict(plan, outcome=dict(status="dispatching", action_id=ident)))
+        save_pending_items()
+        request = dict(action="gather", target=plan["target"], actors=plan["actors"], reassign=True,
+                       reason="已观察到待办的派工条件满足，按计划接续。")
+        outcome = execute_step(request, ident, saved_gather=item)
+        status = dict(status=outcome.status, action_id=ident, reason_code=outcome.reason_code)
+        pending_items[item_id] = dict(item, gather_after=dict(plan, outcome=status))
+        save_pending_items()
+
     try:
         for turn in range(first_turn, first_turn + args.turns):
             if use_control and collector.match_result is not None:
@@ -531,9 +565,15 @@ def play(args, collector, model, initial_snapshot, deadline, *,
             if requests.exhausted:
                 stop = "model_request_budget"
                 break
+            watched = tracked_resources(pending_items) if feudal_trial and not use_control else ()
+            if len(watched) > MAX_WATCHED_RESOURCES:
+                # Read large groups across successive views within the protocol limit.
+                start = ((turn - first_turn) * MAX_WATCHED_RESOURCES) % len(watched)
+                watched = (watched[start:] + watched[:start])[:MAX_WATCHED_RESOURCES]
+            view_options = {"tracked_resources": watched} if watched else {}
             while True:
                 try:
-                    observed = collector.request_view(timeout=min(VIEW_RESPONSE_TIMEOUT, remaining - 2))
+                    observed = collector.request_view(timeout=min(VIEW_RESPONSE_TIMEOUT, remaining - 2), **view_options)
                     break
                 except ObservationUnavailable:
                     remaining = deadline - time.monotonic()
@@ -601,9 +641,17 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                                      game_s=observed.game_s, result=auto_scout_result))
                     # The click may change the UI and unit positions. Always use a new frame for the model.
                     continue
+            end_run, sent, farm_failures = False, [], {}
             if feudal_trial:
                 facts = food_decision_facts(observed, economy_observation)
                 updated, pending_reviews = review_pending_items(pending_items, facts, turn, snapshot=observed, samples=samples)
+                if ready := ready_gather_after(updated, pending_reviews, observed, view.targets, samples, commands):
+                    pending_items = updated
+                    requested = time.monotonic()
+                    dispatch_saved_gather(ready)
+                    if end_run:
+                        break
+                    continue
                 prompt, resource_views, cards, updated = prepare_opening_prompt(
                     view, economy_observation, evidence, commands, previous_error,
                     action_failures=action_failures, auto_scout_result=auto_scout_result, resource_views=resource_views,
@@ -709,9 +757,6 @@ def play(args, collector, model, initial_snapshot, deadline, *,
             if answer["action"] == "observe":
                 acknowledge_staffing_review()
             previous_error = None
-            end_run = False
-            sent = []
-            farm_failures = {}
             choices = [knowledge_choice(answer)] if (
                 feudal_trial and answer["action"] == "batch") else []
             if answer["action"] == "batch":

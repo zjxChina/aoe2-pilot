@@ -17,6 +17,8 @@ def resolve_action(request, view, economy, samples, commands, sent, *, farm_fail
     game_request = production_request(request) if feudal else request
     name = game_request["action"]
     observed = view.snapshot
+    if feudal and "gather_after" in request:
+        raise ActionCheckError("misplaced_gather_after", "请把 gather_after 写进 pending_items 的对应事项，后续派工尚未发送。")
     if feudal and is_training_group(request):
         raise ActionCheckError("backend_action_unavailable", "此训练数量须通过 XS 短队列提交。AoE2Control 请使用 queue_total。")
     placements = economy.placements if feudal else ()

@@ -6,8 +6,10 @@ from math import dist
 
 from ..actions.action_protocol import action_id, entity_reference
 from ..bridge.xs_bridge import FEUDAL_BUILDINGS, LABELS, SOURCES, STOCK_BY_SOURCE, available_worker
+from .gather_after import depletion_condition, gather_after_status, normalize_saved_gather, read_gather_after
 from .game_observation import resource_search_evidence, valid_search_kind
 from .observed_event import event_history
+from .resource_depletion import depletion_targets
 from .resource_report import referenced_site
 from .review_condition import conflicting_step_condition, evaluate_review, read_review_if
 from .staffing_balance import farm_build_options
@@ -21,7 +23,7 @@ MAX_PENDING_ITEMS = 3
 OBJECTIVES_EXAMPLE = {"buildings": {"house": 1}, "villagers": 8, "stockpile": {"food": 240}}
 ITEM_FIELDS = ("purpose", "next_step", "site", "temporary_work", "staffing_intent", "after_delivery",
                "review_if", "planned_buildings", "planned_villager_target", "search_for", "food_recovery_work",
-               "staffing_dispatches", "staffing_dispatch_turn", "objectives", "berry_recheck")
+               "staffing_dispatches", "staffing_dispatch_turn", "objectives", "berry_recheck", "gather_after")
 PENDING_ITEMS_SCHEMA = 3
 STAGE_NAMES = ("黑暗", "封建", "城堡", "帝王")
 STAGE_PURPOSE = re.compile(
@@ -82,7 +84,7 @@ def keep_food_recovery_work(items, episode, *, first_delivery=None):
 def update_pending_items(answer, items, sites, turn, *, worker_ids=None, game_s=None, snapshot=None, commands=()):
     """Apply explicit changes in order and return a result for every proposed change."""
     feedback = []
-    for field in ("planned_villager_target", "objectives"):
+    for field in ("planned_villager_target", "objectives", "gather_after"):
         misplaced = ["回复顶层"] if field in answer else []
         if answer.get("action") == "batch" and isinstance(actions := answer.get("actions"), list):
             misplaced.extend(f"actions[{index}]" for index, action in enumerate(actions)
@@ -132,7 +134,7 @@ def update_pending_items(answer, items, sites, turn, *, worker_ids=None, game_s=
         step = request.get("action_step")
         proposal = action_at_step(answer, step)
         item, problem = parse_pending_item(request, previous, sites, worker_ids=worker_ids, game_s=game_s,
-                                           snapshot=snapshot, proposal=proposal, commands=commands)
+                                           snapshot=snapshot, proposal=proposal, commands=commands, turn=turn)
         intent = request.get("staffing_intent")
         track_dispatches = (problem is None and isinstance(intent, dict) and bool(intent.get("actors"))
                             and (item or previous or {}).get("review_if") is not None)
@@ -287,20 +289,26 @@ def parse_temporary_work(work, previous, worker_ids, proposal, commands):
 
 
 def parse_pending_item(request, previous, sites, *, worker_ids=None, game_s=None, snapshot=None, proposal=None,
-                       commands=()):
+                       commands=(), turn=None):
     status = request.get("status")
     if status not in (*OPEN_STATUSES, *CLOSED_STATUSES):
         return None, "status 需使用 active、deferred、completed 或 closed"
     step = request.get("action_step")
     if "action_step" in request and (status != "active" or type(step) is not int or step < 1):
         return None, "action_step 仅用于推进 active 事项，需填写从 1 开始的本轮动作序号"
-    current = previous if previous and previous["status"] in OPEN_STATUSES else None
+    current = normalize_saved_gather(previous) if previous and previous["status"] in OPEN_STATUSES else None
     old_review = (current or {}).get("review_if")
+    if isinstance(gather := request.get("gather_after"), dict) and "sources" in gather:
+        if "review_if" in request:
+            return None, "gather_after 的触发条件只需写一次，请填写 review_if"
+        gather = dict(gather)
+        sources = gather.pop("sources")
+        request = dict(request, gather_after=gather, review_if=depletion_condition(sources))
     condition = request.get("review_if", old_review)
     if condition is not None and "review_if" in request:
-        condition = read_review_if(condition, snapshot=snapshot)
+        condition = read_review_if(condition, snapshot=snapshot, sites=sites, previous=old_review)
         if condition is None:
-            return None, "review_if 需用 all 或 any 列出一至四项数值比较或可观察事件"
+            return None, "review_if 需用 all 或 any 列出一至四项比较或事件。核对已知编号和区域，资源耗尽需要支持该遥测的新版 XS"
     if current is None and not (status == "active" or status == "deferred" and condition is not None):
         return None, "status 在新建事项时须为 active，或用 deferred 并给出 review_if"
 
@@ -401,6 +409,22 @@ def parse_pending_item(request, previous, sites, *, worker_ids=None, game_s=None
         if since is None:
             return None, "after_delivery 缺少本轮观察时间"
         item["after_delivery"] = dict(actors=list(actors), resource=resource, since_game_s=since)
+    old_gather = (current or {}).get("gather_after")
+    if "gather_after" not in request:
+        if old_gather is not None:
+            item["gather_after"] = old_gather
+    elif request["gather_after"] is not None:
+        gather = read_gather_after(request["gather_after"], snapshot, turn)
+        if gather is None:
+            return None, "gather_after 需填写村民 actors 和已知的采集目标 target"
+        same_order = (old_gather and condition == old_review and gather["target"] == old_gather["target"]
+                      and set(gather["actors"]) == set(old_gather["actors"]))
+        item["gather_after"] = old_gather if same_order else gather
+    if (gather := item.get("gather_after")) and status in OPEN_STATUSES:
+        if condition is None or any("text" in check for check in next(iter(condition.values()))):
+            return None, "gather_after 需要结构化的 review_if 作为发令条件"
+        if "all" in condition and gather["target"] in depletion_targets(condition):
+            return None, "gather_after.target 请选采空后要去的下一处资源"
     if current:
         if all(current.get(key) == item.get(key) for key in (*ITEM_FIELDS, "status")):
             return (current, None) if step is not None else (None, None)
@@ -426,11 +450,9 @@ def review_pending_items(items, facts, turn, *, snapshot=None, samples=()):
     updated = items
     reviews = {}
     for ident, item in items.items():
-        if not (condition := item.get("review_if")):
+        if not item.get("review_if"):
             continue
-        since = item.get("review_since_game_s")
-        history = event_history(snapshot, samples, since) if since is not None else ()
-        review = reviews[ident] = evaluate_review(condition, facts, history=history)
+        review = reviews[ident] = evaluate_pending_item(item, facts, snapshot, samples)
         if review["status"] == "met" and "review_due_since" not in item:
             if updated is items:
                 updated = dict(items)
@@ -438,10 +460,22 @@ def review_pending_items(items, facts, turn, *, snapshot=None, samples=()):
     return updated, reviews
 
 
+def evaluate_pending_item(item, facts, snapshot, samples):
+    since = item.get("review_since_game_s")
+    history = event_history(snapshot, samples, since) if since is not None else ()
+    return evaluate_review(item["review_if"], facts, history=history)
+
+
 def settle_pending_actions(items, outcomes, *, commands=(), feedback=()):
     """Record accepted staffing dispatches and update the exact linked action."""
     updated = items
     for ident, item in items.items():
+        gather = item.get("gather_after") or {}
+        pending = gather.get("outcome") or {}
+        if pending.get("status") == "dispatching" and (outcome := outcomes.get(pending["action_id"])):
+            if updated is items:
+                updated = dict(items)
+            updated[ident] = item = dict(item, gather_after=dict(gather, outcome=dict(pending, **outcome)))
         settled = settle_staffing_dispatches(item, commands)
         if settled is not item:
             if updated is items:
@@ -645,7 +679,7 @@ def plans_villager_training(next_step):
 
 
 def pending_item_view(item, sites, *, snapshot=None, allocation=None, samples=(), review=None, linked_actions=None,
-                      jobs=None, resource_search=None, training_covered=False):
+                      jobs=None, resource_search=None, training_covered=False, commands=(), targets=None):
     if not item or item["status"] not in OPEN_STATUSES:
         return None
     site = pending_item_site(item, sites) if "site" in item else None
@@ -693,6 +727,9 @@ def pending_item_view(item, sites, *, snapshot=None, allocation=None, samples=()
             result["berry_recheck"]["matched_site"] = berry_site["site"]
     if snapshot is not None and "after_delivery" in item:
         result["after_delivery_review"] = delivery_review(item["after_delivery"], snapshot, samples)
+    if snapshot is not None and (gather := item.get("gather_after")):
+        status = gather_after_status(item, review, snapshot, samples, commands, targets=targets)
+        result["gather_after"] = dict(actors=gather["actors"], target=gather["target"], **status)
     temporary = "temporary_work" in item or bool(recovery.get("assignments"))
     due = "review_due_since" in item or (review or {}).get("status") == "met"
     due_dispatches = dispatches if due else {}

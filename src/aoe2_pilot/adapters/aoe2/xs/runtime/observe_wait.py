@@ -4,6 +4,7 @@ from itertools import chain
 
 from ..actions.action_feedback import ActionCheckError
 from ..observation.observed_event import event_evidence, event_history
+from ..observation.resource_depletion import DEPLETION_EVENT
 from ..observation.resource_ledger import stocks
 from ..observation.review_condition import STOCK_METRICS, evaluate_metric, read_check
 
@@ -18,6 +19,8 @@ def read_wait_conditions(raw, observed):
         raise ActionCheckError("invalid_wait_condition", "wait_for 请提供等待条件的列表。")
     conditions = []
     for row in raw:
+        if isinstance(row, dict) and row.get("event") == DEPLETION_EVENT:
+            raise ActionCheckError("invalid_wait_condition", "资源耗尽需要跨轮观察，请写进待办的 review_if。")
         condition = read_check(row, snapshot=observed)
         if condition is None:
             raise ActionCheckError("invalid_wait_condition", "请使用入库、建筑完工、单位出生或到位、研发变化、村民停止、开采或交付、资源库存比较。")

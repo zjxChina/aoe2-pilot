@@ -13,6 +13,7 @@ REVIEW_CONDITION_GUIDE = (
     'next_step 写准备做的事。all 表示全部满足，any 表示满足任一项，每组一至四项。op 可用 gte、gt、lte、lt。'
     '可核对的指标有 ' + '、'.join(f"{key}（{name}）" for key, (_, name) in METRICS.items()) + '。'
     '每项也可用下方 wait_for 同样的游戏事件格式，按保存回查条件以来的观察核对。'
+    '还可用 {"event":"resources_depleted","targets":["B40","B41"]} 等所列自然资源全部耗尽，或用 site 选一个已知资源区，工具按所选区域的已知对象核对。'
     'review 是本轮核对结果，readings 按条件原顺序列出读数，null 表示未知。review_due_since 表示条件曾满足，待你决定下一步。'
     'training_review 表示已有村民和已受理队列覆盖了村民任务，请核对原续训安排是否还要继续。'
     '要推进该事项，用同一 id 和 status:"active"，并用 action_step 关联本轮动作序号（单条动作为 1）。'
@@ -57,7 +58,7 @@ GAME_ACTIONS_GUIDE = """\n每轮只返回一个JSON对象。action 是本轮请�
 不同村民分别补房和造田时，独立提交，无需互相引用。已想好村民盖完住房、兵营等建筑后的采集工作时，可以同批提前排好。例如用一名空闲村民盖房，完工后接手你选好的资源。
 {"action":"batch","actions":[{"action":"build","building":"house","actors":[村民数字ID],"site":"view","reason":"建房依据"},{"action":"gather","actors":[同一名村民数字ID],"target":你已选定的本轮可采资源编号,"queue":true,"depends_on":[1],"reason":"后续派工依据"}]}
 村民的 move、build、gather 可用 queue:true 追加。接在本批前一项动作后时，每条追加只指定同一名村民，并用 depends_on 指向那一项。省略 reassign。例如让一人先移动、再盖房、最后接采集。资源建筑完工后，建造者通常会自行采集附近对应资源。
-给已经在采集的村民安排后续可用 {"action":"gather","actors":[村民数字ID],"target":本轮可采资源编号,"queue":true,"reason":"完成当前采集后接手下一处"}。省略 depends_on 和 reassign，可单独提交或放进批次，最多六人，耕田仍一田一人。采最后一只羊的人可先排采浆果，继续采完手上的羊。已有追加动作时接在队尾。recent_worker_queue_requests 记录已请求追加的动作与原采集目标 queue_after_target，queued_gather_requests 记录施工后的追加。实际接手以后续观察为准。
+给已经在采集的村民安排后续可用 {"action":"gather","actors":[村民数字ID],"target":本轮可采资源编号,"queue":true,"reason":"完成当前采集后接手下一处"}。省略 depends_on 和 reassign，可单独提交或放进批次，最多六人，耕田仍一田一人。原生 Shift 接在该村民的当前任务或队尾，按观测条件派工用下方的 gather_after。recent_worker_queue_requests 记录已请求追加的动作与原采集目标 queue_after_target，queued_gather_requests 记录施工后的追加。实际接手以后续观察为准。
 {"action":"build","building":"mill","actors":[一名村民ID],"point":[地图X,地图Y],"reason":"依据"}。建筑可选 mill、lumber_camp、mining_camp、house、barracks、farm。资源建筑的服务区见下一条。木材费用见 costs.building_wood。用原图选空地，用标注图白色十字确认中心坐标，允许半格。build 改变施工者的工作。房屋与资源营地占2×2格，兵营和农田3×3格。
 伐木场、采矿营地、服务指定资源的磨坊须用本轮 resource_id 或 site 绑定服务区，用作升级前置时也一样。wood-* 只用于采木或回查。伐木场须绑定本轮确认的连片树林，自选 point 也一样。采矿营地可绑定当前矿点及其所在矿区。site 可用本轮资源区、工作区编号或资源标签。resource_id 用本轮资源 ID 或标签。两项选一。工作区编号会随分工变化，继续建设前要核对实际区域。可同时给 point 自选落点，也可省略 point 让工具找空地。只知道历史位置时先回查或补视野。也可先建独立磨坊、日后再开田。此时用 point 和 unbound_purpose:"farm_area"，省略 site 和 resource_id，复核会显示周边有没有看得到的田位和已有交粮点。
 """ + (f"磨坊、伐木场和采矿营地的占地边缘须与己方城镇中心至少相隔 {MIN_TOWN_CENTER_DROPOFF_GAP_TILES} 格。"
@@ -83,6 +84,7 @@ GAME_ACTIONS_GUIDE = """\n每轮只返回一个JSON对象。action 是本轮请�
 production 的 operation:"cancel" 请单独提交。目前可从 production_queues 的 cancel 取消一个画面已确认的村民训练项，结果不明时先重新观察。
 {"action":"observe","reason":"等待什么或重新核对什么"}
 本轮有明确的跨轮后续安排时，把它写在顶层 "pending_items":[{"status":"active","purpose":"要解决的问题","next_step":"准备做的事","site":"可选的资源区编号"}]，尤其是切镜头后才能做的事。最多保留三条。新事项省略 id，同一目的用已有 id 更新。顶层 reason 可作为多条更新的共同理由，个别事项可以写自己的 reason。暂缓用 deferred，确认完成用 completed，放弃用 closed。省略某事项会保留它。可以一边执行其他动作一边更新待办。""" + REVIEW_CONDITION_GUIDE + """
+需要等条件满足后自动派工时，在 active 待办里同时写 review_if 和 "gather_after":{"actors":[12,13],"target":"B50"}。例如等伐木场完工可用 "review_if":{"all":[{"event":"building_finished","target":"L40"}]}，后续 target 选树的编号。也可用资源耗尽、库存和上述其他条件。工具复核条件、人选和目标后发令。可用 deferred 暂停或 gather_after:null 撤销。目标失去视野时可按待办回查。实际采集和交付由后续观察确认。
 若要跨轮补某类采集人手，可在待办附 "staffing_intent":{"expected_resource":"food","actors":[]}。资源可选 food、wood、gold、stone。尚未选人时 actors 留空，选定后填你决定的村民编号。staffing_intent_review 对照期望岗位与已观察的实际岗位。有 review_if 的事项会保留同轮人选和岗位相符的已受理派工，条件到期时显示当前岗位。可修改期望、人选或暂缓，更新时附 reason。临时岗位可沿用 temporary_work，期待的后续岗位仍保留。待办完成由你明确提交。staffing_intent 可设为 null 清除期望岗位。
 临时改派可在 active 待办写 review_if，并用 "temporary_work":{"resource":"wood","review_resource":"food"} 声明临时岗位和待回查的资源。只有一条符合的本轮即时采集时，程序在受理后记录实际人选。有多条时用 action_step 指定。也可以填 actors 指定希望跟踪的人，或用 {"action_id":"已受理动作编号","review_resource":"food"} 关联旧派工。资源可选 food、wood、gold、stone，回查指定区域可填 site。temporary_work_review 给出实际岗位，采食待办到期时还给出空田、新田、木材与待出生人数下界。清除临时安排可将 temporary_work 设为 null。
 采食待办里的 accepted_recovery_dispatches 来自采食中断后实际受理的改派。出现可接手的空田时，可结合这批人现在的岗位决定是否改派。要暂缓，用同一待办的 deferred 和新的 review_if 保存回查条件。

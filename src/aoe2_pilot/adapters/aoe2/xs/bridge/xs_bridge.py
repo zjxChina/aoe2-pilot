@@ -23,6 +23,9 @@ MAGIC, END = 196837121, 196837122
 PACKET = struct.Struct("<13i")
 VIEW_PACKET = struct.Struct("<5i")
 ROW = struct.Struct("<15i")
+RESOURCE_VIEW = -2
+RESOURCE_STOCK_CODES = {"food": 1, "wood": 2, "gold": 3, "stone": 4}
+MAX_WATCHED_RESOURCES = 4096
 BUILDINGS = {"lumber_camp": 562, "mill": 68, "mining_camp": 584}
 CASTLE_BUILDINGS = {"market": 84, "blacksmith": 103, "archery_range": 87, "stable": 101}
 FEUDAL_BUILDINGS = {**BUILDINGS, "house": 70, "barracks": 12, "farm": 50, **CASTLE_BUILDINGS}
@@ -187,6 +190,20 @@ def encode_command(token, sequence, verb, decision):
                   rally_target=decision.get("rally_target"))
 
 
+def encode_view_request(token, request, target=None, *, tracked_resources=()):
+    if not tracked_resources:
+        return VIEW_PACKET.pack(MAGIC, token, request, -1 if target is None else target, END)
+    if target is not None or len(tracked_resources) > MAX_WATCHED_RESOURCES:
+        raise ValueError("Tracked resources require a full view and a valid resource count")
+    values = [len(tracked_resources)]
+    for ident, resource in tracked_resources:
+        if type(ident) is not int or not 0 <= ident <= 2_147_483_647 or resource not in RESOURCE_STOCK_CODES:
+            raise ValueError("Invalid resource to track")
+        values.extend((ident, RESOURCE_STOCK_CODES[resource]))
+    values.append(END)
+    return VIEW_PACKET.pack(MAGIC, token, request, RESOURCE_VIEW, END) + struct.pack(f"<{len(values)}i", *values)
+
+
 def receipt_matches(receipt, sequence, verb, target):
     return bool(receipt and (receipt.get("sequence"), receipt.get("verb"), receipt.get("target"))
                 == (sequence, verb, target))
@@ -261,6 +278,8 @@ class Snapshot:
     backend: str = "xs"
     resource_positions: dict = field(default_factory=dict)
     queued_units: dict = field(default_factory=dict)
+    depleted_livestock_ids: list[int] | None = None
+    depleted_resource_ids: list[int] | None = None
 
     def records(self, kind):
         return {unit: value for unit, value in self.entities.items() if value["kind"] == kind}
@@ -312,6 +331,7 @@ def decode(data, token):
     buildable = {}
     economic_techs = {}
     owned_livestock, military, military_options, rally_points = {}, {}, {}, {}
+    depletion_rows = {}
     for row in records[1:-1]:
         _, _, _, kind, unit, master, action, target, wood, food, x, y, z, extra, _ = row
         if kind == 7:
@@ -376,6 +396,14 @@ def decode(data, token):
             if unit in rally_points or action not in (0, 1):
                 return None
             rally_points[unit] = (x / 1000, y / 1000, z / 1000) if action else None
+        elif kind in (36, 37):
+            ids = depletion_rows.get(kind)
+            if unit == -1 and ids is None:
+                depletion_rows[kind] = []
+            elif ids is None or unit < 0 or unit in ids:
+                return None
+            else:
+                ids.append(unit)
         elif kind in KINDS:
             label = KINDS[kind]
             row_entity = dict(id=unit, kind=label, master=master, action=action, target=target,
@@ -396,7 +424,8 @@ def decode(data, token):
                     head[13], entities, receipt, minerals, age, feudal_state, view_request, VIEW_SCOPES[scope],
                     scout_berries, farm_available, building_wood_costs, villager_food_cost, feudal_food_cost,
                     feudal_research_seconds, castle_state, castle_food, castle_gold, castle_seconds, buildable,
-                    economic_techs, owned_livestock, military, military_options, rally_points)
+                    economic_techs, owned_livestock, military, military_options, rally_points,
+                    depleted_livestock_ids=depletion_rows.get(36), depleted_resource_ids=depletion_rows.get(37))
 
 
 def idle(unit):
@@ -438,7 +467,7 @@ class Collector:
         self._samples = list(history)
         self._view_request = max((sample.view_request for sample in self._samples), default=0)
         try:
-            magic, session, request, _, end = VIEW_PACKET.unpack(self.view_path.read_bytes())
+            magic, session, request, _, end = VIEW_PACKET.unpack_from(self.view_path.read_bytes())
         except (FileNotFoundError, PermissionError, struct.error):
             pass
         else:
@@ -470,7 +499,7 @@ class Collector:
             time.sleep(0.08)
         raise TimeoutError("No matching live response from the XS listener")
 
-    def request_view(self, *, timeout, target=None):
+    def request_view(self, *, timeout, target=None, tracked_resources=()):
         samples = self.samples()
         if samples and samples[-1].view_scope == "legacy":
             raise RuntimeError("Reinstall the updated XS listener and start a new match to request observations")
@@ -481,8 +510,7 @@ class Collector:
         started = time.monotonic()
         deadline = started + timeout
         retry_at = started + timeout / 2
-        target_id = -1 if target is None else target
-        publish(self.view_path, VIEW_PACKET.pack(MAGIC, self.token, request, target_id, END))
+        publish(self.view_path, encode_view_request(self.token, request, target, tracked_resources=tracked_resources))
         while time.monotonic() < deadline:
             observations = self.samples()
             for sample in observations[start:]:
@@ -491,7 +519,8 @@ class Collector:
             start = len(observations)
             if self._view_request == request and time.monotonic() >= retry_at:
                 self._view_request += 1
-                publish(self.view_path, VIEW_PACKET.pack(MAGIC, self.token, self._view_request, target_id, END))
+                publish(self.view_path, encode_view_request(self.token, self._view_request, target,
+                                                           tracked_resources=tracked_resources))
             self._stop.wait(0.08)
         raise TimeoutError(f"No {scope} observation from the XS listener")
 

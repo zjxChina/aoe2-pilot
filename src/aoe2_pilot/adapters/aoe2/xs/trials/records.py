@@ -15,6 +15,7 @@ from ..bridge.xs_bridge import (
 from .smoke_trial import evaluate
 from ..observation.work_area import WORK_AREAS
 from ..observation.economy_knowledge import knowledge_choice
+from ..observation.gather_after import normalize_saved_gather
 from ..observation.pending_item import OPEN_STATUSES, PENDING_ITEMS_SCHEMA, settle_pending_actions, valid_planned_buildings
 from ..observation.review_condition import conflicting_step_condition, legacy_review, read_review_if
 from .task_profiles import TASK_PROFILES, selected_task_profile
@@ -151,7 +152,7 @@ def pending_items_history(events):
     index = next((index for index in range(len(events) - 1, -1, -1)
                   if events[index].get("event") in ("pending_items", "pending_item")), None)
     checkpoint = events[index] if index is not None else {}
-    items = dict(checkpoint.get("items", {}))
+    items = {ident: normalize_saved_gather(item) for ident, item in checkpoint.get("items", {}).items()}
     feedback = list(checkpoint.get("feedback", ()))
     version = checkpoint.get("schema_version", 1)
     if version >= 2:

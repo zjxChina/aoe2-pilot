@@ -482,7 +482,8 @@ def prepare_opening_prompt(view, context, evidence, commands, previous_error, *,
                  if (details := pending_item_view(item, sites, snapshot=observed, allocation=context.allocation,
                                                  samples=samples, review=pending_reviews.get(ident),
                                                  linked_actions=linked_actions, jobs=view.worker_jobs,
-                                                 resource_search=search, training_covered=training_covered)) is not None]
+                                                 resource_search=search, training_covered=training_covered,
+                                                 commands=commands, targets=view.targets)) is not None]
     camp_state = "not_built"
     if owned_buildings["completed"]["lumber_camp"]:
         camp_state = "completed"

@@ -43,6 +43,8 @@ const int openingWorkerReassignMove = 20;
 const int openingWorkerStop = 21;
 const int openingQueueMove = 22;
 const int openingQueueBuild = 23;
+const int openingTrackedView = -2;
+const int openingMaxTrackedResources = 4096;
 int openingToken = 0;
 int openingSecond = 0;
 int frameRows = 0;
@@ -69,6 +71,8 @@ int treeIds = -1;
 int berryIds = -1;
 int herds = -1;
 int ownedHerds = -1;
+int viewResources = -1;
+int viewResourceCount = 0;
 int prey = -1;
 int predators = -1;
 int goldMines = -1;
@@ -568,11 +572,28 @@ void openingReadView() {
     int requestId = xsReadInt();
     int target = xsReadInt();
     int end = xsReadInt();
-    xsCloseFile();
-    if (magic == openingMagic && end == openingEnd && token == openingToken && requestId > wantedView) {
-        wantedView = requestId;
-        viewTarget = target;
+    if (magic != openingMagic || end != openingEnd || token != openingToken || requestId <= wantedView) {
+        xsCloseFile();
+        return;
     }
+    int count = 0;
+    if (target == openingTrackedView) {
+        count = xsReadInt();
+        if (count < 1 || count > openingMaxTrackedResources) { xsCloseFile(); return; }
+        xsArrayResizeInt(viewResources, count * 2);
+        for (index = 0; < count) {
+            int unit = xsReadInt();
+            int stock = xsReadInt();
+            if (unit < 0 || stock < 1 || stock > 4) { xsCloseFile(); return; }
+            xsArraySetInt(viewResources, index * 2, unit);
+            xsArraySetInt(viewResources, index * 2 + 1, stock);
+        }
+        if (xsReadInt() != openingEnd) { xsCloseFile(); return; }
+    }
+    xsCloseFile();
+    wantedView = requestId;
+    viewTarget = target;
+    viewResourceCount = count;
 }
 
 void openingRow(int kind = 0, int id = 0, int type = 0, int action = 0, int target = 0,
@@ -623,6 +644,25 @@ int openingAnimalState(int unit = -1) {
         return (1);
     }
     return (2);
+}
+
+void openingResourceDepletion() {
+    openingRow(37, -1);
+    for (index = 0; < viewResourceCount) {
+        int unit = xsArrayGetInt(viewResources, index * 2);
+        int stock = xsArrayGetInt(viewResources, index * 2 + 1);
+        int attribute = cAttributeFood;
+        if (stock == 2) { attribute = cAttributeWood; }
+        else if (stock == 3) { attribute = cAttributeGold; }
+        else if (stock == 4) { attribute = cAttributeStone; }
+        if (xsDoesUnitExist(unit) == false) {
+            openingRow(37, unit);
+        } else if (xsUnsyncIsUnitVisible(unit, false, 1) && xsGetUnitAttributeHeld(unit, attribute) == 0.0) {
+            int unitClass = xsGetUnitClass(unit);
+            bool animal = (unitClass == cLivestockClass || unitClass == cPreyAnimalClass || unitClass == cPredatorAnimalClass);
+            if (animal == false || openingAnimalState(unit) == 2) { openingRow(37, unit); }
+        }
+    }
 }
 
 void openingResourceRow(int unit = -1, int kind = 0, vector point = cInvalidVector) {
@@ -813,7 +853,7 @@ void openingSnapshot() {
     frameRows = 0;
     int viewRequest = 0;
     int viewScope = 1;
-    bool rallyView = (wantedView > reportedView && viewTarget < 0);
+    bool fullView = (wantedView > reportedView && viewTarget < 0);
     vector view = xsUnsyncGetViewPosition(1);
     float zoom = xsUnsyncGetZoom(1);
     openingRow(1, xsGetPlayerCivilization(1), zoom * 1000.0, xsPlayerAttribute(1, cAttributePopulation),
@@ -881,7 +921,7 @@ void openingSnapshot() {
         for (j = 0; < centers) {
             int center = xsArrayGetInt(centerIds, j);
             openingUnit(6, center);
-            if (rallyView && openingCompletedBuilding(center)) { openingRallyPoint(center); }
+            if (fullView && openingCompletedBuilding(center)) { openingRallyPoint(center); }
         }
     }
     int scout = openingScoutId();
@@ -919,6 +959,7 @@ void openingSnapshot() {
             openingResources(predators, 22, view);
             openingResources(goldMines, 12, view);
             openingResources(stoneMines, 13, view);
+            openingResourceDepletion();
         } else {
             viewScope = 3;
             openingFocusedResource(viewTarget, view);
@@ -928,12 +969,12 @@ void openingSnapshot() {
     openingBuildings(mills, 10);
     openingBuildings(miningCamps, 11);
     openingBuildings(houses, 17);
-    openingBuildings(barracks, 18, rallyView);
+    openingBuildings(barracks, 18, fullView);
     openingBuildings(farms, 19);
     openingBuildings(markets, 27);
     openingBuildings(blacksmiths, 28);
-    openingBuildings(archeryRanges, 29, rallyView);
-    openingBuildings(stables, 30, rallyView);
+    openingBuildings(archeryRanges, 29, fullView);
+    openingBuildings(stables, 30, fullView);
     openingKnownFoundations();
     if (lastSequence > 0) {
         openingRow(7, lastSequence, lastVerb, lastCode, lastTarget, lastCommandSecond, lastFood,
@@ -953,6 +994,7 @@ void openingInitialize() {
     requested = xsArrayCreateInt(6, -1, "gva_opening_request");
     selected = xsArrayCreateInt(1, -1, "gva_opening_actors");
     knownFoundations = xsArrayCreateInt(1, -1, "gva_opening_foundations");
+    viewResources = xsArrayCreateInt(1, -1, "gva_opening_view_resources");
     treeIds = xsGetPlayerUnitIds(0, cTreeClass);
     berryIds = xsGetPlayerUnitIds(0, cForageBushClass);
     goldMines = xsGetPlayerUnitIds(0, cGoldMine);

@@ -78,13 +78,13 @@ def require_market_review(decision, snapshot, placements):
 
 
 def validate_action(decision, view, collector, deadline, *, placements=(), queue_predecessor=None, commands=(),
-                    task_profile=None, task_panel=None):
+                    task_profile=None, task_panel=None, require_full_view=False):
     observed = view.snapshot
     current = collector.samples()[-1]
     require_current_view(observed, current)
     resource = resource_to_recheck(decision, observed)
     bound = decision["action"] == "build" and "source_ids" in decision.get("site_grounding", {})
-    full = decision["action"] == "build" and (bound or decision["building"] in EXTRA_OCCUPANCY_BUILDINGS)
+    full = require_full_view or (decision["action"] == "build" and (bound or decision["building"] in EXTRA_OCCUPANCY_BUILDINGS))
     needs_view = resource is not None or full
     if not needs_view and current.game_s <= observed.game_s:
         remaining = deadline - time.monotonic()
