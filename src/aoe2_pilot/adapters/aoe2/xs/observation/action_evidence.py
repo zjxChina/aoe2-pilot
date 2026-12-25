@@ -78,7 +78,7 @@ def action_records(commands, feedback, reasons=(), *, limit=6, linked=(), constr
         if target is not None:
             row["target"] = target
         params = entry.get("applied_parameters") or entry.get("requested_parameters", {})
-        row.update({field: params[field] for field in ("actors", "actor", "resource", "resource_id", "building", "point", "site",
+        row.update({field: params[field] for field in ("actors", "actor", "farms", "resource", "resource_id", "building", "point", "site",
                                                        "direction", "technology", "unit", "queue", "queue_after",
                                                        "queue_after_targets", "queue_foundation_id",
                                                        "rally_target", "production_kind", "production_order", "operation", "item", "count")
@@ -96,7 +96,7 @@ def action_records(commands, feedback, reasons=(), *, limit=6, linked=(), constr
                     "footprint_blockers", "town_center_spacing", "redundant_dropoff", "same_area_candidate", "site_alternative",
                     "max_actions", "unsent_actions",
                     "unaffordable", "work_reassignment", "dependency_outcomes", "ignored_dependencies", "wait_result",
-                    "farm_build_results", "training_orders", "requested_count", "accepted_count", "unsent_count",
+                    "farm_build_results", "farm_assignment_results", "training_orders", "requested_count", "accepted_count", "unsent_count",
                     "resource_kinds", "current_site_targets", "livestock_route",
                     *RESOURCE_RECOVERY_FIELDS):
             if key in details:

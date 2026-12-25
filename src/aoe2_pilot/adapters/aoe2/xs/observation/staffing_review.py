@@ -10,7 +10,7 @@ from .game_observation import RESOURCE_QUANTITY
 from .observed_event import event_history, food_source_deliveries, harvest_evidence
 from .resource_report import dropoff_site_option
 from .staffing_balance import (
-    current_options, farm_build_options, farm_construction, shortage_options, staffing_resource_comparison,
+    assigned_workers, current_options, farm_build_options, farm_construction, shortage_options, staffing_resource_comparison,
     villager_job_options,
 )
 from .workforce import observed_actor_jobs, worker_jobs
@@ -27,6 +27,7 @@ class StaffingReview:
     def __init__(self, state=None):
         state = state or {}
         self.previous = state.get("previous")
+        self.staffing_plan = state.get("staffing_plan")
         self.jobs = {int(ident): job for ident, job in state.get("jobs", {}).items()}
         self.interruptions = {entry["actor"]: dict(entry) for entry in state.get("interruptions", ())}
         self.blocked_attempts = {
@@ -53,7 +54,7 @@ class StaffingReview:
 
     def state(self):
         """Take a journal checkpoint without keeping whole snapshots or prompts."""
-        return dict(previous=self.previous, jobs=self.jobs,
+        return dict(previous=self.previous, jobs=self.jobs, staffing_plan=self.staffing_plan,
                     interruptions=list(self.interruptions.values()),
                     blocked_attempts=[dict(actor=actor, **attempt) for actor, attempt in self.blocked_attempts.items()],
                     waiting_newcomers=list(self.waiting_newcomers.values()),
@@ -61,6 +62,26 @@ class StaffingReview:
                     recent_dispatches=self.recent_dispatches, rally_reviews=self.rally_reviews,
                     food_recovery=self.food_recovery, wood_recheck=self.wood_recheck,
                     depleted_food_workers=self.depleted_food_workers)
+
+    def update_targets(self, answer, turn):
+        """A single shared plan, independent of action receipts and the three pending items."""
+        if "staffing_targets" not in answer:
+            for key in ("actions", "pending_items"):
+                rows = answer.get(key)
+                if isinstance(rows, list) and any(isinstance(row, dict) and "staffing_targets" in row for row in rows):
+                    return dict(status="invalid", reason=f"{key} 内的 staffing_targets 未保存，分工目标请写在回复顶层。")
+            return None
+        targets = answer["staffing_targets"]
+        if targets is not None and (
+            not isinstance(targets, dict) or targets.keys() != SOURCES.keys()
+            or any(type(count) is not int or count < 0 for count in targets.values())
+        ):
+            return dict(status="invalid", reason="staffing_targets 未保存。请在回复顶层用一个对象填写 food、wood、gold、stone"
+                        " 四项的非负整数人数，或用 null 清除。")
+        if targets == (self.staffing_plan or {}).get("targets"):
+            return None
+        self.staffing_plan = None if targets is None else dict(set_turn=turn, targets=dict(targets))
+        return dict(status="applied", staffing_plan=self.staffing_plan)
 
     def acknowledge(self, notice_ids=None):
         """Record delivery after a valid final reply, or reapply a delivery during resume."""
@@ -86,6 +107,7 @@ class StaffingReview:
         intents = production.get("recent_training_intents", ())
         staffing = allocation["staffing"]
         self.previous = dict(game_s=snapshot.game_s, turn=turn, created=snapshot.created,
+                             assigned_workers=assigned_workers(allocation), idle_ids=list(staffing["idle_ids"]),
                              worker_ids=list(workers), pending_births=staffing["pending_births_at_least"],
                              training_intents=intents)
         rally_checks = self.review_villager_rallies(snapshot, allocation, rallies, turn)

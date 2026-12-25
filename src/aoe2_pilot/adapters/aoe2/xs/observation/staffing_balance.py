@@ -1,13 +1,146 @@
 """Compare current resource assignments with known needs and available jobs."""
 
 from ..actions.building_space import finished_dropoffs
-from ..bridge.xs_bridge import LABELS, available_worker, idle
+from ..bridge.xs_bridge import ACCEPTED_CODES, LABELS, STOCK_BY_SOURCE, available_worker, idle
+from .workforce import worker_resource
 
 
 def staffing_candidates(entities):
     available = {ident: row for ident, row in entities.items() if available_worker(row, reassign=True)}
     idle_ids = {ident for ident, row in available.items() if idle(row)}
     return idle_ids, available.keys() - idle_ids
+
+
+def assigned_workers(allocation):
+    """Use the same definition of assigned work for the plan and its next observation."""
+    assigned = {}
+    for stock, work in allocation["resources"].items():
+        depleted = work.get("worker_source_status", {}).get("target_depleted", ())
+        assigned[stock] = sorted(set(work["worker_ids"]).difference(depleted))
+    return assigned
+
+
+def jobs_for_gap(allocation, stock):
+    """Reuse the filtered job list. Wood purchasing power does not guarantee build space."""
+    staffing = allocation["staffing"]
+    options = dict(gather_targets=staffing["current_gather_targets"][stock])
+    if not options["gather_targets"]:
+        sites = allocation.get("resource_report", {}).get(stock, {}).get("sites", ())
+        if sites:
+            current = current_options(allocation, stock)
+            options.update({key: current[key] for key in ("recheck_actions", "vision_actions") if current.get(key)})
+    if stock != "food":
+        return options
+    farms = staffing.get("farm_jobs", {})
+    openings = villager_job_options(allocation)
+    options["open_farm_ids"] = openings["open_farm_ids"]
+    if farm := farms.get("new_farm"):
+        budget = dict(farm)
+        if farm.get("wood_cost", 0) > 0:
+            budget["affordable_by_wood"] = int(farm["wood"] // farm["wood_cost"])
+        options["new_farm"] = budget
+    if options["open_farm_ids"] or openings["farm_builds"]:
+        options["farm_candidates"] = farms.get("staffing_choices", {})
+    if rechecks := farms.get("open_farms_to_recheck"):
+        options["open_farms_to_recheck"] = rechecks
+    return options
+
+
+def staffing_plan_context(plan, workforce, allocation, targets):
+    """Compare absolute targets with observed assignments, independently of spending gaps."""
+    _, reassignable = staffing_candidates(targets)
+    workers = assigned_workers(allocation)
+    rows = {}
+    for stock, target in plan["targets"].items():
+        work = allocation["resources"][stock]
+        sources = work["worker_source_status"]
+        depleted = sources.get("target_depleted", ())
+        assigned = len(workers[stock])
+        row = dict(target=target, assigned=assigned, gap=target - assigned)
+        if depleted:
+            row["depleted_excluded"] = depleted
+        if uncertain := sources.get("source_unconfirmed"):
+            row["source_unconfirmed"] = len(uncertain)
+        if assigned > target:
+            row["reassignable_ids"] = sorted(reassignable.intersection(workers[stock]))
+        if assigned < target and stock in allocation["staffing"]["current_gather_targets"]:
+            row["jobs"] = jobs_for_gap(allocation, stock)
+        rows[stock] = row
+    return dict(set_turn=plan["set_turn"], target_total=sum(plan["targets"].values()),
+                villagers_present=workforce["total"], idle_ids=workforce["idle_ids"],
+                other_or_unknown=workforce["other_or_unknown"],
+                pending_births_at_least=allocation["staffing"]["pending_births_at_least"], resources=rows)
+
+
+def observed_farm_change(order, actor, previous, prior_jobs, jobs):
+    """Attribute a farm switch to its worker, never to a coincident global head-count change."""
+    ident = order["target"]
+    old = prior_jobs.get(actor, {})
+    # A reassignment may have been issued several seconds after the decision snapshot.
+    prior = next((job for job in (order.get("work_reassignment") or {}).get("previous_jobs", ())
+                  if job.get("worker") == actor), None)
+    if prior:
+        before = worker_resource(None, prior)
+        source = prior.get("source_id") if prior.get("kind") == "farm" else None
+    else:
+        before = old.get("resource", "idle" if actor in previous.get("idle_ids", ()) else "unknown")
+        source = old.get("previous_source") if old.get("source_kind") == "farm" else None
+        assigned = previous.get("assigned_workers", {})
+        if before in assigned and actor not in assigned[before]:
+            before = "target_depleted"
+    job = jobs.get(actor, {})
+    result = dict(worker=actor, farm=f"P{ident}", previous_job=before)
+    if order.get("action_id"):
+        result["action_id"] = order["action_id"]
+    if source is not None:
+        result["previous_farm"] = f"P{source}"
+    if (job.get("source_id") != ident or job.get("kind") != "farm"
+            or job.get("source_status") != "farm_target_confirmed" or job.get("source_unconfirmed")):
+        result["state"] = "target_unconfirmed"
+    elif source is not None:
+        result["state"] = "farm_switch" if source != ident else "same_farm"
+    elif before == "food":
+        result["state"] = "food_source_change"
+    elif before == "unknown":
+        result["state"] = "previous_job_unknown"
+    else:
+        result["state"] = "new_food_worker"
+    return result
+
+
+def staffing_change(previous, prior_jobs, allocation, jobs, commands, turn, plan):
+    """Report observation-to-observation net change independently of order acceptance."""
+    if not previous or previous["turn"] >= turn:
+        return None
+    before = previous.get("assigned_workers", {})
+    relevant = set(plan["targets"]) if plan else set()
+    farms = []
+    for order in commands:
+        if (not previous["turn"] <= order.get("turn", -1) < turn or order.get("queue")
+                or order.get("action") != "gather" or order.get("code") not in ACCEPTED_CODES):
+            continue
+        resource = order.get("resource")
+        relevant.add(STOCK_BY_SOURCE.get(resource, resource))
+        if resource == "farm":
+            farms.extend(observed_farm_change(order, actor, previous, prior_jobs, jobs) for actor in order["actors"])
+    if not relevant:
+        return None
+    changes = {}
+    for stock, workers in assigned_workers(allocation).items():
+        if stock not in before:
+            continue
+        old = before[stock]
+        if stock not in relevant and old == workers:
+            continue
+        row = dict(before=len(old), now=len(workers), net=len(workers) - len(old))
+        if joined := sorted(set(workers).difference(old)):
+            row["joined_ids"] = joined
+        if left := sorted(set(old).difference(workers)):
+            row["left_ids"] = left
+        changes[stock] = row
+    if changes or farms:
+        return dict(since_turn=previous["turn"], resources=changes, **({"farm_orders": farms} if farms else {}))
+    return None
 
 
 def staffing_balance_context(snapshot, allocation, targets):

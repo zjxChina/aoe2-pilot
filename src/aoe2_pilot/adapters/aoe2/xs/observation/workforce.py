@@ -166,12 +166,23 @@ def observed_actor_jobs(actors, snapshot, allocation, worker_states):
     return current_jobs
 
 
+def assignment_status(job):
+    """A worker delivering the last load is still assigned until the return ends."""
+    return "returning_to_dropoff" if job.get("phase") == "returning_to_dropoff" else job.get("source_status")
+
+
+def worker_resource(worker, job):
+    """Use the staffing plan's definition of work when projecting a new assignment."""
+    if assignment_status(job) == "target_depleted":
+        return "target_depleted"
+    return job.get("resource") or ("idle" if worker is not None and idle(worker) else "unknown")
+
+
 def work_source_status(jobs, worker_ids):
     """Group the states already read for individual workers."""
     status = {}
     for ident in worker_ids:
-        job = jobs[ident]
-        state = job["phase"] if job["phase"] == "returning_to_dropoff" else job["source_status"]
+        state = assignment_status(jobs[ident])
         status.setdefault(state, []).append(ident)
     return status
 

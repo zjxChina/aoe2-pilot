@@ -14,7 +14,7 @@ from aoe2_pilot.adapters.aoe2.xs.observation.pending_item import (
     PENDING_ITEMS_SCHEMA, keep_food_recovery_work, pending_item_view, review_pending_items, update_pending_items,
 )
 from aoe2_pilot.adapters.aoe2.xs.observation.production import PRODUCTION_SUMMARY_HEADING
-from aoe2_pilot.adapters.aoe2.xs.observation.staffing_balance import staffing_balance_context
+from aoe2_pilot.adapters.aoe2.xs.observation.staffing_balance import staffing_balance_context, staffing_plan_context
 from aoe2_pilot.adapters.aoe2.xs.observation.staffing_review import StaffingReview
 from aoe2_pilot.adapters.aoe2.xs.observation.task_observation import read_task_panel, task_instructions
 from aoe2_pilot.adapters.aoe2.xs.observation.turn_observation import (
@@ -40,6 +40,65 @@ def allocation(*, food_workers=(), targets=(), idle=(), pending=0):
 
 
 class StaffingReviewTests(unittest.TestCase):
+    def test_targets_are_explicit_absolute_counts_and_invalid_edits_keep_the_plan(self):
+        tracker = StaffingReview()
+        targets = dict(food=9, wood=3, gold=2, stone=0)
+        self.assertIsNone(tracker.update_targets(dict(action="observe"), 1))
+        self.assertIsNone(tracker.staffing_plan)
+        change = tracker.update_targets(dict(action="batch", staffing_targets=targets), 2)
+        self.assertEqual(change["staffing_plan"], dict(set_turn=2, targets=targets))
+        for invalid in ([], {"food": 1}, dict(targets, extra=1), dict(targets, wood=-1),
+                        dict(targets, gold=True), dict(targets, food=1.5), dict(targets, stone="2")):
+            result = tracker.update_targets(dict(staffing_targets=invalid), 3)
+            self.assertEqual(result["status"], "invalid")
+        for key in ("actions", "pending_items"):
+            result = tracker.update_targets({key: [dict(staffing_targets=targets)]}, 4)
+            self.assertIn("顶层", result["reason"])
+        self.assertIsNone(tracker.update_targets(dict(action="observe"), 5))
+        self.assertIsNone(tracker.update_targets(dict(staffing_targets=targets), 6))
+        self.assertEqual(tracker.staffing_plan, dict(set_turn=2, targets=targets))
+        empty = dict.fromkeys(targets, 0)
+        tracker.update_targets(dict(staffing_targets=empty), 7)
+        self.assertEqual(tracker.staffing_plan["targets"], empty)
+        tracker.update_targets(dict(staffing_targets=None), 8)
+        self.assertIsNone(tracker.staffing_plan)
+
+    def test_staffing_plan_distinguishes_returning_unseen_and_depleted_work(self):
+        state = allocation(pending=2, idle=[16])
+        state["resources"] = {
+            "food": dict(workers=2, worker_ids=[11, 12], worker_source_status={
+                "returning_to_dropoff": [11], "source_unconfirmed": [12]}),
+            "wood": dict(workers=3, worker_ids=[13, 14, 15], worker_source_status={
+                "target_depleted": [13], "resource_target_confirmed": [14, 15]}),
+            "gold": dict(workers=0, worker_ids=[], worker_source_status={}),
+            "stone": dict(workers=0, worker_ids=[], worker_source_status={}),
+        }
+        workers = {ident: entity(ident, action=609, target=22) for ident in (11, 12, 13, 14)}
+        workers[16] = entity(16)
+        plan = dict(set_turn=3, targets=dict(food=5, wood=1, gold=1, stone=0))
+        block = staffing_plan_context(plan, dict(total=6, idle_ids=[16], other_or_unknown=0), state, workers)
+        self.assertEqual((block["target_total"], block["villagers_present"], block["pending_births_at_least"]),
+                         (7, 6, 2))
+        self.assertEqual(block["resources"]["food"], dict(target=5, assigned=2, gap=3, source_unconfirmed=1,
+                                                         jobs=dict(gather_targets=[], open_farm_ids=[])))
+        self.assertEqual(block["resources"]["wood"], dict(target=1, assigned=2, gap=-1, depleted_excluded=[13],
+                                                         reassignable_ids=[14]))
+        self.assertEqual(block["resources"]["gold"]["gap"], 1)
+        self.assertEqual(block["resources"]["stone"]["gap"], 0)
+
+    def test_resume_uses_the_latest_target_change_even_before_another_observation(self):
+        tracker = StaffingReview()
+        events = [dict(staffing_review_state={"jobs": {}})]
+        for turn, targets in enumerate((dict(food=3, wood=2, gold=0, stone=0),
+                                        dict(food=5, wood=1, gold=0, stone=1), None), 1):
+            change = tracker.update_targets(dict(staffing_targets=targets), turn)
+            events.append(dict(event="staffing_targets", **change))
+            state, _ = staffing_review_history(json.loads(json.dumps(events)))
+            self.assertEqual(StaffingReview(state).staffing_plan, tracker.staffing_plan)
+            if turn == 2:
+                events.append(dict(staffing_review_state=tracker.state()))
+                self.assertEqual(StaffingReview(staffing_review_history(events)[0]).staffing_plan, tracker.staffing_plan)
+
     def test_rally_recheck_waits_for_changed_needs_and_is_delivered_once(self):
         center = entity(10, "town_center")
         low = replace(sample(30, center, wood=15), farm_available=True)
@@ -136,10 +195,13 @@ class StaffingReviewTests(unittest.TestCase):
                                 snapshot.game_s)
         with TemporaryDirectory() as tmp:
             def prepare(profile):
+                tracker = StaffingReview()
+                tracker.update_targets(dict(staffing_targets=dict(food=2, wood=0, gold=0, stone=0)), 1)
                 return prepare_opening_prompt(
                     view, context, {}, (), None, action_failures=(), auto_scout_result=None, resource_views=(),
                     pending_site_review=None, last_model_choice=None,
-                    post_feudal=False, log=Path(tmp) / "actions.jsonl", turn=1, samples=samples, task_profile=profile,
+                    post_feudal=False, log=Path(tmp) / "actions.jsonl", turn=2, samples=samples, task_profile=profile,
+                    staffing_review=tracker,
                     task_panel=panel if profile is not None else None,
                 )
 
@@ -149,6 +211,9 @@ class StaffingReviewTests(unittest.TestCase):
         self.assertEqual((normal_views, normal_cards), (lesson_views, lesson_cards))
         for instructions in (opening_instructions(), task_instructions(EARLY_ECONOMY)):
             self.assertTrue(instructions.endswith(opening_tool_instructions()))
+            self.assertIn("staffing_targets", instructions)
+            self.assertIn("assign_farms", instructions)
+            self.assertIn("staffing_change", instructions)
         task_line = next(line for line in lesson.splitlines() if line.startswith('{"task_progress":'))
         self.assertEqual(set(json.loads(task_line)), {"task_progress", "task_training_progress", "task_actions"})
 
@@ -163,6 +228,15 @@ class StaffingReviewTests(unittest.TestCase):
         self.assertEqual(normal_economy, lesson_economy)
         self.assertIn("G32", lesson_economy["resources"]["gold"]["current_targets"])
         for prompt in (normal, lesson):
+            plan = section(prompt, "资源与岗位对照：")["staffing_plan"]
+            self.assertEqual(plan["resources"]["food"]["gap"], 2)
+            jobs = plan["resources"]["food"]["jobs"]
+            self.assertEqual(jobs["new_farm"]["affordable_by_wood"], 2)
+            self.assertEqual(jobs["new_farm"]["dropoff_sites"], ["T99"])
+            self.assertEqual(jobs["farm_candidates"]["wood"], dict(worker_ids=[11], food_workers_delta_if_assigned=1))
+            self.assertEqual(jobs["farm_candidates"]["idle"]["worker_ids"], [12])
+            self.assertEqual(plan["resources"]["wood"]["reassignable_ids"], [11])
+            self.assertEqual(plan["idle_ids"], [12])
             _, summary = prompt.split(PRODUCTION_SUMMARY_HEADING + "\n", 1)
             rally = next(line for line in summary.splitlines() if line.startswith('{"production_rallies"'))
             production = json.loads(rally)
@@ -905,6 +979,56 @@ class StaffingReviewTests(unittest.TestCase):
                                          production, (), turn=5))
         self.assertFalse(tracker.observe(replace(after, game_s=50), allocation(food_workers=[12], pending=4),
                                          production, (), turn=6))
+
+    def test_runner_retains_targets_until_revised_without_issuing_orders(self):
+        start = replace(sample(10, entity(99, "town_center"), entity(11, action=609, target=21),
+                               entity(21, "berries", food=20), entity(31, "wood", wood=100)), age=0, feudal_state=0)
+        on_wood = replace(start, game_s=18, entities=start.entities | {11: entity(11, action=609, target=31)})
+        targets = dict(food=1, wood=0, gold=0, stone=0)
+        replies = [
+            dict(action="observe", staffing_targets=targets),
+            dict(action="observe", staffing_targets={"wood": 1}),
+            dict(action="observe"),
+            dict(action="observe", staffing_targets=dict(targets, food=0, wood=1)),
+            dict(action="observe", staffing_targets=None),
+            dict(action="observe"),
+        ]
+        views = iter([start, *(replace(on_wood, game_s=tick) for tick in (18, 22, 26, 30, 34))])
+        history = [start]
+
+        def next_view(**kwargs):
+            history.append(next(views))
+            return history[-1]
+
+        collector, model = Mock(), Mock()
+        collector.request_view.side_effect = next_view
+        collector.samples.side_effect = lambda: list(history)
+        model.ask.side_effect = replies
+        window = SimpleNamespace(handle=1, process_id=2, process="aoe2", title="fixture",
+                                 client_origin=(0, 0), client_size=(800, 600), foreground=True)
+        image = (SimpleNamespace(frame_id="fixture"), Image.new("RGB", (800, 600)),
+                 None, None, None, SimpleNamespace(window=window))
+        with (TemporaryDirectory() as tmp,
+              patch("aoe2_pilot.adapters.aoe2.live_capture.capture_window", return_value=image),
+              patch("aoe2_pilot.adapters.aoe2.xs.runtime.runner.time.sleep"),
+              patch("aoe2_pilot.adapters.aoe2.xs.runtime.runner.dispatch_command") as dispatch):
+            args = SimpleNamespace(build_dropoffs=False, castle=False, feudal=True, output=Path(tmp),
+                                   turns=len(replies), model_seconds=4, map="arena")
+            result = play(args, collector, model, start, time.monotonic() + 30, initial={11})
+            events = [json.loads(line) for line in (args.output / "actions.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(result["status"], "turn_budget")
+        dispatch.assert_not_called()
+        self.assertEqual(model.ask.call_count, len(replies))
+        prompts = [call.kwargs["prompt"] for call in model.ask.call_args_list]
+        self.assertIn("staffing_targets 未保存", prompts[2])
+        self.assertNotIn("staffing_targets 未保存", prompts[3])
+        self.assertEqual([row["turn"] for row in events if row.get("event") == "staffing_targets"], [1, 4, 5])
+        plans = [row["resource_allocation"]["comparison"].get("staffing_plan")
+                 for row in events if row.get("event") == "food_observation"]
+        self.assertEqual([p and p["set_turn"] for p in plans], [None, 1, 1, 1, 4, None])
+        self.assertEqual(plans[1]["resources"]["wood"]["gap"], -1)
+        self.assertEqual(plans[1]["resources"]["food"]["gap"], 1)
+        self.assertEqual(plans[4]["resources"]["wood"]["gap"], 0)
 
     def test_runner_reoffers_notice_after_timeout_and_invalid_final_decisions(self):
         center = entity(99, "town_center")

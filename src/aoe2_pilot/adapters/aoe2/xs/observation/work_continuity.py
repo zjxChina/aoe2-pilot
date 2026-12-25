@@ -7,11 +7,7 @@ from ..trials.build_evidence import construction_workers
 from .farm_work import farm_assignments
 from .food_transition import visible_carcasses
 from .observed_event import event_history, food_source_deliveries, worker_deliveries
-from .workforce import gathering_workers, source_status, vacates_farm, worker_jobs
-
-
-def worker_resource(worker, job):
-    return job.get("resource") or ("idle" if worker is not None and idle(worker) else "unknown")
+from .workforce import gathering_workers, source_status, vacates_farm, worker_jobs, worker_resource
 
 
 def farm_staffing_choices(workers, jobs):

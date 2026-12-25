@@ -106,14 +106,17 @@ def recorded_commands(events):
 
 
 def staffing_review_history(events):
-    """Recover the last staffing checkpoint and deliveries recorded after it."""
+    """Apply the latest model plan and deliveries since the last observation."""
     delivered = []
+    updates = {}
     for row in reversed(events):
         if "staffing_review_state" in row:
-            return row["staffing_review_state"], delivered
+            return {**row["staffing_review_state"], **updates}, delivered
+        if row.get("event") == "staffing_targets":
+            updates.setdefault("staffing_plan", row["staffing_plan"])
         if row.get("event") == "staffing_review_delivered":
             delivered.extend(row["notice_ids"])
-    return None, ()
+    return updates or None, delivered
 
 
 def last_task_panel(events):

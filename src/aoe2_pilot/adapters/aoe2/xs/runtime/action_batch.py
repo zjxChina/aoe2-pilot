@@ -1,6 +1,7 @@
 """Normalize model replies and run a short sequence against one observation."""
 
 from dataclasses import dataclass
+import re
 
 from ..actions.action_feedback import ActionCheckError, action_outcome
 from ..actions.action_protocol import action_id, appends_to_current_gather, require_decision_action
@@ -9,7 +10,7 @@ from ..actions.unit_orders import UNIT_ACTIONS
 
 
 MAX_BATCH_ACTIONS = 3
-BATCH_ACTIONS = {"gather", "assign_farm", "build", "continue_build", "train", "research_feudal", "research_castle", "research",
+BATCH_ACTIONS = {"gather", "assign_farm", "assign_farms", "build", "continue_build", "train", "research_feudal", "research_castle", "research",
                  "move", "scout", "camera", "set_rally", "production", *UNIT_ACTIONS}
 OPENING_ACTIONS = BATCH_ACTIONS | {"auto_scout", "cancel_villager", "observe"}
 
@@ -47,32 +48,62 @@ def run_training_group(request, group_id, execute):
 
 def is_farm_group(request):
     actors = request.get("actors")
-    return (request["action"] == "build" and request.get("building") == "farm"
-            and isinstance(actors, list) and len(actors) > 1)
+    return request["action"] == "assign_farms" or (
+        request["action"] == "build" and request.get("building") == "farm"
+        and isinstance(actors, list) and len(actors) > 1)
+
+
+def farm_group_steps(request):
+    """Validate the whole pairing before any dispatch. Live eligibility is checked per child."""
+    actors = request.get("actors")
+    if (not isinstance(actors, list) or not actors or any(type(actor) is not int for actor in actors)
+            or len(set(actors)) != len(actors)):
+        raise ActionCheckError("invalid_farm_group_workers", "请在 actors 为每块田指定不同的村民数字 ID。")
+    if request.get("queue"):
+        raise ActionCheckError("invalid_worker_queue", "批量农田动作每人独立下令。追加时请逐人提交。")
+    if request["action"] == "build":
+        if request.get("site") is None or request.get("point") is not None or request.get("resource_id") is not None:
+            raise ActionCheckError("farm_group_needs_dropoff", "连续开田请用 site 指定同一个交粮点。手选田位可逐条提交。")
+        return [dict(request, actors=[actor]) for actor in actors]
+
+    farms = request.get("farms")
+    if (not isinstance(farms, list) or len(farms) != len(actors)
+            or any(key in request for key in ("actor", "target", "site", "point", "building", "resource_id"))
+            or request.get("resource") not in (None, "food", "farm") or type(request.get("reassign", False)) is not bool):
+        raise ActionCheckError("invalid_farm_pairs", "assign_farms 用等长的 actors 和 farms 按位置配对，改派在岗村民填 reassign:true。")
+    tags = []
+    for value in farms:
+        if type(value) is int and value >= 0:
+            value = f"P{value}"
+        if not isinstance(value, str) or not re.fullmatch(r"P(0|[1-9][0-9]{0,10})", value):
+            raise ActionCheckError("invalid_farm_pairs", "farms 请逐项使用本轮空田 P 编号或对应数字 ID。")
+        tags.append(value)
+    if len(set(tags)) != len(tags):
+        raise ActionCheckError("duplicate_farm", "同一块田只能配给一人，请在 farms 指定不同的空田。")
+    options = {k: v for k, v in request.items() if k != "farms"}
+    return [dict(options, action="gather", actors=[actor], target=tag, resource="farm")
+            for actor, tag in zip(actors, tags)]
 
 
 def run_farm_group(request, group_id, limit, execute):
-    """Expand one delegated farm per specified worker within the turn's existing command budget."""
-    actors = request["actors"]
-    if request.get("queue"):
-        raise ActionCheckError("invalid_worker_queue", "批量开田每人独立下令。追加一块田时只指定一名村民。")
-    if request.get("site") is None or request.get("point") is not None or request.get("resource_id") is not None:
-        raise ActionCheckError("farm_group_needs_dropoff", "连续开田请用 site 指定同一个交粮点。手选田位可逐条提交。")
-    if any(type(actor) is not int for actor in actors) or len(set(actors)) != len(actors):
-        raise ActionCheckError("invalid_farm_group_workers", "连续开田请为每块田指定不同的村民数字 ID。")
+    """Apply the same per-worker checks, command budget and stop boundaries to both farm tools."""
+    steps = farm_group_steps(request)
 
     results = []
     boundary = None
-    for index, actor in enumerate(actors, 1):
+    for index, child in enumerate(steps, 1):
         ident = f"{group_id}.{index}"
         if boundary:
             outcome = StepResult("not_attempted", boundary)
         elif index > limit:
             outcome = StepResult("not_sent", "batch_budget_exceeded")
         else:
-            outcome = execute(dict(request, actors=[actor]), ident)
+            outcome = execute(child, ident)
             boundary = outcome.boundary
-        results.append(dict(action_id=ident, actor=actor, status=outcome.status, reason_code=outcome.reason_code))
+        row = dict(action_id=ident, actor=child["actors"][0], status=outcome.status, reason_code=outcome.reason_code)
+        if child["action"] == "gather":
+            row["farm"] = child["target"]
+        results.append(row)
 
     statuses = {row["status"] for row in results}
     if "unknown" in statuses:
@@ -85,7 +116,8 @@ def run_farm_group(request, group_id, limit, execute):
         status = "rejected"
     else:
         status = "not_sent"
-    return StepResult(status, f"farm_group_{status}", boundary), results
+    group = "farm_assignment" if request["action"] == "assign_farms" else "farm_group"
+    return StepResult(status, f"{group}_{status}", boundary), results
 
 
 def decision_actions(answer, *, allow_batch=False):

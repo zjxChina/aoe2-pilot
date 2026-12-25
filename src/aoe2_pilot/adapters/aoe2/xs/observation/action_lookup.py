@@ -91,7 +91,7 @@ def action_journal(log, commands, construction, observed_game_s):
             if row.get("receipt_code") is not None:
                 entry["receipt"].update(code=row["receipt_code"], game_s=row.get("receipt_game_s"))
             details = row.get("details") or {}
-            if group := details.get("farm_build_results"):
+            if group := details.get("farm_build_results") or details.get("farm_assignment_results"):
                 entry["child_actions"] = [item["action_id"] for item in group]
             for skipped in details.get("unsent_actions", ()):
                 excluded = record(dict(turn=row["turn"], action_id=skipped["action_id"]), game_s=game_s)

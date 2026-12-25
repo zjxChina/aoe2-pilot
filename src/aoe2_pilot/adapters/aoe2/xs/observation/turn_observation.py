@@ -38,7 +38,9 @@ from .resource_report import dropoff_comparisons, dropoff_focus, mining_survey_f
 from .resource_report import resource_report, scout_site_view
 from .resource_sites import update_resource_rechecks
 from .pending_item import OPEN_STATUSES, keep_food_recovery_work, pending_item_view, pending_sites
-from .staffing_balance import preparation_context, staffing_balance_context, villager_job_options
+from .staffing_balance import (
+    preparation_context, staffing_balance_context, staffing_change, staffing_plan_context, villager_job_options,
+)
 from .task_build_feedback import attach_build_feedback
 from .task_observation import task_turn_context
 from .work_area import WORK_AREAS, resource_work_area, summarize_work_areas
@@ -346,6 +348,14 @@ def economy_decision_context(view, context, samples, commands, *, research_costs
         planned_costs["wood"] = building_budget["total_wood"]
     comparison = resource_comparison(context.economy, context.allocation, planned_costs,
                                      stockpile_targets=stockpile_targets)
+    if staffing_review is not None and staffing_review.staffing_plan is not None:
+        plan = staffing_plan_context(staffing_review.staffing_plan, context.workforce, context.allocation, view.targets)
+        comparison = dict(staffing_plan=plan, **comparison)
+    if staffing_review is not None:
+        change = staffing_change(staffing_review.previous, staffing_review.jobs, context.allocation, view.worker_jobs,
+                                 commands, turn, staffing_review.staffing_plan)
+        if change:
+            comparison["staffing_change"] = change
     if preparation is not None:
         comparison["preparation"] = preparation_context(context.allocation, planned_costs, **preparation)
     allocation = dict(context.allocation, comparison=comparison)

@@ -508,13 +508,13 @@ def play(args, collector, model, initial_snapshot, deadline, *,
         remember_decision_reason(decision_reasons, request, turn, observed.game_s, action_id=ident)
         choices.append(knowledge_choice(request))
         feedback = recorder(request, ident, ignored_dependencies=ignored_dependencies)
-        limit = min(len(request["actors"]), 1 + extra_farm_actions)
+        limit = 1 + extra_farm_actions
         try:
             result, rows = run_farm_group(request, ident, limit, partial(execute_step, farm_group_id=ident))
         except ActionCheckError as error:
             feedback(current=collector.samples()[-1], stage="parse", reason_code=error.reason_code, message=str(error))
             return StepResult("not_sent", error.reason_code)
-        extra_farm_actions -= limit - 1
+        extra_farm_actions -= min(limit, len(rows)) - 1
         entries = {entry.get("action_id"): entry for entry in action_feedback}
         deliveries = set()
         for row in rows:
@@ -522,13 +522,19 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                 parameters = entry.get("applied_parameters", {})
                 if "point" in parameters:
                     row["point"] = parameters["point"]
-                row["delivery"] = entry["delivery"]
+                row.update((key, entry[key]) for key in ("delivery", "receipt_status", "sequence") if key in entry)
                 deliveries.add(entry["delivery"])
-        delivery = "sent" if "sent" in deliveries else "unknown" if "unknown" in deliveries else "not_sent"
+        delivery = "unknown" if "unknown" in deliveries else "sent" if "sent" in deliveries else "not_sent"
         receipt = {"partial": "accepted", "not_sent": "not_applicable"}.get(result.status, result.status)
+        if request["action"] == "assign_farms":
+            details = {"farm_assignment_results": rows}
+            message = "逐人逐田记录派工结果。受理后仍待观察工作目标和采食人数。"
+        else:
+            details = {"farm_build_results": rows}
+            message = "逐人记录造田结果。已受理的建造仍需核对地基。"
         feedback(current=collector.samples()[-1], stage="batch", status=result.status, delivery=delivery,
                  receipt_status=receipt, reason_code=result.reason_code,
-                 message="逐人记录造田结果。已受理的建造仍需核对地基。", details={"farm_build_results": rows})
+                 message=message, details=details)
         return result
 
     def dispatch_saved_gather(item_id):
@@ -738,6 +744,11 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                     pending_items, pending_feedback = update_pending_items(
                         answer, pending_items, pending_sites(economy_observation), turn,
                         worker_ids=observed.records("worker"), game_s=observed.game_s, snapshot=observed, commands=commands)
+                    if change := staffing_review.update_targets(answer, turn):
+                        if change["status"] == "invalid":
+                            pending_feedback.append(change)
+                        else:
+                            append(log, dict(event="staffing_targets", turn=turn, game_s=observed.game_s, **change))
                     if pending_feedback:
                         save_pending_items()
             try:

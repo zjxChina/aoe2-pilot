@@ -191,19 +191,29 @@ def batch_preview(request, view, context, samples, commands, *, turn, site_revie
         row = add_row(proposal, ident, estimate=False)
         if ignored_dependencies:
             row["ignored_dependencies"] = ignored_dependencies
-        limit = min(len(proposal["actors"]), 1 + extra_farms)
+        limit = 1 + extra_farms
         try:
             outcome, children = run_farm_group(proposal, ident, limit,
                                               lambda child, key: plan_one(child, key, farm_group_id=ident))
         except ActionCheckError as error:
             row.update(status="blocked", reason_code=error.reason_code, message=str(error))
             return StepResult("not_sent", error.reason_code)
-        extra_farms -= limit - 1
+        extra_farms -= min(limit, len(children)) - 1
         group = []
         for child in children:
             key = child["action_id"]
             group.append(dict(rows.pop(key, dict(action_id=key, status="outside_budget",
                                                  reason_code=child["reason_code"])), actor=child["actor"]))
+            if "farm" in child:
+                group[-1]["farm"] = child["farm"]
+        if proposal["action"] == "assign_farms":
+            changes = [child["workforce_change"]["resource_worker_delta_if_applied"]
+                       for child in group if child["status"] == "ready_to_attempt"]
+            delta = Counter()
+            for change in changes:
+                if change is not None:
+                    delta.update(change)
+            row["workforce_change"] = dict(resource_worker_delta_if_applied=None if None in changes else dict(delta))
         ready = all(child["status"] == "ready_to_attempt" for child in group)
         row.update(status="ready_to_attempt" if ready else "partial_preview" if outcome.status == "partial"
                    else "requires_live_check" if outcome.status == "accepted" else "blocked", children=group)

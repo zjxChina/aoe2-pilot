@@ -2,10 +2,10 @@
 
 from ..bridge.xs_bridge import ACCEPTED_CODES
 
-TRACKED_ACTIONS = ("train", "cancel_villager", "gather", "assign_farm", "build", "continue_build",
+TRACKED_ACTIONS = ("train", "cancel_villager", "gather", "assign_farm", "assign_farms", "build", "continue_build",
                    "research_feudal", "research_castle", "research", "camera",
                    "train_military", "move", "worker_move", "stop", "bring_livestock", "rally_army", "set_rally", "production")
-ACTION_PARAMETERS = ("actors", "actor", "resource", "resource_id", "building", "point", "site", "direction",
+ACTION_PARAMETERS = ("actors", "actor", "farms", "resource", "resource_id", "building", "point", "site", "direction",
                      "reassign", "training_intent", "additional_market_purpose", "unbound_purpose",
                      "technology", "research_cost", "depends_on", "queue", "queue_after", "queue_after_targets", "queue_foundation_id",
                      "unit", "training_cost", "rally_target", "production_kind", "operation", "item", "production_order",

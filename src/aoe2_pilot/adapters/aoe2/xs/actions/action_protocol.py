@@ -19,6 +19,7 @@ WORK_ACTIONS_GUIDE = """
 编号失效时，若 action_summary 有 camera_action，可回查旧地点。last_seen_resource 是上次读数，回查后用新观察提供的编号派工。
 派村民耕田也用 gather，从 farm_targets 选空田，每块田只派一人。造新田用 {"action":"build","building":"farm","actors":[村民数字ID],"site":交粮点编号}，从 farm_jobs 的 new_farm.dropoff_sites 选已完工的城镇中心或磨坊。手选田位时给 point:[地图X,地图Y] 并省略 site。farm_jobs 的 open_farms_to_recheck 和 new_farm.sites_to_recheck 提供回看动作，切回后按新画面核对。
 同一交粮点连续开田时，在这条 build 的 actors 填你选的多个村民。每人一块，逐块使用本轮剩余执行名额。farm_build_results 列出每个人的落点和受理、拒绝或未发送状态。
+批量接手空田用 {"action":"assign_farms","actors":[12,18],"farms":["P30","P31"],"reassign":true}。示例编号换成本轮自选人选和空田，等长、按位置一一对应、不重复。每对用一个执行名额，farm_assignment_results 逐对列回执。单人也可用 gather。
 staffing_review 汇总岗位中断、近期调动、资源缺口和可补的岗位。结合当前在岗人手、来源和近期收支决定怎么分工。"""
 
 
