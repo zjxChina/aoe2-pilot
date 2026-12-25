@@ -158,6 +158,7 @@ aoe2-pilot --profile $profilePath run --map arena --feudal --output runs/arena-o
 - 普通对局和关卡共用一份自定分工。模型可在最终回复顶层用 `staffing_targets` 同时填写 `food`、`wood`、`gold`、`stone` 的非负整数人数。省略保留，整组替换，`null` 清除。计划不占待办名额，也不自动派工或改变关卡目标。下一轮的 `resource_allocation.comparison.staffing_plan` 列出目标、当前岗位和差额。正数表示少于目标，负数表示多于目标。返仓计入当前岗位，来源待核对者计入并标明数量，已知目标耗尽者单列。
 - 人数未达自定目标时，对应资源的 `jobs` 列出本轮可采目标，缺视野时可提供回查动作。食物还会列出可接空田、按原岗位分组的人选和开田预算。`affordable_by_wood` 只按现有木材和每块田木耗计算。占地、施工人选和本批其他支出仍由动作校验核对。
 - 批量接手已有空田可提交 `{"action":"assign_farms","actors":[12,18],"farms":["P30","P31"],"reassign":true}`。示例中 12 接 P30，18 接 P31。村民和田块由模型逐对选定，名单等长且各自唯一。每对共用现有批次的一个执行名额，可通过 `preview_batch` 预检。单项被拒不妨碍其他独立配对，超额、未发送及结果未知均在 `farm_assignment_results` 单列。
+- 即时派工被拒时，`staffing_check` 对照决策时的岗位、所选村民和模型自定的分工目标。能核实原岗位时，`new_workers_if_each_assigned` 估算这些人各自接上工作后能新增多少人。下一轮用新观察刷新 `options`，保留原拒绝原因，由模型决定是否改派。
 - `resource_allocation.comparison.staffing_change` 对比相邻观察的岗位人数，`joined_ids` 和 `left_ids` 分别列出进入和离开该岗位的村民。即时派工被受理后，`farm_orders` 另按村民核对农田目标。农夫换田或从其他食物转入农田都不算增加采食人手。目标已观察到仍需另看采集和交粮证据。
 - `staffing_balance` 将四种资源的当前分工、库存覆盖、缺口和岗位选项放在一起。已有采集者随当前观察列入复核，近期派工提醒仍按回执记录。回查动作指向需要重新观察的位置，农田选项来自当前视野中已找到的田位。模型自行决定是否调整人手。
 - 斥候独立探路。镜头按基地、固定资源区或方向移动。派工或派建造者的直线距离超过 34 格时，须明确附 `allow_long_travel:true` 才会下令。工作区把已到资源附近的人和仍在外面的人分开计数。

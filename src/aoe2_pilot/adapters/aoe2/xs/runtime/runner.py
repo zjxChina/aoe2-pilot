@@ -21,6 +21,7 @@ from ..actions.production_orders import is_training_group, production_order
 from ..observation.economy_knowledge import knowledge_choice
 from ..observation.action_evidence import action_facts
 from ..observation.action_lookup import inspect_action
+from ..observation.dispatch_review import rejected_assignment
 from ..observation.gather_after import gather_after_status, ready_gather_after
 from ..observation.inspection import inspect_ledger, inspect_workers
 from ..observation.resource_depletion import tracked_resources
@@ -174,6 +175,14 @@ def play(args, collector, model, initial_snapshot, deadline, *,
 
     def recorder(request, ident, *, ignored_dependencies=()):
         def record(**outcome):
+            stage = outcome.get("stage")
+            if feudal_trial and (stage in ("parse", "preflight")
+                                 or (stage == "receipt" and outcome.get("receipt_status") == "rejected")):
+                details = outcome.get("details") or {}
+                check = rejected_assignment(view, economy_observation.allocation, request, outcome.get("decision"),
+                                            staffing_review.staffing_plan, sent, blocked_farm=details.get("farm"))
+                if check:
+                    outcome["details"] = dict(details, staffing_check=check)
             entry = record_action_feedback(action_feedback, log, turn, frame.frame_id, observed, request,
                                            action_facts, action_id=ident, ignored_dependencies=ignored_dependencies,
                                            **outcome)
@@ -712,6 +721,7 @@ def play(args, collector, model, initial_snapshot, deadline, *,
                             "preview_batch": lambda query: batch_preview(
                                 query, view, economy_observation, samples, commands, turn=turn,
                                 site_reviews=site_reviews, castle=castle_trial, army=army_trial,
+                                staffing_plan=staffing_review.staffing_plan,
                                 task_mode=task_profile is not None,
                                  match_tasks=partial(match_remaining_tasks, action_samples=samples, snapshot=observed),
                                  task_profile=task_profile, task_panel=task_panel),

@@ -7,6 +7,7 @@ from time import perf_counter
 from PIL.Image import Image, Quantize
 
 from .action_evidence import action_records, observed_action_feedback
+from .dispatch_review import refresh_assignment_options
 from .construction import foundation_observation
 from ..actions.unit_orders import active_livestock_routes, military_observation
 from .economy_knowledge import cards_for_context, select_economy_cards
@@ -362,6 +363,7 @@ def economy_decision_context(view, context, samples, commands, *, research_costs
     feedback = observed_action_feedback(view, context, commands, action_feedback, samples=samples, linked=linked)
     actions = action_records(commands, feedback, decision_reasons, linked=linked, construction=context.construction,
                              game_s=view.snapshot.game_s)
+    refresh_assignment_options(actions, turn, view, allocation, commands)
     review = (staffing_review.observe(view.snapshot, allocation, context.production, actions, turn=turn, samples=samples,
                                       jobs=view.worker_jobs, rallies=rallies, foundations=view.foundations)
               if staffing_review is not None else {})

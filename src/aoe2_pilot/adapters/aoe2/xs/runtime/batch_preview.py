@@ -9,6 +9,7 @@ from ..actions.action_protocol import action_id
 from ..actions.map_action_checks import assess_build_site
 from ..actions.production_orders import is_training_group, production_request, training_item
 from ..bridge.xs_bridge import FEUDAL_BUILDINGS
+from ..observation.dispatch_review import rejected_assignment
 from ..observation.resource_ledger import stocks
 from ..observation.work_continuity import preview_work_assignment
 from ..trials.placement_feedback import pending_duplicate
@@ -63,7 +64,7 @@ def budget_shortfall(cost, balance):
 
 
 def batch_preview(request, view, context, samples, commands, *, turn, site_reviews, castle=False, army=False,
-                  task_mode=False, match_tasks=None, task_profile=None, task_panel=None):
+                  task_mode=False, match_tasks=None, task_profile=None, task_panel=None, staffing_plan=None):
     """Share parsing and preflight with dispatch without a collector or a mailbox."""
     try:
         actions, overflow = decision_actions(dict(action="batch", actions=request.get("actions")), allow_batch=True)
@@ -95,9 +96,21 @@ def batch_preview(request, view, context, samples, commands, *, turn, site_revie
         rows[ident] = row
         return row
 
+    def blocked_preview(row, proposal, error, decision=None):
+        reason = getattr(error, "reason_code", "invalid_parameters")
+        row.update(status="blocked", reason_code=reason, message=str(error))
+        details = dict(getattr(error, "details", None) or {})
+        if check := rejected_assignment(view, context.allocation, proposal, decision, staffing_plan, simulated,
+                                        blocked_farm=details.get("farm")):
+            details["staffing_check"] = check
+        if details:
+            row["details"] = details
+        return StepResult("not_sent", reason)
+
     def plan_one(proposal, ident, *, farm_group_id=None, training_group_id=None):
         row = add_row(proposal, ident, include_requested_cost=training_group_id is None)
         conditional = None
+        decision = None
         try:
             decision, name, placements, construction = resolve_action(
                 proposal, view, context, samples, commands, simulated,
@@ -141,11 +154,7 @@ def batch_preview(request, view, context, samples, commands, *, turn, site_revie
                 if blocked:
                     raise ActionCheckError("site_review_required", "当前选址需要复核。")
         except ValueError as error:
-            reason = getattr(error, "reason_code", "invalid_parameters")
-            row.update(status="blocked", reason_code=reason, message=str(error))
-            if details := getattr(error, "details", None):
-                row["details"] = details
-            return StepResult("not_sent", reason)
+            return blocked_preview(row, proposal, error, decision)
         for resource, amount in (row["estimated_cost"] or {}).items():
             balance[resource] -= amount
             projected_spending[resource] += amount
@@ -196,8 +205,7 @@ def batch_preview(request, view, context, samples, commands, *, turn, site_revie
             outcome, children = run_farm_group(proposal, ident, limit,
                                               lambda child, key: plan_one(child, key, farm_group_id=ident))
         except ActionCheckError as error:
-            row.update(status="blocked", reason_code=error.reason_code, message=str(error))
-            return StepResult("not_sent", error.reason_code)
+            return blocked_preview(row, proposal, error)
         extra_farms -= min(limit, len(children)) - 1
         group = []
         for child in children:

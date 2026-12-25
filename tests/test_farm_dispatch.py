@@ -42,11 +42,12 @@ def assign(actors, farms, **options):
     return dict(action="assign_farms", actors=actors, farms=farms, **options)
 
 
-def preview(snapshot, *actions):
+def preview(snapshot, *actions, staffing_plan=None):
     view = observe_turn(snapshot, Image.new("RGB", SIZE), [snapshot], set(snapshot.records("worker")), [],
                         feudal_trial=True, map_actions=True)
     context = describe_feudal_turn(view, [snapshot], (), (), {}, None, post_feudal=False)
-    result = batch_preview(dict(actions=list(actions)), view, context, [snapshot], [], turn=1, site_reviews={})
+    result = batch_preview(dict(actions=list(actions)), view, context, [snapshot], [], turn=1, site_reviews={},
+                           staffing_plan=staffing_plan)
     assert result["sent_actions"] == 0
     return result["actions"]
 
@@ -154,7 +155,7 @@ class FarmDispatchTests(TestCase):
         self.assertEqual(after["resources"]["gold"], dict(before=2, now=2, net=0, joined_ids=[13], left_ids=[10]))
         self.assertIsNone(staffing_change(dict(turn=7), {}, allocation, {}, [], 8, plan))
 
-    def run_proposal(self, first, proposal):
+    def run_proposal(self, first, proposal, *, preflight_entities=None):
         history, sent = [], []
         collector = Mock(token=42)
 
@@ -181,6 +182,8 @@ class FarmDispatchTests(TestCase):
             state = history[-1]
             if not predicate(state):
                 state = replace(state, game_s=state.game_s + 1, receipt=None, view_scope="compact")
+                if preflight_entities is not None:
+                    state = replace(state, entities=preflight_entities)
                 self.assertTrue(predicate(state))
                 history.append(state)
             return state
@@ -224,3 +227,76 @@ class FarmDispatchTests(TestCase):
         change = comparison["staffing_change"]
         self.assertEqual(change["resources"]["food"], dict(before=1, now=1, net=0))
         self.assertEqual([o["state"] for o in change["farm_orders"]], ["target_unconfirmed", "farm_switch"])
+
+    def test_rejected_farmer_pair_reaches_next_prompt_without_blocking_an_independent_job(self):
+        first = farm_scene()
+        first.entities[43] = dict(first.entities[40], id=43, position=(21, 29, 0))
+        first.entities[33] = entity(33, position=(21, 29, 0), action=609, target=43)
+        invalid = dict(action="gather", actors=[31, 33], resource="food", target="P40", reassign=True)
+        proposal = dict(action="batch", actions=[invalid, assign([30], ["P41"], reassign=True)])
+        sent, _, events, prompt = self.run_proposal(first, proposal)
+        self.assertEqual(sent, [(30, 41)])
+        blocked = next(row for row in events if row.get("reason_code") == "farm_worker_count")
+        self.assertEqual(blocked["delivery"], "not_sent")
+        check = blocked["details"]["staffing_check"]
+        self.assertEqual((check["target_workers"], check["assigned"], check["gap"]), (3, 2, 1))
+        self.assertEqual(check["new_workers_if_each_assigned"], 0)
+        self.assertEqual([w["change"] for w in check["selected"]], ["same_farm", "farm_switch"])
+        self.assertEqual(check["requested_farm"], dict(target="P40", state="occupied", workers=[31]))
+        self.assertEqual(set(check["options"]["open_farm_ids"]), {"P41", "P42"})
+        summary = json.loads(prompt.split("近期行动简报\n", 1)[1].splitlines()[0])
+        followup = next(row["staffing_check"] for row in summary if row.get("reason_code") == "farm_worker_count")
+        self.assertEqual(followup["selected"], check["selected"])
+        self.assertGreater(followup["options"]["game_s"], check["game_s"])
+        self.assertEqual(followup["options"]["open_farm_ids"], ["P42"])
+        self.assertEqual(followup["options"]["available_by_job"], {"idle": 1})
+        self.assertIn("assign_farms", followup["options"]["tool"])
+
+    def test_rejection_does_not_invent_a_goal_or_override_live_and_batch_conflicts(self):
+        first = farm_scene()
+        prior = dict(action="gather", actors=[32], target="P41")
+        other = assign([30, 31], [41, 42], reassign=True)
+        _, group = preview(first, prior, other)
+        bad, good = group["children"]
+        self.assertEqual(bad["reason_code"], "batch_farm_conflict")
+        check = bad["details"]["staffing_check"]
+        self.assertNotIn("target_workers", check)
+        self.assertEqual(check["options"]["open_farm_ids"], ["P42"])
+        self.assertEqual(check["options"]["available_by_job"], {"wood": 1})
+        self.assertEqual(good["status"], "ready_to_attempt")
+        unknown, = preview(first, assign([999], [41]))
+        failed = unknown["children"][0]["details"]["staffing_check"]
+        self.assertNotIn("new_workers_if_each_assigned", failed)
+        self.assertEqual(failed["selected"], [dict(id=999, job="unavailable")])
+        occupied, = preview(first, dict(action="assign_farm", actor=32, target="P40"))
+        self.assertEqual(occupied["details"]["farm"]["workers"], [31])
+        self.assertEqual(occupied["details"]["staffing_check"]["selected"], [dict(id=32, job="idle")])
+
+    def test_new_occupant_during_preflight_removes_the_farm_and_worker_from_options(self):
+        first = farm_scene()
+        current = dict(first.entities)
+        current[32] = dict(current[32], action=609, target=41)
+        proposal = dict(action="gather", actors=[30], target="P41", reassign=True)
+        sent, _, events, _ = self.run_proposal(first, proposal, preflight_entities=current)
+        self.assertEqual(sent, [])
+        blocked = next(row for row in events if row.get("reason_code") == "farm_occupied")
+        self.assertEqual(blocked["stage"], "preflight")
+        self.assertEqual(blocked["details"]["farm"]["workers"], [32])
+        check = blocked["details"]["staffing_check"]
+        self.assertEqual(check["requested_farm"]["state"], "open")
+        self.assertEqual(check["options"]["open_farm_ids"], ["P42"])
+        self.assertEqual(check["options"]["available_by_job"], {"wood": 1})
+
+    def test_rejected_gather_uses_the_resolved_resource_and_only_the_model_goal(self):
+        plan = dict(set_turn=1, targets=dict(food=3, wood=1, gold=1, stone=0))
+        for tag, stock, kind in (("W", "wood", "wood"), ("G", "gold", "gold"), ("S", "stone", "stone"),
+                                 ("B", "food", "berries")):
+            first = farm_scene()
+            first.entities[44] = entity(44, kind, position=(26, 28, 0), wood=100, food=100)
+            row, = preview(first, dict(action="gather", actors=[31], target=tag+"44"), staffing_plan=plan)
+            self.assertEqual(row["status"], "blocked")
+            check = row["details"]["staffing_check"]
+            self.assertEqual((check["resource"], check["target_workers"]), (stock, plan["targets"][stock]))
+            self.assertEqual(check["new_workers_if_each_assigned"], int(stock != "food"))
+            if stock != "food":
+                self.assertNotIn("open_farm_ids", check["options"])
