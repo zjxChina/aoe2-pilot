@@ -975,6 +975,16 @@ def run(args, *, model_factory=None):
     (args.output / output_name).write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
     printed = {key: result[key] for key in ("status", "runner_stop_reason", "evidence", "model_requests", "model_usage")
                if key in result}
+    if output_name == "result.json" and "trial" in result:
+        # Reporting is local and best effort. Never change the recorded outcome or exit status.
+        try:
+            from ..analysis.report import write_report
+
+            destination = args.output / "postgame"
+            write_report([args.output], destination)
+            printed["postgame"] = str(destination / "report.html")
+        except Exception as error:
+            printed["postgame_error"] = f"{type(error).__name__}: {error}"
     print(json.dumps(dict(output=str(args.output), **printed), ensure_ascii=True))
     evidence = result["evidence"]
     completed = evidence["run_status"] == "completed" if continue_economy else evidence["verified"]

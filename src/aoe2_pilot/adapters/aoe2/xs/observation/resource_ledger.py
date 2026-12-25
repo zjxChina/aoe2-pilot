@@ -185,7 +185,8 @@ def control_spending(history, orders, opening_sample):
                    effect_game_s=effect_s, reason=reason)
 
 
-def resource_ledger(snapshot, samples, commands, *, window_game_s=LEDGER_GAME_SECONDS, include_order_evidence=False):
+def resource_ledger(snapshot, samples, commands, *, window_game_s=LEDGER_GAME_SECONDS,
+                    include_order_evidence=False, include_income_evidence=False):
     oldest = snapshot.game_s - window_game_s
     evidence_history = [sample for sample in samples if sample.game_s < snapshot.game_s] + [snapshot]
     history = [sample for sample in evidence_history if sample.game_s >= oldest]
@@ -196,6 +197,7 @@ def resource_ledger(snapshot, samples, commands, *, window_game_s=LEDGER_GAME_SE
     known = {}
     pairs = {}
     farms_delivering = set()
+    income_evidence = []
 
     for before, after in zip(history, history[1:]):
         for view in (before, after):
@@ -212,7 +214,11 @@ def resource_ledger(snapshot, samples, commands, *, window_game_s=LEDGER_GAME_SE
             for old, new, amount in changes:
                 source = old["target"]
                 kind = known.get(source) if source == new["target"] else None
-                incomes[resource][kind if kind in SOURCES[resource] else "source_unknown"] += amount
+                source_kind = kind if kind in SOURCES[resource] else "source_unknown"
+                incomes[resource][source_kind] += amount
+                if include_income_evidence:
+                    income_evidence.append(dict(game_s=after.game_s, resource=resource, source=source_kind,
+                                                worker_id=old["id"], amount=amount))
                 if resource == "food" and kind == "farm":
                     farms_delivering.add(source)
 
@@ -278,7 +284,8 @@ def resource_ledger(snapshot, samples, commands, *, window_game_s=LEDGER_GAME_SE
                     if row["target"] in complete_farms and not constructing(row)}
     return dict(window_game_s=snapshot.game_s - history[0].game_s, resources=rows,
                 farms_with_current_worker=len(worked_farms), farms_with_observed_delivery=len(farms_delivering),
-                **({"order_evidence": order_evidence} if include_order_evidence else {}))
+                **({"order_evidence": order_evidence} if include_order_evidence else {}),
+                **({"income_evidence": income_evidence} if include_income_evidence else {}))
 
 
 def food_budget(snapshot, ledger, reserve):

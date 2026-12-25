@@ -186,6 +186,25 @@ aoe2-pilot audit runs/arena-first --feudal
 
 回放可以使用本地日志离线复算，无需启动游戏或配置模型。XS 通信的设计参考 [XSLiveCommands](https://github.com/prelusion/XSLiveCommands)。
 
+### 赛后分析
+
+运行器在保存正常对局的 `result.json` 后，自动生成该局的 `postgame/report.html`。报告生成失败时，控制台的 `postgame_error` 会给出原因，原始日志、判胜和退出码不受影响。
+
+下面的两种用法分别读取最近四盘早期经济，或手动指定一个或多个日志目录。只读本地文件，无需游戏、模型或密钥。
+
+```powershell
+aoe2-pilot analyze --map early-economy --latest 4 --output runs/postgame/early-economy-4
+aoe2-pilot analyze runs/arena-first runs/arena-second --output runs/postgame/arena
+```
+
+`--latest` 在 `--runs-root`（默认 `runs`）的子目录里查找含 `result.json`、`actions.jsonl` 和 `telemetry.jsonl` 的对局，按首个有时间戳的模型请求排序，缺少时间时用动作日志修改时间。可选 `--map` 按记录中的场景筛选。直接指定目录时可以缺少 `result.json`，结算信息会留空。
+
+- **report.html** 可离线打开。先看整局人力占比，再选相同的游戏分钟比较库存和岗位。点轮号可查看村民编号、当轮可用空田、动作反馈、重试和两个原始日志的行号。
+- **summary.json** 保存每局汇总、整分钟快照和重点轮次。**turns.jsonl** 每行是一局中的一个轮次，按 `run` 和 `turn` 查找。首轮前的采样单列为 `turn: null`。
+- 村民岗位按共享的观察逻辑识别，包括交付途中。空闲仅按游戏空闲标志累计。两名村民同时空闲 5 秒合计 10 人秒。超过 2 个游戏秒的采样间隔不计入人秒，跨缺口的空闲分段计算。整分钟没有采样时不插值。
+- 食物用整盘账本复算，按实际入库、扣费的观测时刻归入相邻两轮之间，避免重复累加滚动窗口。未核实的订单和未归因净变动单列。岗位、库存和空田显示轮初状态，动作按原始轮次记录。
+- 模型费用汇总所有 `model_usage`，包含格式重试和续跑。估算按日志中的币种分别相加，缺失的成本不推算。奖牌只读官方记录，和点升级、结算用时分别显示。
+
 ### 策略参考资料
 
 运行时知识卡收录可直接用于决策的游戏知识，参考资料链接集中放在这里。

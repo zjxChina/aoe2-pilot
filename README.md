@@ -29,6 +29,12 @@ aoe2-pilot --help
 python -m unittest discover -s tests
 ```
 
+正常对局结束后，打开该局目录里的 `postgame/report.html` 即可查看分工、空闲、食物收支和模型费用。也可用本地日志[对比多盘并定位到具体轮次](docs/running-aoe2.md#赛后分析)，无需启动游戏或调用模型。
+
+```powershell
+aoe2-pilot analyze --map early-economy --latest 4 --output runs/postgame/early-economy-4
+```
+
 | 路径 | 职责 |
 | --- | --- |
 | [`src/aoe2_pilot/adapters/aoe2/xs/`](src/aoe2_pilot/adapters/aoe2/xs/) | 共用运行器、XS 通信和日志回放 |

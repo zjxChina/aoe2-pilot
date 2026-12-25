@@ -58,6 +58,12 @@ def main(argv=None):
     play_parser.add_argument("--post-feudal-game-seconds", type=int,
                              help="Continue a resumed Feudal match for this many in-game seconds")
     play_parser.set_defaults(window_wait=3, wgc_timeout=6, capture_backend="wgc")
+    analysis = modes.add_parser("analyze", help="Compare recorded matches offline without a game or API key")
+    analysis.add_argument("directories", nargs="*", type=Path, help="One or more run directories")
+    analysis.add_argument("--latest", type=int, help="Choose the N most recent matches from --runs-root")
+    analysis.add_argument("--runs-root", type=Path, default=Path("runs"))
+    analysis.add_argument("--map", choices=(*OPENING_SCENES, "fast-castle"))
+    analysis.add_argument("--output", type=Path, required=True, help="Destination for HTML, JSON and JSONL")
     audit_parser = modes.add_parser("audit")
     audit_parser.add_argument("directory", type=Path)
     audit_trial = audit_parser.add_mutually_exclusive_group(required=True)
@@ -68,6 +74,13 @@ def main(argv=None):
     audit_trial.add_argument("--first-army", action="store_true")
     audit_trial.add_argument("--task-mode", action="store_true")
     args = parser.parse_args(argv)
+    if args.mode == "analyze":
+        from ..analysis.report import analyze
+
+        try:
+            return analyze(args)
+        except (ValueError, OSError) as error:
+            analysis.error(str(error))
     if args.mode == "audit":
         try:
             return audit(args.directory, args.build_dropoffs, args.feudal, castle=args.castle,

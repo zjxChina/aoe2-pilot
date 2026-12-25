@@ -33,36 +33,45 @@ def append(path, fields):
 def model_usage_summary(path):
     if not path.exists():
         return None
+
+    def events():
+        with path.open(encoding="utf-8") as journal:
+            for line in journal:
+                try:
+                    yield json.loads(line)
+                except ValueError:
+                    continue
+
+    return summarize_model_usage(events())
+
+
+def summarize_model_usage(events):
+    """Aggregate logged requests, including retries and attempts before a resume."""
     totals = Counter()
     costs = defaultdict(Decimal)
     request_count = with_usage = with_cache_counts = hit = miss = 0
     with_estimate = 0
-    with path.open(encoding="utf-8") as journal:
-        for line in journal:
+    for row in events:
+        if row.get("event") != "model_usage":
+            continue
+        request_count += 1
+        usage = row.get("usage") or {}
+        if usage:
+            with_usage += 1
+            totals.update(usage)
+        if "prompt_cache_hit_tokens" in usage and "prompt_cache_miss_tokens" in usage:
+            with_cache_counts += 1
+            hit += usage["prompt_cache_hit_tokens"]
+            miss += usage["prompt_cache_miss_tokens"]
+        estimate = row.get("estimated_cost")
+        if estimate:
             try:
-                row = json.loads(line)
-            except ValueError:
+                amount = Decimal(estimate["amount"])
+            except (InvalidOperation, KeyError, TypeError, ValueError):
                 continue
-            if row.get("event") != "model_usage":
-                continue
-            request_count += 1
-            usage = row["usage"]
-            if usage:
-                with_usage += 1
-                totals.update(usage)
-            if "prompt_cache_hit_tokens" in usage and "prompt_cache_miss_tokens" in usage:
-                with_cache_counts += 1
-                hit += usage["prompt_cache_hit_tokens"]
-                miss += usage["prompt_cache_miss_tokens"]
-            estimate = row.get("estimated_cost")
-            if estimate:
-                try:
-                    amount = Decimal(estimate["amount"])
-                except (InvalidOperation, KeyError, TypeError, ValueError):
-                    continue
-                if amount.is_finite() and amount >= 0 and estimate.get("currency") in ("CNY", "USD"):
-                    costs[estimate["currency"]] += amount
-                    with_estimate += 1
+            if amount.is_finite() and amount >= 0 and estimate.get("currency") in ("CNY", "USD"):
+                costs[estimate["currency"]] += amount
+                with_estimate += 1
     if not request_count:
         return None
     return dict(requests=request_count, responses_with_usage=with_usage, responses_with_cache_counts=with_cache_counts,

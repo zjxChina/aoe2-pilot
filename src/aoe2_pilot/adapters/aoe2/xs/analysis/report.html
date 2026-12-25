@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>AoE2 Pilot · 赛后复盘</title>
+<style>
+:root {--ink:#193642; --muted:#54707a; --paper:#f3f6f6; --line:#dce6e6; --teal:#006b60; --accent:#f0f8f6}
+* {box-sizing:border-box}
+body {margin:0; color:var(--ink); background:var(--paper); font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif; font-variant-numeric:tabular-nums}
+main {max-width:1400px; margin:0 auto; padding:24px clamp(13px,3vw,48px) 70px}
+h1,h2,p {margin:0}
+h1 {font-size:27px; letter-spacing:1px}
+h2 {font-size:17px}
+small,.note,.muted {color:var(--muted); font-size:13px; overflow-wrap:anywhere}
+header,.row {display:flex; align-items:center; justify-content:space-between; gap:9px; flex-wrap:wrap}
+header {margin-bottom:18px}
+header strong {font-size:12px; color:var(--teal); letter-spacing:2px}
+section {background:white; border-radius:12px; border:1px solid var(--line); margin:14px 0; padding:18px 20px}
+section>.note {margin-top:10px}
+.scroll {overflow:auto; margin:10px -6px 0}
+table {text-align:right; width:100%; border-collapse:collapse; white-space:nowrap}
+td, th {padding:9px 10px; border-bottom:1px solid #edf1f1}
+th {background:#f4f7f7; color:#46636d; font-size:12px; font-weight:600}
+th:first-child, td:first-child {text-align:left}
+tr:hover td, tr.current td {background:var(--accent)}
+button,select,input {font:inherit; color:var(--teal); font-weight:600; border-radius:6px; background:white; border:1px solid #cddedd; padding:4px 10px; cursor:pointer}
+button:hover,button.active {color:white; background:var(--teal); border-color:var(--teal)}
+input {width:86px}
+button.link {font-size:13px; padding:2px 7px; margin:2px}
+button.link:not(:hover) {background:var(--accent); border:1px solid transparent}
+#nav,#flags,.legend,.controls {display:flex; gap:6px; flex-wrap:wrap; align-items:center}
+#nav {margin:12px 0 6px}
+#flags {margin:12px 0}
+.warn {color:#ac461b; font-weight:600}
+.bar {display:flex; border-radius:4px; height:11px; width:150px; overflow:hidden; background:#eff2f3}
+.dot {display:inline-block; width:9px; height:9px; border-radius:2px; margin-right:4px}
+.legend {font-size:12px; gap:12px; color:#46636d}
+#focus {scroll-margin-top:12px; padding:16px; background:#f3f8f8; border-radius:8px; margin:13px 0}
+#focus b {font-size:16px}
+.grid {display:grid; grid-template-columns:repeat(auto-fit,minmax(min(360px,100%),1fr)); gap:10px 24px; margin:12px 0; overflow-wrap:anywhere}
+#rounds {max-height:540px; position:relative}
+#rounds th {position:sticky; top:0; z-index:1}
+#rounds td {padding:5px 9px}
+#rounds tr.current td {background:#daf3ed}
+#focus summary,details summary {color:var(--teal); cursor:pointer; font-weight:600}
+code {font:13px/1.6 Consolas,monospace; overflow-wrap:anywhere}
+details p {margin-top:6px}
+@media(max-width:650px) {section {padding:13px} h1 {font-size:22px} td,th {padding:7px}}
+</style>
+</head>
+<body>
+<main>
+<header><div><strong>AOE2 PILOT　 /　 离线分析</strong><h1 id="title">赛后复盘</h1></div>
+<span class="muted">数据来自本地日志　·　时间均为游戏时间</span></header>
+<section>
+<div class="row"><h2>整局对照</h2><div class="legend" id="legend"></div></div>
+<div class="scroll" id="overview"></div>
+<p class="note">点局号展开下方轮次。分工按有效采样的人秒占比绘制。空闲人秒是所有村民空闲时长之和，右侧显示占总人秒的比例。</p>
+</section>
+<section>
+<div class="row"><h2>同一分钟的分工</h2><select id="minute" aria-label="游戏时间"></select></div>
+<div class="scroll" id="compare"></div>
+<p class="note">点轮次查看当时的决策。此表取整分钟的遥测，轮次详情取该轮开始时的观察，两者可能相差几秒。缺样时留空。</p>
+</section>
+<section>
+<h2>食物账与模型用量</h2>
+<div class="scroll" id="ledger"></div>
+<p class="note">未归因净额 ＝ 期末库存 − 期初库存 − 确认入库 ＋ 确认支出。交粮与扣费同时发生时，可能两边都无法核实。费用按原日志估算。</p>
+</section>
+<section id="drill">
+<div class="row"><h2>逐轮定位</h2><div class="controls">
+<select id="filter" aria-label="轮次筛选"><option value="all">所有轮次</option><option value="idle">有人空闲</option>
+<option value="wood">有伐木，未识别到采食</option><option value="farm">有空田</option>
+<option value="errors">动作未发出或回执被拒</option><option value="retry">格式重试或模型报错</option>
+<option value="uncertain">有扣粮未确认</option></select>
+<form id="jump"><input id="number" aria-label="轮次" type="number" placeholder="轮次" min="0" required> <button>跳转</button></form>
+</div></div>
+<div id="nav"></div><div id="name" class="muted"></div><div id="flags"></div>
+<div id="focus" tabindex="-1"></div>
+<div class="scroll" id="rounds"></div>
+<p class="note">每行的岗位、库存和空田取轮初值。空闲、交粮和扣费累计到下一次观察。动作按原始轮号归组，回执仅表示下令状态。起始段覆盖首轮前的遥测。</p>
+</section>
+<details><summary>查看统计口径</summary>
+<p>相邻采样间隔不超过 2 秒时，以前一帧岗位累计人秒。更大的缺口不推算，也不跨缺口合并空闲。按游戏的空闲标志计时，建造、状态不明单列。采集岗位包含赶路、交付和可从携带物推断的工作，不保证全程都在实际采集。</p>
+<p>收支按整局资源账本复算，按事件时间分给各轮。来源不明的交粮仍可能有入库证据。未确认单数单列，费用未知不按零元处理。村民达标以首次看到在场村民达到关卡人数为准。结算用时与升级下令时间分开，奖牌只读原记录。</p>
+<p>下方明细中的行号从 1 开始，指向对应局的 actions.jsonl 和 telemetry.jsonl。该报告无需连接网络。</p>
+</details>
+</main>
+<script type="application/json" id="data">__REPORT_DATA__</script>
+<script>
+    const el = id => document.getElementById(id);
+    const {runs, turns} = JSON.parse(el('data').textContent);
+    const roles = {food:'采食', wood:'伐木', gold:'采金', stone:'采石', building:'施工', idle:'空闲', other:'其他'};
+    const colors = ['#14826e','#b67a40','#e1b634','#727d94','#629bc4','#dc584b','#c3ced0'];
+    const names = {...roles, livestock:'牲畜', farm:'农田', hunt:'狩猎', berries:'浆果', source_unknown:'来源未定',
+                   unknown:'来源未定', train:'出村', research_feudal:'封建', research_castle:'城堡', research:'科技'};
+    const escape = value => String(value ?? '—').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+    const time = s => s == null ? '—' : Math.floor(s / 60) + ':' + String(s % 60).padStart(2,'0');
+    const fmt = n => n == null ? '—' : n.toLocaleString('zh-CN',{maximumFractionDigits:2});
+    const pct = n => n == null ? '—' : (n*100).toFixed(1)+'%';
+    const total = obj => Object.values(obj).reduce((n,v) => n+v,0);
+    const list = obj => Object.entries(obj).map(([k,n]) => `${escape(names[k] ?? k)} ${escape(n)}`).join(' · ') || '—';
+    const label = t => t == null ? '起始段' : 'R'+t;
+    const cost = (u, digits=3) => Object.entries(u?.estimated_costs ?? {}).map(([k,v]) =>
+        (k==='CNY'?'¥':'$') + Number(v).toFixed(digits)).join(' + ') + (u?.requests_without_cost_estimate?' 部分未知':'') || '—';
+    const table = (headers, body) => '<table><thead><tr>' + headers.map(h=>`<th>${h}</th>`).join('') +
+        '</tr></thead><tbody>'+body.join('')+'</tbody></table>';
+    const tr = (values, id='') => `<tr id="${id}">`+values.map(v=>`<td>${v}</td>`).join('')+'</tr>';
+    const bar = obj => '<div class="bar">' + Object.keys(roles).map((k,i) =>
+        `<span title="${roles[k]} ${fmt(obj[k])}" style="width:${100*obj[k]/(total(obj)||1)}%;background:${colors[i]}"></span>`).join('') + '</div>';
+    const button = (i,t,text=label(t)) => `<button class="link" data-run="${i}" data-turn="${t}">${text}</button>`;
+    const id = i => button(i,'first',`#${i+1}　${time(runs[i].settlement_s)}`);
+    const rejected = r => r.actions.some(a => ['not_sent','not_attempted'].includes(a.delivery) || a.receipt==='rejected');
+    const filters = {all:()=>true, idle:r=>r.person_s.idle, farm:r=>r.open_farms?.length,
+        wood:r=>r.worker_ids?.wood.length && !r.worker_ids.food.length, errors:rejected,
+        retry:r=>r.retries || r.model_errors.length, uncertain:r=>total(r.unconfirmed)};
+    el('title').textContent = (runs.every(r=>r.scene==='PromiDE')?'早期经济 · ':'') + runs.length + ' 盘复盘';
+    el('legend').innerHTML = Object.values(roles).map((name,i)=>`<span><i class="dot" style="background:${colors[i]}"></i>${name}</span>`).join('');
+    el('overview').innerHTML = table(['局号 / 结算','点封建','村民达标','奖牌','村民分工','采食 / 伐木占比','空闲人秒 / 占比','最长单人空闲','调用','估算费用'],
+        runs.map((s,i) => {
+            const w=s.workforce, p=w.person_s, span=w.longest.idle;
+            return tr([id(i),time(s.feudal_order_s),s.villager_goal?`${s.villager_goal} 人 · ${time(s.villagers_reached_s)}`:'—',
+                escape(({gold:'金',silver:'银',bronze:'铜'})[s.medal] ?? s.medal ?? '未知'),bar(p),
+                total(p)?pct(p.food/total(p))+' / '+pct(p.wood/total(p)):'—',
+                `${fmt(p.idle)} / ${pct(w.idle_share)}`,span?button(i,span.turn,`${span.seconds} 秒`):'—',fmt(s.model_usage?.requests),cost(s.model_usage)]);
+        }));
+    el('ledger').innerHTML = table(['局号 / 结算','期初 → 期末','确认入库','确认支出','未归因净额','未核扣粮','输入 Token','缓存命中','输出 Token','格式重试','估算费用'],
+        runs.map((s,i)=>{
+            const f=s.food, u=s.model_usage, pending=total(f.orders_without_confirmed_cost);
+            return tr([id(i),`${f.opening_stock} → ${f.current_stock}`,fmt(f.observed_income),fmt(f.observed_spending),
+                fmt(f.unattributed_net_change),pending?button(i,s.highlights.unconfirmed[0],pending+' 单'):'0',
+                fmt(u?.tokens.prompt_tokens),pct(u?.input_cache_hit_rate),fmt(u?.tokens.completion_tokens),
+                turns[i].reduce((n,r)=>n+r.retries,0),cost(u)]);
+        }));
+    const minutes = [...new Set(runs.flatMap(s=>s.workforce.minutes.map(m=>m.game_s)))].sort((a,b)=>a-b);
+    const common = minutes.filter(t=>runs.every(s=>t<(s.feudal_order_s ?? s.last_s) && s.workforce.minutes.some(m=>m.game_s===t)));
+    el('minute').innerHTML = minutes.map(t=>`<option value="${t}">${time(t)}</option>`).join('');
+    el('minute').value = common.at(-1) ?? minutes[0] ?? '';
+    function compare(){
+        const second=Number(el('minute').value);
+        el('compare').innerHTML=table(['局号 / 结算','所在轮次','村民','食物','木材',...Object.values(roles),'岗位分布'],runs.map((s,i)=>{
+            const m=s.workforce.minutes.find(row=>row.game_s===second);
+            return tr(m?[id(i),button(i,m.turn),total(m.workers),m.food,m.wood,...Object.values(m.workers),bar(m.workers)]:
+                [id(i),'无采样',...Array(11).fill('—')]);
+        }));
+    }
+    el('minute').onchange=compare;
+    compare();
+    let selected=0;
+    function showRun(i){
+        selected=i;
+        const s=runs[i], h=s.highlights, w=s.workforce, p=w.longest, f=s.food;
+        el('nav').innerHTML=runs.map((run,j)=>`<button class="${i===j?'active':''}" data-run="${j}" data-turn="first">#${j+1}　${time(run.settlement_s)}</button>`).join('');
+        el('name').innerHTML=`<code>${escape(s.run)}</code>　${time(s.start_s)}–${time(s.last_s)}　有效采样 ${w.observed_s} 秒　终局木材 ${s.final_wood}`+
+            `<br>确认入库　${list(f.income_by_source)}　　已核支出　${list(f.spending_by_action)}　　未核单数　${list(f.orders_without_confirmed_cost)}`;
+        const flags=[];
+        for(const [key,span] of Object.entries(p)){
+            const name=key==='idle'?`最长空闲 V${span.worker_id}`:'有伐木、未识别到采食';
+            flags.push(button(i,span.turn,`${name}　${label(span.turn)}–${label(span.last_turn)} · ${time(span.start_s)}–${time(span.end_s)}`));
+        }
+        if(h.idle) flags.push(button(i,h.idle.turn,`单轮空闲最多　${label(h.idle.turn)} · ${h.idle.person_s} 人秒`));
+        const a=h.open_farms;
+        if(a) flags.push(button(i,a.turn,`有空田 ${a.open} 块　${label(a.turn)} · 食 ${a.food} / 木 ${a.wood}`));
+        for(const t of h.model_errors) flags.push(button(i,t,`模型报错 ${label(t)}`));
+        for(const g of w.gaps) flags.push(button(i,g.turn,`遥测缺口 ${time(g.start_s)}–${time(g.end_s)}`));
+        el('flags').innerHTML=flags.join('');
+    }
+    function showTurn(i,r){
+        const groups=Object.entries(r.worker_ids ?? {}).filter(([,ids])=>ids.length).map(([k,ids])=>`${roles[k]} ${ids.length} 人　${ids.join('、')}`);
+        const verbs={gather:'采集',build:'建造',continue_build:'续建',train:'训练',camera:'换镜头',move:'移动',research_feudal:'升封建'};
+        const actions=r.actions.map(a=>{
+            const status=({not_sent:'未发出',not_attempted:'未尝试'})[a.delivery] ??
+                ({accepted:'已受理',rejected:'已拒绝'})[a.receipt] ?? '待核实';
+            return `L${a.line}　${escape(verbs[a.action] ?? a.action)} ${escape(a.target)}　${escape(a.actors?.join?.('、') ?? '')}　${status} · <code>${escape(a.reason)}</code>`;
+        });
+        if(r.retries) actions.push(`格式重试 ${r.retries} 次`);
+        if(r.model_errors.length) actions.push(`<b class="warn">模型报错　L${r.model_errors.join('、L')}</b>`);
+        const net=r.closing_food-r.opening_food, m=r.model_usage;
+        const lines=items=>items?'L'+items.join('–'):'—';
+        el('focus').innerHTML=`<div class="row"><b>#${i+1}　${label(r.turn)}　${time(r.game_s)}–${time(r.end_s)}</b>
+            <small>actions.jsonl ${lines(r.action_lines)}　·　telemetry.jsonl ${lines(r.telemetry_lines)}</small></div>
+            <div class="grid"><div>${groups.join('<br>')||'岗位未知'}<br>食物来源　${list(r.food_sources ?? {})}
+            <br>可接空田　${escape(r.open_farms?.join('、') ?? '未知')||'无'}<br>空闲秒数（按村民）　${list(r.idle_by_worker_s)}</div>
+            <div>轮初木材 ${r.wood}　·　食物 ${r.opening_food} → ${r.closing_food}　·　净变 ${net}
+            <br>入库　${list(r.income)}<br>扣粮　${list(r.spending)}　·　待核单数　${list(r.unconfirmed)}
+            <br>未归因净额 ${r.unattributed}　·　有效采样 ${r.observed_s} 秒
+            <br>请求 ${fmt(m?.requests)}　·　输入 ${fmt(m?.tokens.prompt_tokens)}　·　输出 ${fmt(m?.tokens.completion_tokens)}　·　${cost(m,5)}</div></div>
+            ${actions.join('<br>') || '<span class="muted">本轮无动作回执记录</span>'}`;
+    }
+    function select(i,t,scroll){
+        if(i!==selected || t==='first') showRun(i);
+        const rows=turns[i].filter(filters[el('filter').value]);
+        const current=rows.find(r=>String(r.turn)===t) ?? rows.find(r=>r.model_usage) ?? rows[0];
+        if(!current){
+            el('focus').textContent='没有符合筛选的轮次。';
+            el('rounds').innerHTML='';
+            return;
+        }
+        showTurn(i,current);
+        el('rounds').innerHTML=table(['轮次','游戏时间','食 / 木 / 金 / 石','空田','空闲人秒','食物','木材','确认入库','确认支出','未归因','请求','估算费用','状态'],
+            rows.map(r=>{
+                const w=r.worker_ids;
+                const marks=[r.retries?'重试':'',r.model_errors.length?'模型报错':'',rejected(r)?'未发或被拒':'',
+                    total(r.unconfirmed)?'扣粮待核':'',r.observed_s<r.end_s-r.game_s?'缺采样':''].filter(Boolean);
+                return tr([button(i,r.turn),time(r.game_s),w?[w.food,w.wood,w.gold,w.stone].map(a=>a.length).join(' / '):'—',
+                    r.open_farms?.length ?? '—',r.person_s.idle,r.opening_food,r.wood,total(r.income),total(r.spending),
+                    r.unattributed,fmt(r.model_usage?.requests),cost(r.model_usage),`<span class="warn">${marks.join(' · ')}</span>`],`turn-${r.turn}`);
+            }));
+        const row=el('turn-'+current.turn);
+        row.classList.add('current');
+        el('rounds').scrollTop=Math.max(0,row.offsetTop-100);
+        if(scroll) el('focus').scrollIntoView({block:'nearest'});
+    }
+    document.addEventListener('click',e=>{
+        const b=e.target.closest('button[data-run]');
+        if(!b) return;
+        if(!el('rounds').contains(b)) el('filter').value='all';
+        select(Number(b.dataset.run),b.dataset.turn,true);
+    });
+    el('filter').onchange=()=>select(selected,'first',false);
+    el('jump').onsubmit=e=>{
+        e.preventDefault();
+        const t=el('number').value;
+        if(!turns[selected].some(r=>String(r.turn)===t)) {el('focus').textContent='这盘没有该轮记录。';return;}
+        el('filter').value='all';
+        select(selected,t,true);
+    };
+    select(0,'first',false);
+</script>
+</body>
+</html>
