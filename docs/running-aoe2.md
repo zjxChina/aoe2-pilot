@@ -205,6 +205,42 @@ aoe2-pilot analyze runs/arena-first runs/arena-second --output runs/postgame/are
 - 食物用整盘账本复算，按实际入库、扣费的观测时刻归入相邻两轮之间，避免重复累加滚动窗口。未核实的订单和未归因净变动单列。岗位、库存和空田显示轮初状态，动作按原始轮次记录。
 - 模型费用汇总所有 `model_usage`，包含格式重试和续跑。估算按日志中的币种分别相加，缺失的成本不推算。奖牌只读官方记录，和点升级、结算用时分别显示。
 
+### 固定场景回归
+
+改动后在项目根目录执行一次即可。评测使用包内固定的游戏状态，在本地重建观察、任务进度和分工反馈，调用正式的 `batch_preview` 逐条预检。全程无需游戏、模型或 API 密钥。
+
+```powershell
+aoe2-pilot regress
+```
+
+默认和包内的已核对基线比较，输出到 `runs/regression/early-economy/`。正常运行不会更新基线。新对局不会顶替已有样本。
+
+| 官方用时 | 代表场景 |
+| --- | --- |
+| 15:48 | 羊耗尽、浆果回查、木材预算、接空田与换田、拒绝反馈、同批冲突 |
+| 11:07 | 并行出村与派工、住房地基、换镜头、转采浆果、升级留粮 |
+| 12:07 | 果丛磨坊和 Shift 追加、短队列、补房和开田、扣粮待核对 |
+| 10:59 | 接续施工、羊和浆果同时采集、天然食物仍在产出时开田、临近升本时交粮 |
+
+[场景清单](../src/aoe2_pilot/adapters/aoe2/xs/analysis/fixtures/early-economy.json)固定了 25 个场景，涉及 45 个不同的原局轮次。同一轮可测试不同提案。第 62 轮的 `farm-rejection` 使用先前保存的离线答复，`new-farmers` 和 `move-farmers` 使用构造的配对动作，其余采用原局动作参数。场景中的分工目标只供测试使用。
+
+- `report.html` 将有差异的场景排在前面。展开后可查游戏时间、原局目录、`actions.jsonl` 观察行和 `telemetry.jsonl` 采样行。原局动作及回执行号列在本轮数据里。
+- `diff.json` 列出变化字段、基线值、本次值和回放异常。命令退出码 0 表示所选场景都与基线一致，1 表示出现差异或回放异常，2 表示参数、基线或文件有误。
+- `results.json` 保存当前代码的结构化结果。只跑个别场景时可以多次指定 `--case`。如需直接比较某次修改前后的两个工作区状态，先保留修改前的输出，再指定它作为参考。
+
+```powershell
+aoe2-pilot regress --case farm-rejection --case new-farmers --output runs/regression/farms
+
+# 修改前
+aoe2-pilot regress --output runs/regression/before
+# 修改后
+aoe2-pilot regress --baseline runs/regression/before/results.json --output runs/regression/after
+```
+
+评测按轮截断遥测和命令，沿用原客户区尺寸，使用空白图进行坐标投影。连续轮次保留分工状态和场景指定的拒绝反馈。下一轮的游戏世界仍取自原局。预检与原局实机回执可能因发令前的库存、人口或视野变化而不同。预期中的拒绝可通过回归，行为变化需要逐条判断。这套检查不验证模型会如何选择、截图识别或实际通关时间。
+
+维护时可用 [导出脚本](../tools/freeze_early_economy.py) 从清单中的四份原始记录重新提取游戏数据。导出只写新文件，排除截图、密钥、自由文本和模型原文。参考结果必须匹配同一组输入且覆盖所有选中轮次，更新基线前请人工核对差异。
+
 ### 策略参考资料
 
 运行时知识卡收录可直接用于决策的游戏知识，参考资料链接集中放在这里。

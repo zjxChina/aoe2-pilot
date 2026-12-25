@@ -80,21 +80,25 @@ def summarize_model_usage(events):
                 responses_with_estimated_cost=with_estimate, requests_without_cost_estimate=request_count - with_estimate)
 
 
+def recorded_snapshot(record):
+    """Restore numeric entity keys from a decoded telemetry row or an offline fixture."""
+    record = dict(record)
+    record["entities"] = {int(ident): entity for ident, entity in record["entities"].items()}
+    for key in ("scout_berries", "owned_livestock", "military", "rally_points", "resource_positions"):
+        record[key] = {int(ident): entity for ident, entity in record.get(key, {}).items()}
+    if record.get("backend") == "aoe2control":
+        for row in record["entities"].values():
+            kind = row["kind"]
+            if kind in MINERAL_QUANTITY_FIELDS and kind in row:
+                row[MINERAL_QUANTITY_FIELDS[kind]] = row[kind]
+            if kind == "town_center" and "villager_queue_count" in row and "queued_units" not in record:
+                record["queued_units"] = {"villager": row["villager_queue_count"]}
+    return Snapshot(**record)
+
+
 def trial_records(output):
-    samples = []
-    for line in (output / "telemetry.jsonl").read_text(encoding="utf-8").splitlines():
-        record = json.loads(line)
-        record["entities"] = {int(ident): entity for ident, entity in record["entities"].items()}
-        for key in ("scout_berries", "owned_livestock", "military", "rally_points", "resource_positions"):
-            record[key] = {int(ident): entity for ident, entity in record.get(key, {}).items()}
-        if record.get("backend") == "aoe2control":
-            for row in record["entities"].values():
-                kind = row["kind"]
-                if kind in MINERAL_QUANTITY_FIELDS and kind in row:
-                    row[MINERAL_QUANTITY_FIELDS[kind]] = row[kind]
-                if (kind == "town_center" and "villager_queue_count" in row and "queued_units" not in record):
-                    record["queued_units"] = {"villager": row["villager_queue_count"]}
-        samples.append(Snapshot(**record))
+    samples = [recorded_snapshot(json.loads(line))
+               for line in (output / "telemetry.jsonl").read_text(encoding="utf-8").splitlines()]
     events = [json.loads(line) for line in (output / "actions.jsonl").read_text(encoding="utf-8").splitlines()]
     return samples, events, recorded_commands(events)
 

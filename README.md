@@ -23,7 +23,13 @@ aoe2-pilot --help
 
 ## 离线开发
 
-安装项目后，可直接运行单元测试。测试使用模拟窗口、合成数据和临时文件。
+安装项目后，可以先跑[固定场景回归](docs/running-aoe2.md#固定场景回归)。命令会用四盘「早期经济」的 25 个场景检查观察、分工反馈和动作预检，自动对比内置基线。无需保留本地对局、配置密钥或启动游戏。
+
+```powershell
+aoe2-pilot regress
+```
+
+打开 `runs/regression/early-economy/report.html` 查看变化字段、轮次和原始日志行号。运行全部单元测试可用以下命令。
 
 ```powershell
 python -m unittest discover -s tests
